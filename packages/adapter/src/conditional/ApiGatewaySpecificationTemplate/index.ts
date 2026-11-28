@@ -266,8 +266,22 @@ function literalGatewayPath(url: string): string {
 }
 
 /** The recursive 404 fallback path below a scope, with literal braces encoded. */
-function fallbackPath(scope: string): string {
-	return `${scope === "/" ? "" : literalGatewayPath(scope)}/{_+}`;
+function fallbackPath(scope: string, name: string): string {
+	return `${scope === "/" ? "" : literalGatewayPath(scope)}/{${name}+}`;
+}
+
+/**
+ * The fallback capture name for a 404 object key. Yandex substitutes path
+ * parameters into `object`, so the name must not occur there as a token.
+ */
+function fallbackName(objectKey: string): string {
+	let name = "_";
+	while (
+		objectKey.includes(`{${name}}`) ||
+		objectKey.includes(`{${name}+}`)
+	)
+		name += "_";
+	return name;
 }
 
 /** Declares one stable pair of resource variables for each actual Function Artifact. */
@@ -340,10 +354,10 @@ export function generateApiGatewaySpecificationTemplate(
 	const recursive404 = manifest.modifiers.recursive404 === true;
 	// A loop, not a spread: a large 404 route can have more scopes than call arguments allow.
 	let fallbackLength = 0;
-	for (const { scope } of manifest.routes.notFound)
+	for (const { scope, objectKey } of manifest.routes.notFound)
 		fallbackLength = Math.max(
 			fallbackLength,
-			fallbackPath(scope).length,
+			fallbackPath(scope, fallbackName(objectKey)).length,
 		);
 	// Indexes the plan once; a large prerendered route must not be searched per Manifest record.
 	const plannedByPattern = new Map<
@@ -539,12 +553,13 @@ export function generateApiGatewaySpecificationTemplate(
 			path.includes("{"),
 		);
 		for (const scope of manifest.routes.notFound) {
-			const path = fallbackPath(scope.scope);
-			const root = path.slice(0, -"/{_+}".length);
+			const name = fallbackName(scope.objectKey);
+			const path = fallbackPath(scope.scope, name);
+			const root = path.slice(0, -`/{${name}+}`.length);
 			const operation: GatewayOperation = {
 				parameters: [
 					{
-						name: "_",
+						name,
 						in: "path",
 						required: true,
 						schema: { type: "string" },
