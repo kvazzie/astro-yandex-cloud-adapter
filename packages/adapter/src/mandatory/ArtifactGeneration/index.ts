@@ -193,6 +193,8 @@ async function inspectRoutes(
 		emittedAssets: build.emittedAssets,
 		hasFunction: entrypoint.ok,
 		trailingSlash: config.trailingSlash,
+		// Astro writes `/x/` as `x.html` or `x/index.html` by build.format.
+		buildFormat: config.build.format,
 		// Image evidence scans a 404 page at both slash spellings only where the Manifest maps it.
 		recursive404,
 		hasServerIslands: await hasServerIslandEntries(
