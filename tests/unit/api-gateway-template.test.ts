@@ -609,6 +609,10 @@ describe("completed-build route requirements", () => {
 			required: true,
 		},
 		{
+			html: '<noscript><base href="https://cdn.example/"></noscript><img src="/_image?href=x">',
+			required: true,
+		},
+		{
 			html: '<base href="/_image?href=x"><p>Text</p>',
 			required: false,
 		},
