@@ -500,19 +500,41 @@ function textContent(
 // Keyed by document; the HTML is stored too, so a changed document is parsed again.
 const parsedDocuments = new WeakMap<
 	ClientDocument,
-	{ html: string; references: DocumentReferences }
+	{ html: string; references: readonly DocumentReferences[] }
 >();
 
 /**
- * Parses a document as the HTML standard does, with scripting disabled so
- * `<noscript>` content counts. Comments and text are not elements, and template
- * contents are a separate fragment outside the document tree.
+ * What a browser reads from a document in each scripting mode, each with its
+ * own base. `<noscript>` content, including a `<base>` inside it, applies only
+ * without scripting, so a document that has `<noscript>` is parsed both ways.
  */
 function documentReferences(
 	document: ClientDocument,
-): DocumentReferences {
+): readonly DocumentReferences[] {
 	const cached = parsedDocuments.get(document);
 	if (cached?.html === document.html) return cached.references;
+	const references = /<noscript/i.test(document.html)
+		? [
+				parseReferences(document.html, false),
+				parseReferences(document.html, true),
+			]
+		: [parseReferences(document.html, false)];
+	parsedDocuments.set(document, {
+		html: document.html,
+		references,
+	});
+	return references;
+}
+
+/**
+ * Parses a document as the HTML standard does. Comments and text are not
+ * elements, and template contents are a separate fragment outside the
+ * document tree.
+ */
+function parseReferences(
+	source: string,
+	scriptingEnabled: boolean,
+): DocumentReferences {
 	const references: DocumentReferences = {
 		baseHref: undefined,
 		urls: [],
@@ -520,8 +542,7 @@ function documentReferences(
 	};
 	// Walks in tree order without recursion, so deep markup cannot exhaust the stack.
 	const pending = [
-		...parse(document.html, { scriptingEnabled: false })
-			.childNodes,
+		...parse(source, { scriptingEnabled }).childNodes,
 	].reverse();
 	for (let node = pending.pop(); node; node = pending.pop()) {
 		if (!("tagName" in node)) continue;
@@ -585,10 +606,6 @@ function documentReferences(
 		)
 			pending.push(node.childNodes[index]!);
 	}
-	parsedDocuments.set(document, {
-		html: document.html,
-		references,
-	});
 	return references;
 }
 
@@ -737,33 +754,33 @@ function requestsEndpoint(
 ): boolean {
 	const origin = site ? new URL(site).origin : unknownOrigin;
 	for (const document of documents) {
-		const references = documentReferences(document);
-		for (const reference of references.urls)
-			for (const base of documentBases(
-				servedUrls(
-					document,
-					reference,
+		for (const references of documentReferences(document))
+			for (const reference of references.urls)
+				for (const base of documentBases(
+					servedUrls(
+						document,
+						reference,
+						references.baseHref,
+						endpoint,
+					),
 					references.baseHref,
-					endpoint,
-				),
-				references.baseHref,
-				origin,
-			)) {
-				const resolved = URL.canParse(reference, base)
-					? new URL(reference, base)
-					: undefined;
-				if (
-					resolved?.origin === origin &&
-					resolved.search !== "" &&
-					(resolved.pathname === endpoint ||
-						matchesRoute(
-							resolved.pathname,
-							appBase,
-							routePattern,
-						))
-				)
-					return true;
-			}
+					origin,
+				)) {
+					const resolved = URL.canParse(reference, base)
+						? new URL(reference, base)
+						: undefined;
+					if (
+						resolved?.origin === origin &&
+						resolved.search !== "" &&
+						(resolved.pathname === endpoint ||
+							matchesRoute(
+								resolved.pathname,
+								appBase,
+								routePattern,
+							))
+					)
+						return true;
+				}
 	}
 	return false;
 }
@@ -780,22 +797,22 @@ function requestsServerIsland(
 	const origin = site ? new URL(site).origin : unknownOrigin;
 	const prefix = withBase(base, "/_server-islands/");
 	for (const document of documents) {
-		const references = documentReferences(document);
-		for (const target of references.requests)
-			for (const documentBase of documentBases(
-				servedUrls(document, target, references.baseHref),
-				references.baseHref,
-				origin,
-			)) {
-				const resolved = URL.canParse(target, documentBase)
-					? new URL(target, documentBase)
-					: undefined;
-				if (
-					resolved?.origin === origin &&
-					resolved.pathname.startsWith(prefix)
-				)
-					return true;
-			}
+		for (const references of documentReferences(document))
+			for (const target of references.requests)
+				for (const documentBase of documentBases(
+					servedUrls(document, target, references.baseHref),
+					references.baseHref,
+					origin,
+				)) {
+					const resolved = URL.canParse(target, documentBase)
+						? new URL(target, documentBase)
+						: undefined;
+					if (
+						resolved?.origin === origin &&
+						resolved.pathname.startsWith(prefix)
+					)
+						return true;
+				}
 	}
 	return false;
 }
