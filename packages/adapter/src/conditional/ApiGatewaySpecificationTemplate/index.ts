@@ -514,7 +514,11 @@ export function generateApiGatewaySpecificationTemplate(
 			Number(a.matchedByAstro) - Number(b.matchedByAstro) ||
 			b.priority - a.priority,
 	)) {
-		routesByPath.set(route.path, route);
+		// OpenAPI treats paths that differ only in parameter names as one path.
+		routesByPath.set(
+			route.path.replace(/\{[^{}+]+(\+)?\}/g, "{$1}"),
+			route,
+		);
 	}
 	const selectedRoutes = [...routesByPath.values()];
 	validatePriorities(selectedRoutes, routePlan.base);
