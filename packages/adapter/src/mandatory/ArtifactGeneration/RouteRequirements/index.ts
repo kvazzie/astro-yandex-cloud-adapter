@@ -74,6 +74,8 @@ interface RouteEvidence {
 	emittedAssets: ReadonlyMap<string, readonly URL[]>;
 	hasFunction: boolean;
 	trailingSlash: "always" | "never" | "ignore";
+	/** Astro's `build.format`, which decides whether `/x/` is `x.html` or `x/index.html`. */
+	buildFormat?: "file" | "directory" | "preserve" | undefined;
 	/** Whether the Manifest maps 404 pages below the base scope too. */
 	recursive404?: boolean | undefined;
 	hasServerIslands: boolean;
@@ -106,6 +108,7 @@ function objectKey(base: string, path: string): string {
 /** Prefers page-owned output; other files remain candidates only for diagnostics. */
 function pageFile(
 	url: string,
+	format: RouteEvidence["buildFormat"],
 	files: ReadonlySet<string>,
 	pageEmitters: ReadonlyMap<
 		string,
@@ -113,12 +116,15 @@ function pageFile(
 	>,
 ): string | undefined {
 	const pathname = url.replace(/^\/+|\/+$/g, "");
+	// Astro writes `x.html` under "file" and `x/index.html` under "directory";
+	// "preserve" follows the source file, so the slash spelling decides.
 	const candidates =
 		url === "/"
 			? ["index.html"]
-			: url.endsWith("/")
-				? [`${pathname}/index.html`, `${pathname}.html`]
-				: [`${pathname}.html`, `${pathname}/index.html`];
+			: format === "file" ||
+				  (format !== "directory" && !url.endsWith("/"))
+				? [`${pathname}.html`, `${pathname}/index.html`]
+				: [`${pathname}/index.html`, `${pathname}.html`];
 	const existing = candidates.filter((candidate) =>
 		files.has(candidate),
 	);
@@ -280,7 +286,12 @@ export function clientDocuments(
 	for (const { pathname } of evidence.pages) {
 		const url = pageUrl(pathname);
 		// An unmatched page fails route reconciliation with its own diagnostic.
-		const file = pageFile(url, files, pageEmitters);
+		const file = pageFile(
+			url,
+			evidence.buildFormat,
+			files,
+			pageEmitters,
+		);
 		if (!file) continue;
 		const publicUrl = publicPageUrl(evidence, url);
 		const emitters = [...(pageEmitters.get(file) ?? [])];
@@ -520,7 +531,9 @@ function documentReferences(
 		for (const { name, value } of node.attrs) {
 			// A base URL only resolves other references; it is not itself a request.
 			if (name === "srcset" || name === "imagesrcset")
-				references.urls.push(...srcsetUrls(value));
+				// A loop, not a spread: a generated srcset can exceed the argument limit.
+				for (const url of srcsetUrls(value))
+					references.urls.push(url);
 			else if (
 				urlAttribute.test(name) &&
 				!(isBase && name === "href")
@@ -653,6 +666,7 @@ function servedUrls(
 	document: ClientDocument,
 	reference: string,
 	baseHref: string | undefined,
+	endpoint?: string,
 ): readonly string[] {
 	if (document.fallbackScope === undefined) return document.urls;
 	// A root-relative URL, or an absolute one with an authority or another
@@ -688,13 +702,24 @@ function servedUrls(
 	const climb =
 		segments(reference) +
 		(baseHref === undefined ? 0 : segments(baseHref));
-	return [
-		...document.urls,
-		...Array.from(
-			{ length: climb + 2 },
-			(_, depth) => `${scope}/${"_/".repeat(depth)}_`,
-		),
-	];
+	// A reference reaches the endpoint from a document in the endpoint's own
+	// directory or any of its ancestors inside the scope, after climbing out of
+	// the segments below it; segment names do not matter once climbed.
+	const directories = new Set([scope]);
+	if (endpoint !== undefined) {
+		const parts = endpoint.split("/").slice(1, -1);
+		for (let length = parts.length; length >= 0; length--) {
+			const directory = parts.slice(0, length).join("/");
+			const path = directory ? `/${directory}` : "";
+			if (path === scope || path.startsWith(`${scope}/`))
+				directories.add(path);
+		}
+	}
+	const urls = new Set(document.urls);
+	for (const directory of directories)
+		for (let depth = 0; depth < climb + 2; depth++)
+			urls.add(`${directory}/${"_/".repeat(depth)}_`);
+	return [...urls];
 }
 
 /**
@@ -715,7 +740,12 @@ function requestsEndpoint(
 		const references = documentReferences(document);
 		for (const reference of references.urls)
 			for (const base of documentBases(
-				servedUrls(document, reference, references.baseHref),
+				servedUrls(
+					document,
+					reference,
+					references.baseHref,
+					endpoint,
+				),
 				references.baseHref,
 				origin,
 			)) {
@@ -879,7 +909,12 @@ export function reconcileRoutes(
 
 	for (const { pathname } of pages) {
 		const url = pageUrl(pathname);
-		const file = pageFile(url, files, pageEmitters);
+		const file = pageFile(
+			url,
+			evidence.buildFormat,
+			files,
+			pageEmitters,
+		);
 		if (!file)
 			throw new Error(
 				`Could not match the Prerendered Route ${url} to a Client Artifact file.`,
@@ -917,7 +952,9 @@ export function reconcileRoutes(
 			}).map((route) => ({
 				kind: "on-demand" as const,
 				routeKind: route.type as "page" | "endpoint",
-				pattern: withBase(base, route.pattern),
+				// Literal segments such as `café` take their canonical spelling;
+				// `[id]` and `[...rest]` tokens are not encoded by the URL parser.
+				pattern: canonicalUrlPath(withBase(base, route.pattern)),
 				artifactId: functionId,
 				priority: resolvedRoutes.indexOf(route),
 				patternRegex: route.patternRegex.source,

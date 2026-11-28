@@ -1917,4 +1917,214 @@ describe("completed-build route requirements", () => {
 			).toBe(true);
 		},
 	);
+
+	it("emits one Gateway path for on-demand paths that differ only in parameter names", () => {
+		const functionId = "function:shared" as Extract<
+			RoutePlan["routes"][number],
+			{ kind: "on-demand" }
+		>["artifactId"];
+		const manifest = defineDeploymentManifest({
+			schemaVersion: 1,
+			adapter: { version: "0.1.0-beta.0" },
+			target: Targets.ObjectStorageCloudFunctionsTarget,
+			modifiers: { apiGateway: true },
+			gatewayTemplate: { path: "api-gateway.yaml" },
+			base: "/",
+			artifacts: {
+				client: { id: "client:primary", path: "client" },
+				functions: [
+					{
+						id: "function:shared",
+						path: "function",
+						runtime: "nodejs22",
+						entrypoint: "index.handler",
+					},
+				],
+			},
+			routes: {
+				prerendered: [],
+				onDemand: [
+					{
+						kind: "page",
+						pattern: "/api/[slug]",
+						artifactId: "function:shared",
+					},
+					{
+						kind: "page",
+						pattern: "/api/[id]/[...tail]",
+						artifactId: "function:shared",
+					},
+				],
+				notFound: [],
+			},
+		});
+		const template = generateApiGatewaySpecificationTemplate(
+			manifest,
+			{
+				base: "/",
+				trailingSlash: "ignore",
+				routes: [
+					{
+						kind: "on-demand",
+						routeKind: "page",
+						pattern: "/api/[slug]",
+						priority: 0,
+						patternRegex: "^.*$",
+						origin: "project",
+						artifactId: functionId,
+					},
+					{
+						kind: "on-demand",
+						routeKind: "page",
+						pattern: "/api/[id]/[...tail]",
+						priority: 1,
+						patternRegex: "^.*$",
+						origin: "project",
+						artifactId: functionId,
+					},
+				],
+			},
+		);
+		const shapes = Object.keys(template.paths).map((path) =>
+			path.replace(/\{[^{}+]+(\+)?\}/g, "{$1}"),
+		);
+		expect(new Set(shapes).size).toBe(shapes.length);
+		expect(Object.keys(template.paths)).toContain(
+			"/api/{id}/{tail+}",
+		);
+		for (const [path, item] of Object.entries(template.paths))
+			for (const operation of Object.values(item))
+				for (const { name } of operation.parameters ?? [])
+					expect(path, name).toContain(`{${name}`);
+	});
+
+	it.each([
+		{
+			buildFormat: "file" as const,
+			pages: ["guide/", "guide/index/"],
+			expected: [
+				["/guide/", "guide.html"],
+				["/guide/index/", "guide/index.html"],
+			],
+		},
+		{
+			buildFormat: "directory" as const,
+			pages: ["guide/"],
+			expected: [["/guide/", "guide/index.html"]],
+		},
+	])(
+		"assigns a catch-all page the file Astro writes under build.format $buildFormat",
+		({ buildFormat, pages, expected }) => {
+			const clientDirectory = new URL("file:///build/client/");
+			const slug = {
+				type: "page",
+				origin: "project",
+				pattern: "/[...slug]",
+				isPrerendered: true,
+				patternRegex: /^.*$/,
+			} as unknown as IntegrationResolvedRoute;
+			const plan = reconcileRoutes({
+				base: "/",
+				clientDirectory,
+				clientFiles: ["guide.html", "guide/index.html"],
+				clientHtml: new Map(),
+				pages: pages.map((pathname) => ({ pathname })),
+				resolvedRoutes: [slug],
+				emittedAssets: new Map([
+					[
+						slug.pattern,
+						[
+							new URL("guide.html", clientDirectory),
+							new URL("guide/index.html", clientDirectory),
+						],
+					],
+				]),
+				hasFunction: false,
+				trailingSlash: "always",
+				buildFormat,
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			});
+			expect(
+				plan.routes.flatMap((route) =>
+					route.kind === "prerendered"
+						? route.paths.map(({ url, objectKey }) => [
+								url,
+								objectKey,
+							])
+						: [],
+				),
+			).toEqual(expected);
+		},
+	);
+
+	it("reads a very large srcset without spreading its candidates", () => {
+		const srcset = Array.from(
+			{ length: 500_000 },
+			(_, index) => `/a${index}.png 1x`,
+		).join(", ");
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [imageRoute],
+				clientDocuments: [
+					{ urls: ["/"], html: `<img srcset="${srcset}">` },
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toEqual([]);
+	}, 20_000);
+
+	it("samples recursive 404 fallback URLs inside a configured image endpoint's directory", () => {
+		const route = {
+			...imageRoute,
+			pattern: "/media/_image",
+		} as IntegrationResolvedRoute;
+		expect(
+			requiredOnDemandRoutes({
+				base: "/docs",
+				resolvedRoutes: [route],
+				clientDocuments: [
+					{
+						urls: ["/docs/404/", "/docs/404"],
+						html: '<img src="_image?href=x">',
+						fallbackScope: "/docs",
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/media/_image",
+			}),
+		).toEqual([route]);
+	});
+
+	it("plans an on-demand route with a literal non-ASCII segment at its canonical pattern", () => {
+		const page = {
+			type: "page",
+			origin: "project",
+			pattern: "/café",
+			isPrerendered: false,
+			patternRegex: /^\/café\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory: new URL("file:///build/client/"),
+			clientFiles: [],
+			clientHtml: new Map(),
+			pages: [],
+			resolvedRoutes: [page],
+			emittedAssets: new Map(),
+			hasFunction: true,
+			trailingSlash: "ignore",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(manifestRoutes(plan).onDemand).toMatchObject([
+			{ pattern: "/caf%C3%A9" },
+		]);
+	});
 });
