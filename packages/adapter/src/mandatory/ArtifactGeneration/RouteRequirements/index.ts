@@ -116,18 +116,34 @@ function pageFile(
 	>,
 ): string | undefined {
 	const pathname = url.replace(/^\/+|\/+$/g, "");
-	// Astro writes `x.html` under "file" and `x/index.html` under "directory";
-	// "preserve" follows the source file, so the slash spelling decides.
+	// Astro writes `x.html` under "file" and `x/index.html` under "directory",
+	// except `404.html` and `500.html`; "preserve" follows the source file.
+	const fileName = `${pathname}.html`;
+	const indexName = `${pathname}/index.html`;
+	const statusPage = pathname === "404" || pathname === "500";
 	const candidates =
 		url === "/"
 			? ["index.html"]
 			: format === "file" ||
+				  (format === "directory" && statusPage) ||
 				  (format !== "directory" && !url.endsWith("/"))
-				? [`${pathname}.html`, `${pathname}/index.html`]
-				: [`${pathname}/index.html`, `${pathname}.html`];
+				? [fileName, indexName]
+				: [indexName, fileName];
 	const existing = candidates.filter((candidate) =>
 		files.has(candidate),
 	);
+	// Under "preserve", an index source file writes `x/index.html` and any other
+	// source file writes `x.html`, whatever the URL's slash spelling.
+	if (format === "preserve") {
+		const preserved = existing.find((candidate) =>
+			[...(pageEmitters.get(candidate) ?? [])].some(
+				({ entrypoint }) =>
+					/(?:^|\/)index\.[^/.]+$/.test(entrypoint) ===
+					(candidate === indexName),
+			),
+		);
+		if (preserved) return preserved;
+	}
 	// Under build.format "file", `/guide/` and `/guide/index/` can emit `guide.html`
 	// and `guide/index.html`; the file whose page route matches the URL owns it.
 	return (
@@ -395,7 +411,86 @@ interface DocumentReferences {
 }
 
 const urlAttribute = /^(?:src|href|poster|content|data-.+)$/;
-const cssUrl = /url\(\s*["']?([^"')\s]*)/gi;
+const cssWhitespace = /[\t\n\f\r ]/;
+
+/**
+ * The URLs that CSS `url()` functions request, read as the CSS tokenizer reads
+ * them: escapes decoded, and comments and strings outside `url()` skipped.
+ */
+function cssUrls(css: string): string[] {
+	const urls: string[] = [];
+	let position = 0;
+	// Reads the escape after a backslash: up to six hex digits and one
+	// whitespace, or the next character itself.
+	const escape = (): string => {
+		let hex = "";
+		while (
+			hex.length < 6 &&
+			/[0-9A-Fa-f]/.test(css[position] ?? "")
+		)
+			hex += css[position++];
+		if (!hex)
+			return position < css.length ? css[position++]! : "\uFFFD";
+		if (css.startsWith("\r\n", position)) position += 2;
+		else if (cssWhitespace.test(css[position] ?? "")) position++;
+		const code = Number.parseInt(hex, 16);
+		return code === 0 ||
+			(code >= 0xd800 && code <= 0xdfff) ||
+			code > 0x10ffff
+			? "\uFFFD"
+			: String.fromCodePoint(code);
+	};
+	const string = (quote: string): string => {
+		let value = "";
+		while (position < css.length) {
+			const character = css[position++]!;
+			if (character === quote || character === "\n") break;
+			if (character !== "\\") value += character;
+			// A backslash before a newline continues the string.
+			else if (css.startsWith("\r\n", position)) position += 2;
+			else if (/[\n\f\r]/.test(css[position] ?? "")) position++;
+			else value += escape();
+		}
+		return value;
+	};
+	while (position < css.length) {
+		if (css.startsWith("/*", position)) {
+			const end = css.indexOf("*/", position + 2);
+			position = end === -1 ? css.length : end + 2;
+			continue;
+		}
+		const character = css[position]!;
+		if (character === '"' || character === "'") {
+			position++;
+			string(character);
+		} else if (character === "\\") {
+			position++;
+			escape();
+		} else if (
+			css.slice(position, position + 4).toLowerCase() ===
+				"url(" &&
+			!/[-\w\u0080-\uffff]/.test(css[position - 1] ?? "")
+		) {
+			position += 4;
+			while (cssWhitespace.test(css[position] ?? "")) position++;
+			const quote = css[position];
+			if (quote === '"' || quote === "'") {
+				position++;
+				urls.push(string(quote));
+				continue;
+			}
+			let value = "";
+			while (position < css.length && css[position] !== ")") {
+				const next = css[position++]!;
+				if (next === "\\") value += escape();
+				else if (cssWhitespace.test(next)) break;
+				else value += next;
+			}
+			urls.push(value);
+		} else position++;
+	}
+	return urls;
+}
 
 function attribute(
 	element: DefaultTreeAdapterTypes.Element,
@@ -561,7 +656,7 @@ function parseReferences(
 			)
 				references.urls.push(value);
 			if (name === "style")
-				for (const [, url = ""] of value.matchAll(cssUrl))
+				for (const url of cssUrls(value))
 					references.urls.push(url);
 		}
 		if (node.namespaceURI === html.NS.HTML) {
@@ -582,9 +677,7 @@ function parseReferences(
 			)
 				references.requests.push(href);
 			if (node.tagName === "style")
-				for (const [, url = ""] of textContent(node).matchAll(
-					cssUrl,
-				))
+				for (const url of cssUrls(textContent(node)))
 					references.urls.push(url);
 			if (node.tagName === "script")
 				for (const [, literal = ""] of textContent(
@@ -701,13 +794,17 @@ function servedUrls(
 		);
 	};
 	// A browser ignores a data:, javascript: or unparsable base and uses the
-	// document URL, so only a base it applies can make the depth irrelevant.
-	const baseIndependent =
+	// document URL, so such a base neither fixes the depth nor climbs.
+	const base =
 		baseHref !== undefined &&
-		pathIndependent(baseHref) &&
 		!/^(?:data|javascript):/i.test(urlInput(baseHref)) &&
-		URL.canParse(baseHref, unknownOrigin);
-	if (pathIndependent(reference) || baseIndependent)
+		URL.canParse(baseHref, unknownOrigin)
+			? baseHref
+			: undefined;
+	if (
+		pathIndependent(reference) ||
+		(base !== undefined && pathIndependent(base))
+	)
 		return document.urls;
 	const scope =
 		document.fallbackScope === "/" ? "" : document.fallbackScope;
@@ -718,7 +815,7 @@ function servedUrls(
 		(value.split(/[?#]/, 1)[0] ?? "").split(/[\\/]/).length;
 	const climb =
 		segments(reference) +
-		(baseHref === undefined ? 0 : segments(baseHref));
+		(base === undefined ? 0 : segments(base));
 	// A reference reaches the endpoint from a document in the endpoint's own
 	// directory or any of its ancestors inside the scope, after climbing out of
 	// the segments below it; segment names do not matter once climbed.

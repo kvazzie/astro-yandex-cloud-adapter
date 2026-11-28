@@ -2131,4 +2131,170 @@ describe("completed-build route requirements", () => {
 			{ pattern: "/caf%C3%A9" },
 		]);
 	});
+
+	it("names a recursive 404 fallback capture so it is not substituted into the object key", () => {
+		const artifactId = "client:primary" as Extract<
+			RoutePlan["routes"][number],
+			{ kind: "prerendered" }
+		>["paths"][number]["artifactId"];
+		const notFound = {
+			url: "/docs/%7B_%7D/404",
+			objectKey: "docs/{_}/404/index.html",
+			artifactId,
+		};
+		const manifest = defineDeploymentManifest({
+			schemaVersion: 1,
+			adapter: { version: "0.1.0-beta.0" },
+			target: Targets.ObjectStorageCloudFunctionsTarget,
+			modifiers: { apiGateway: true, recursive404: true },
+			gatewayTemplate: { path: "api-gateway.yaml" },
+			base: "/",
+			artifacts: {
+				client: { id: "client:primary", path: "client" },
+				functions: [
+					{
+						id: "function:shared",
+						path: "function",
+						runtime: "nodejs22",
+						entrypoint: "index.handler",
+					},
+				],
+			},
+			routes: {
+				prerendered: [{ kind: "page", ...notFound }],
+				onDemand: [],
+				notFound: [{ scope: "/docs/%7B_%7D", ...notFound }],
+			},
+		});
+		const template = generateApiGatewaySpecificationTemplate(
+			manifest,
+			{
+				base: "/",
+				trailingSlash: "ignore",
+				routes: [
+					{
+						kind: "prerendered",
+						routeKind: "page",
+						pattern: "/docs/[x]/404",
+						priority: 0,
+						patternRegex: "^.*$",
+						paths: [notFound],
+					},
+				],
+			},
+		);
+		const fallback =
+			template.paths["/docs/%7B_%7D/{__+}"]?.[
+				"x-yc-apigateway-any-method"
+			];
+		expect(fallback?.parameters).toEqual([
+			{
+				name: "__",
+				in: "path",
+				required: true,
+				schema: { type: "string" },
+			},
+		]);
+		expect(
+			fallback?.["x-yc-apigateway-integration"],
+		).toMatchObject({
+			object: "docs/{_}/404/index.html",
+		});
+	});
+
+	it("assigns a catch-all page its file by source layout under build.format preserve", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		const slug = {
+			type: "page",
+			origin: "project",
+			pattern: "/[...slug]",
+			entrypoint: "src/pages/[...slug].astro",
+			isPrerendered: true,
+			patternRegex: /^.*$/,
+		} as unknown as IntegrationResolvedRoute;
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory,
+			clientFiles: ["guide.html", "guide/index.html"],
+			clientHtml: new Map(),
+			pages: [
+				{ pathname: "guide/" },
+				{ pathname: "guide/index/" },
+			],
+			resolvedRoutes: [slug],
+			emittedAssets: new Map([
+				[
+					slug.pattern,
+					[
+						new URL("guide.html", clientDirectory),
+						new URL("guide/index.html", clientDirectory),
+					],
+				],
+			]),
+			hasFunction: false,
+			trailingSlash: "always",
+			buildFormat: "preserve",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(
+			plan.routes.flatMap((route) =>
+				route.kind === "prerendered"
+					? route.paths.map(({ url, objectKey }) => [
+							url,
+							objectKey,
+						])
+					: [],
+			),
+		).toEqual([
+			["/guide/", "guide.html"],
+			["/guide/index/", "guide/index.html"],
+		]);
+	});
+
+	it.each([
+		{
+			name: "a hex escape in a style element",
+			html: "<style>body{background-image:url(\\2f _image?href=x)}</style>",
+			required: true,
+		},
+		{
+			name: "an escape in a quoted style attribute URL",
+			html: `<div style="background:url('\\2f _image?href=x')"></div>`,
+			required: true,
+		},
+		{
+			name: "a url() inside a CSS comment",
+			html: "<style>/* url(/_image?href=x) */</style>",
+			required: false,
+		},
+	])(
+		"reads CSS URLs as the CSS tokenizer does: $name",
+		({ html, required }) => {
+			expect(
+				requiredOnDemandRoutes({
+					base: "/",
+					resolvedRoutes: [imageRoute],
+					clientDocuments: [{ urls: ["/"], html }],
+					hasServerIslands: false,
+					hasRuntimeImages: false,
+					imageEndpoint: "/_image",
+				}),
+			).toEqual(required ? [imageRoute] : []);
+		},
+	);
+
+	it("does not count an ignored data: base toward recursive 404 fallback depths", () => {
+		expect(
+			scanEvidence({
+				pattern: "/404",
+				file: "404/index.html",
+				pathname: "404/",
+				html: `<base href="data:text/plain,${"/".repeat(100_000)}"><img src="_image?href=x">`,
+				base: "/docs",
+				recursive404: true,
+			}),
+		).toBe(true);
+	}, 2_000);
 });
