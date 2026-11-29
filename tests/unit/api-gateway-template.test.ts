@@ -2397,4 +2397,204 @@ describe("completed-build route requirements", () => {
 			}),
 		).toBe(true);
 	});
+
+	const onDemandTemplate = (patterns: string[]) => {
+		const functionId = "function:shared" as Extract<
+			RoutePlan["routes"][number],
+			{ kind: "on-demand" }
+		>["artifactId"];
+		const manifest = defineDeploymentManifest({
+			schemaVersion: 1,
+			adapter: { version: "0.1.0-beta.0" },
+			target: Targets.ObjectStorageCloudFunctionsTarget,
+			modifiers: { apiGateway: true },
+			gatewayTemplate: { path: "api-gateway.yaml" },
+			base: "/",
+			artifacts: {
+				client: { id: "client:primary", path: "client" },
+				functions: [
+					{
+						id: "function:shared",
+						path: "function",
+						runtime: "nodejs22",
+						entrypoint: "index.handler",
+					},
+				],
+			},
+			routes: {
+				prerendered: [],
+				onDemand: patterns.map((pattern) => ({
+					kind: "page" as const,
+					pattern,
+					artifactId: "function:shared",
+				})),
+				notFound: [],
+			},
+		});
+		return () =>
+			generateApiGatewaySpecificationTemplate(manifest, {
+				base: "/",
+				trailingSlash: "ignore",
+				routes: patterns.map((pattern, priority) => ({
+					kind: "on-demand" as const,
+					routeKind: "page" as const,
+					pattern,
+					priority,
+					patternRegex: "^.*$",
+					origin: "project",
+					artifactId: functionId,
+				})),
+			});
+	};
+
+	it("reaches the size guard without pairing on-demand routes of the shared Function Artifact", () => {
+		expect(
+			onDemandTemplate(
+				Array.from(
+					{ length: 15_000 },
+					(_, index) => `/p${index}/[id]`,
+				),
+			),
+		).toThrow(/exceeding the 3.5 MB limit/);
+	}, 2_000);
+
+	it("gives a repeated Astro parameter a distinct Gateway name", () => {
+		const template = onDemandTemplate(["/[id]/copy/[id]"])();
+		expect(Object.keys(template.paths)).toContain(
+			"/{id}/copy/{id_}",
+		);
+		for (const [path, item] of Object.entries(template.paths))
+			for (const operation of Object.values(item)) {
+				const names = (operation.parameters ?? []).map(
+					({ name }) => name,
+				);
+				expect(new Set(names).size, path).toBe(names.length);
+			}
+	});
+
+	it("reserves both spellings of a non-HTML prerendered endpoint under ignore", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		const route = (type: "page" | "endpoint", pattern: string) =>
+			({
+				type,
+				origin: "project",
+				pattern,
+				isPrerendered: true,
+				patternRegex: /^.*$/,
+			}) as unknown as IntegrationResolvedRoute;
+		const help = route("endpoint", "/help");
+		const notFound = route("page", "/help/404");
+		const documents = clientDocuments({
+			base: "/",
+			clientDirectory,
+			clientFiles: ["help", "help/404/index.html"],
+			clientHtml: new Map([
+				["help/404/index.html", "<p>Not found</p>"],
+			]),
+			pages: [{ pathname: "help/404/" }],
+			resolvedRoutes: [help, notFound],
+			emittedAssets: new Map([
+				[help.pattern, [new URL("help", clientDirectory)]],
+				[
+					notFound.pattern,
+					[new URL("help/404/index.html", clientDirectory)],
+				],
+			]),
+			hasFunction: true,
+			trailingSlash: "ignore",
+			recursive404: true,
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(documents[0]?.urls).toEqual([
+			"/help/404/",
+			"/help/404",
+		]);
+	});
+
+	it.each([
+		{
+			html: '<div data-next="/_image?href=x"></div>',
+			required: false,
+		},
+		{ html: '<img data-src="/_image?href=x">', required: true },
+		{
+			html: '<img data-srcset="/_image?href=x 1x">',
+			required: true,
+		},
+		{
+			html: `<div style='background-image: image-set("/_image?href=x" 1x)'></div>`,
+			required: true,
+		},
+		{
+			html: '<style>a::after{content:"/_image?href=x"}</style>',
+			required: false,
+		},
+	])(
+		"counts only real image request sources: $html",
+		({ html, required }) => {
+			expect(
+				requiredOnDemandRoutes({
+					base: "/",
+					resolvedRoutes: [imageRoute],
+					clientDocuments: [{ urls: ["/"], html }],
+					hasServerIslands: false,
+					hasRuntimeImages: false,
+					imageEndpoint: "/_image",
+				}),
+			).toEqual(required ? [imageRoute] : []);
+		},
+	);
+
+	it.each([
+		{
+			name: "a page Astro did not write",
+			emitted: false,
+			throws: false,
+		},
+		{
+			name: "a written page missing from the output",
+			emitted: true,
+			throws: true,
+		},
+	])("handles $name", ({ emitted, throws }) => {
+		const clientDirectory = new URL("file:///build/client/");
+		const page = {
+			type: "page",
+			origin: "project",
+			pattern: "/empty",
+			isPrerendered: true,
+			patternRegex: /^.*$/,
+		} as unknown as IntegrationResolvedRoute;
+		const plan = () =>
+			reconcileRoutes({
+				base: "/",
+				clientDirectory,
+				clientFiles: [],
+				clientHtml: new Map(),
+				pages: [{ pathname: "empty/" }],
+				resolvedRoutes: [page],
+				emittedAssets: new Map(
+					emitted
+						? [
+								[
+									page.pattern,
+									[new URL("empty/index.html", clientDirectory)],
+								],
+							]
+						: [],
+				),
+				hasFunction: false,
+				trailingSlash: "always",
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			});
+		if (throws)
+			expect(plan).toThrow(
+				/Could not match the Prerendered Route/,
+			);
+		else expect(plan().routes).toEqual([]);
+	});
 });
