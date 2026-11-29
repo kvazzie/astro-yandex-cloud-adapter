@@ -951,8 +951,10 @@ function parseReferences(
 			}
 			// A data block such as `type="text/plain"` never runs; Astro's island
 			// script is a module.
+			// A script with `src` runs the external file, not its text.
 			if (
 				node.tagName === "script" &&
+				attribute(node, "src") === undefined &&
 				executableScriptType.test(
 					attribute(node, "type")?.trim() ?? "",
 				)
@@ -1310,7 +1312,15 @@ function requestsServerIsland(
 		for (const references of documentReferences(document))
 			for (const target of references.requests)
 				for (const documentBase of documentBases(
-					servedUrls(document, target, references.bases, origin),
+					// A recursive 404 document can also be served inside the island
+					// directory, where `../Card` reaches an island.
+					servedUrls(
+						document,
+						target,
+						references.bases,
+						origin,
+						withBase(base, "/_server-islands"),
+					),
 					references.bases,
 					origin,
 				)) {
