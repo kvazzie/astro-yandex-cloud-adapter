@@ -137,8 +137,11 @@ function pageFile(
 	if (format === "preserve") {
 		const preserved = existing.find((candidate) =>
 			[...(pageEmitters.get(candidate) ?? [])].some(
-				({ entrypoint }) =>
-					/(?:^|\/)index\.[^/.]+$/.test(entrypoint) ===
+				// Astro marks only project routes from an index source file
+				// as index routes; injected routes never are.
+				({ entrypoint, origin }) =>
+					(origin === "project" &&
+						/(?:^|\/)index\.[^/.]+$/.test(entrypoint)) ===
 					(candidate === indexName),
 			),
 		);
@@ -453,6 +456,33 @@ function cssUrls(css: string): string[] {
 		}
 		return value;
 	};
+	const identifierCharacter = (at: number) =>
+		/[-\w\u0080-￿]/.test(css[at] ?? "") ||
+		(css[at] === "\\" && !/[\n\f\r]/.test(css[at + 1] ?? ""));
+	// Reads an identifier with its escapes decoded, as the function name `u\72l` is `url`.
+	const identifier = (): string => {
+		let name = "";
+		while (
+			position < css.length &&
+			identifierCharacter(position)
+		) {
+			const character = css[position++]!;
+			name += character === "\\" ? escape() : character;
+		}
+		return name;
+	};
+	// Skips the rest of a bad URL token, through its closing parenthesis.
+	const skipBadUrl = () => {
+		while (position < css.length && css[position] !== ")") {
+			const character = css[position++]!;
+			if (
+				character === "\\" &&
+				!/[\n\f\r]/.test(css[position] ?? "")
+			)
+				escape();
+		}
+		position++;
+	};
 	while (position < css.length) {
 		if (css.startsWith("/*", position)) {
 			const end = css.indexOf("*/", position + 2);
@@ -463,31 +493,51 @@ function cssUrls(css: string): string[] {
 		if (character === '"' || character === "'") {
 			position++;
 			string(character);
-		} else if (character === "\\") {
+			continue;
+		}
+		if (!identifierCharacter(position)) {
 			position++;
-			escape();
-		} else if (
-			css.slice(position, position + 4).toLowerCase() ===
-				"url(" &&
-			!/[-\w\u0080-\uffff]/.test(css[position - 1] ?? "")
-		) {
-			position += 4;
-			while (cssWhitespace.test(css[position] ?? "")) position++;
-			const quote = css[position];
-			if (quote === '"' || quote === "'") {
-				position++;
-				urls.push(string(quote));
-				continue;
+			continue;
+		}
+		const name = identifier();
+		if (css[position] !== "(" || name.toLowerCase() !== "url")
+			continue;
+		position++;
+		while (cssWhitespace.test(css[position] ?? "")) position++;
+		const quote = css[position];
+		if (quote === '"' || quote === "'") {
+			position++;
+			urls.push(string(quote));
+			continue;
+		}
+		// An unquoted URL ends at `)`; whitespace may only precede it, and a
+		// quote, parenthesis or bad escape makes the whole token a bad URL.
+		let value = "";
+		let bad = false;
+		while (position < css.length && css[position] !== ")") {
+			const next = css[position]!;
+			if (cssWhitespace.test(next)) {
+				while (cssWhitespace.test(css[position] ?? ""))
+					position++;
+				bad = position < css.length && css[position] !== ")";
+				break;
 			}
-			let value = "";
-			while (position < css.length && css[position] !== ")") {
-				const next = css[position++]!;
-				if (next === "\\") value += escape();
-				else if (cssWhitespace.test(next)) break;
-				else value += next;
+			if (next === '"' || next === "'" || next === "(") {
+				bad = true;
+				break;
 			}
+			position++;
+			if (next !== "\\") value += next;
+			else if (/[\n\f\r]/.test(css[position] ?? "")) {
+				bad = true;
+				break;
+			} else value += escape();
+		}
+		if (bad) skipBadUrl();
+		else {
+			position++;
 			urls.push(value);
-		} else position++;
+		}
 	}
 	return urls;
 }
@@ -776,6 +826,7 @@ function servedUrls(
 	document: ClientDocument,
 	reference: string,
 	baseHref: string | undefined,
+	origin: string,
 	endpoint?: string,
 ): readonly string[] {
 	if (document.fallbackScope === undefined) return document.urls;
@@ -789,8 +840,10 @@ function servedUrls(
 			trimmed,
 		);
 		if (!scheme) return false;
+		// Only the document's own scheme makes `scheme:path` relative.
 		return (
-			!/^https?$/i.test(scheme[1]!) || /^[\\/]/.test(scheme[2]!)
+			`${scheme[1]!.toLowerCase()}:` !==
+				new URL(origin).protocol || /^[\\/]/.test(scheme[2]!)
 		);
 	};
 	// A browser ignores a data:, javascript: or unparsable base and uses the
@@ -798,7 +851,7 @@ function servedUrls(
 	const base =
 		baseHref !== undefined &&
 		!/^(?:data|javascript):/i.test(urlInput(baseHref)) &&
-		URL.canParse(baseHref, unknownOrigin)
+		URL.canParse(baseHref, origin)
 			? baseHref
 			: undefined;
 	if (
@@ -858,6 +911,7 @@ function requestsEndpoint(
 						document,
 						reference,
 						references.baseHref,
+						origin,
 						endpoint,
 					),
 					references.baseHref,
@@ -897,7 +951,12 @@ function requestsServerIsland(
 		for (const references of documentReferences(document))
 			for (const target of references.requests)
 				for (const documentBase of documentBases(
-					servedUrls(document, target, references.baseHref),
+					servedUrls(
+						document,
+						target,
+						references.baseHref,
+						origin,
+					),
 					references.baseHref,
 					origin,
 				)) {
