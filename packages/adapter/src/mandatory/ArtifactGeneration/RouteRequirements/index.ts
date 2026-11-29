@@ -769,27 +769,33 @@ function documentReferences(
 	// An iframe `srcdoc` is a document of its own that the browser loads too.
 	// Its fallback base URL is the parent's base, so its own `<base>` is
 	// resolved against that, and without one it takes the parent's. Scripting
-	// is one setting for the page and its frames, so a `<noscript>` in any of
-	// them parses the whole tree both ways.
+	// starts as one setting for the page, so a `<noscript>` in any document
+	// parses the whole tree both ways; a sandboxed frame without
+	// `allow-scripts` then runs its srcdoc with scripting disabled.
 	const parseTree = (scriptingEnabled: boolean) => {
 		const tree: DocumentReferences[] = [];
 		let noscript = false;
 		const pending: {
 			source: string;
 			inherited: readonly string[];
-		}[] = [{ source: document.html, inherited: [] }];
+			scriptingEnabled: boolean;
+		}[] = [
+			{ source: document.html, inherited: [], scriptingEnabled },
+		];
 		for (let next = pending.pop(); next; next = pending.pop()) {
 			noscript ||= /<noscript/i.test(next.source);
 			const { references: parsed, srcdocs } = parseReferences(
 				next.source,
-				scriptingEnabled,
+				next.scriptingEnabled,
 				next.inherited,
 			);
 			tree.push(parsed);
-			for (const srcdoc of srcdocs)
+			for (const { source, scriptsAllowed } of srcdocs)
 				pending.push({
-					source: srcdoc,
+					source,
 					inherited: parsed.bases,
+					scriptingEnabled:
+						next.scriptingEnabled && scriptsAllowed,
 				});
 		}
 		return { tree, noscript };
@@ -814,14 +820,19 @@ function parseReferences(
 	source: string,
 	scriptingEnabled: boolean,
 	inheritedBases: readonly string[],
-): { references: DocumentReferences; srcdocs: string[] } {
+): {
+	references: DocumentReferences;
+	/** Each iframe srcdoc, and whether its sandbox, if any, allows scripts. */
+	srcdocs: { source: string; scriptsAllowed: boolean }[];
+} {
 	const references: DocumentReferences = {
 		bases: inheritedBases,
 		urls: [],
 		requests: [],
 	};
 	let baseHref: string | undefined;
-	const srcdocs: string[] = [];
+	const srcdocs: { source: string; scriptsAllowed: boolean }[] =
+		[];
 	// Walks in tree order without recursion, so deep markup cannot exhaust the stack.
 	const pending = [
 		...parse(source, { scriptingEnabled }).childNodes,
@@ -877,7 +888,17 @@ function parseReferences(
 				references.requests.push(href);
 			if (node.tagName === "iframe") {
 				const srcdoc = attribute(node, "srcdoc");
-				if (srcdoc !== undefined) srcdocs.push(srcdoc);
+				const sandbox = attribute(node, "sandbox");
+				if (srcdoc !== undefined)
+					srcdocs.push({
+						source: srcdoc,
+						scriptsAllowed:
+							sandbox === undefined ||
+							sandbox
+								.toLowerCase()
+								.split(/[\t\n\f\r ]+/)
+								.includes("allow-scripts"),
+					});
 			}
 			if (node.tagName === "script")
 				for (const [, literal = ""] of textContent(

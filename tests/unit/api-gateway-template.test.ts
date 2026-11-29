@@ -3650,6 +3650,32 @@ describe("full review 6103364945 regressions", () => {
 		).toEqual([imageRoute]);
 	});
 
+	it.each([
+		{ sandbox: "sandbox", required: true },
+		{ sandbox: 'sandbox="allow-scripts"', required: false },
+	])(
+		"parses a srcdoc with scripting disabled in a frame with $sandbox",
+		({ sandbox, required }) => {
+			// With the page's scripting enabled, its noscript CDN base is text; a
+			// sandbox without allow-scripts parses the frame's noscript as markup.
+			expect(
+				requiredOnDemandRoutes({
+					base: "/",
+					resolvedRoutes: [imageRoute],
+					clientDocuments: [
+						{
+							urls: ["/"],
+							html: `<noscript><base href="https://cdn.example/"></noscript><iframe ${sandbox} srcdoc="&lt;noscript&gt;&lt;img src='/_image?href=x'&gt;&lt;/noscript&gt;"></iframe>`,
+						},
+					],
+					hasServerIslands: false,
+					hasRuntimeImages: false,
+					imageEndpoint: "/_image",
+				}),
+			).toEqual(required ? [imageRoute] : []);
+		},
+	);
+
 	it("bounds recursive 404 fallback depths by upward navigation only", () => {
 		expect(
 			requiredOnDemandRoutes({
