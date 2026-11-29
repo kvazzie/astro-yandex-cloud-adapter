@@ -3868,6 +3868,46 @@ describe("full review 6103760585 regressions", () => {
 		).toEqual([route]);
 	});
 
+	it("scans a public 404 file at every URL the Gateway serves it at", () => {
+		const notFound = {
+			type: "page",
+			origin: "project",
+			pattern: "/404",
+			isPrerendered: true,
+			patternRegex: /^\/404\/$/,
+		} as unknown as IntegrationResolvedRoute;
+		const documents = clientDocuments({
+			base: "/",
+			clientDirectory: new URL("file:///build/client/"),
+			clientFiles: ["404/index.html"],
+			clientHtml: new Map([
+				["404/index.html", '<img src="_image?href=x">'],
+			]),
+			pages: [{ pathname: "404/" }],
+			resolvedRoutes: [notFound],
+			emittedAssets: new Map(),
+			hasFunction: true,
+			trailingSlash: "always",
+			buildFormat: "directory",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		// A Manifest 404 page is served at both spellings; from `/404` the
+		// reference requests `/_image`.
+		expect(documents[0]?.urls).toEqual(["/404/", "/404"]);
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [imageRoute],
+				clientDocuments: documents,
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toEqual([imageRoute]);
+	});
+
 	it("serves a public file at a bodyless page's output path", () => {
 		const page = {
 			type: "page",

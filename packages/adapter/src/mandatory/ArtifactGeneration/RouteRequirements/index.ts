@@ -389,10 +389,14 @@ export function clientDocuments(
 		);
 		if (!file) continue;
 		const publicUrl = publicPageUrl(evidence, url);
-		const emitters = [...(pageEmitters.get(file) ?? [])];
+		const owner = pageOwner(
+			[...(pageEmitters.get(file) ?? [])],
+			evidence.resolvedRoutes,
+			url,
+		);
 		const notFound =
-			emitters.length === 1 &&
-			isNotFoundPage(evidence, emitters[0]!.pattern, publicUrl);
+			owner !== undefined &&
+			isNotFoundPage(evidence, owner.pattern, publicUrl);
 		if (notFound && evidence.recursive404 === true)
 			fallbackScopes.set(file, notFoundScope(publicUrl));
 		add(
@@ -1347,6 +1351,24 @@ export function requiredOnDemandRoutes(
 	);
 }
 
+/**
+ * The page route that owns a page's file: its one emitter, or, for a file no
+ * page reported writing, the route whose pattern matches the URL. Such a file
+ * is a public file at the page's output path (`public/empty/index.html` beside
+ * a bodyless `/empty/`), which the static host serves there, as the merge-base
+ * planner identified it. Conflicting emitters own nothing.
+ */
+function pageOwner(
+	emitters: readonly IntegrationResolvedRoute[],
+	routes: readonly IntegrationResolvedRoute[],
+	url: string,
+): IntegrationResolvedRoute | undefined {
+	if (emitters.length === 1) return emitters[0];
+	return emitters.length === 0
+		? publicFileRoute(routes, url)
+		: undefined;
+}
+
 /** The prerendered page route that owns a URL by its pattern alone. */
 function publicFileRoute(
 	routes: readonly IntegrationResolvedRoute[],
@@ -1442,16 +1464,7 @@ export function reconcileRoutes(
 			continue;
 		}
 		const emitters = [...(pageEmitters.get(file) ?? [])];
-		// A file no page reported writing is a public file at the page's output
-		// path (`public/empty/index.html` beside a bodyless `/empty/`); the static
-		// host serves it there, so the page's route is the one whose pattern
-		// matches the URL, as the merge-base planner identified it.
-		const route =
-			emitters.length === 1
-				? emitters[0]
-				: emitters.length === 0
-					? publicFileRoute(resolvedRoutes, url)
-					: undefined;
+		const route = pageOwner(emitters, resolvedRoutes, url);
 		if (!route)
 			throw new Error(
 				emitters.length === 0
