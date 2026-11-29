@@ -3631,6 +3631,25 @@ describe("full review 6103364945 regressions", () => {
 		).toEqual([route]);
 	});
 
+	it("parses a srcdoc document with scripting enabled when only it has noscript", () => {
+		// With scripting enabled the noscript base is text, so the image is local.
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [imageRoute],
+				clientDocuments: [
+					{
+						urls: ["/"],
+						html: `<iframe srcdoc="&lt;noscript&gt;&lt;base href='https://cdn.example/'&gt;&lt;/noscript&gt;&lt;img src='_image?href=x'&gt;"></iframe>`,
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toEqual([imageRoute]);
+	});
+
 	it("bounds recursive 404 fallback depths by upward navigation only", () => {
 		expect(
 			requiredOnDemandRoutes({

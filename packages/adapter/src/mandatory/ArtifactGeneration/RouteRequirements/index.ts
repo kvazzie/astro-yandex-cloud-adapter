@@ -766,31 +766,38 @@ function documentReferences(
 ): readonly DocumentReferences[] {
 	const cached = parsedDocuments.get(document);
 	if (cached?.html === document.html) return cached.references;
-	const references: DocumentReferences[] = [];
-	for (const scriptingEnabled of /<noscript/i.test(document.html)
-		? [false, true]
-		: [false]) {
-		// An iframe `srcdoc` is a document of its own that the browser loads too.
-		// Its fallback base URL is the parent's base, so its own `<base>` is
-		// resolved against that, and without one it takes the parent's.
+	// An iframe `srcdoc` is a document of its own that the browser loads too.
+	// Its fallback base URL is the parent's base, so its own `<base>` is
+	// resolved against that, and without one it takes the parent's. Scripting
+	// is one setting for the page and its frames, so a `<noscript>` in any of
+	// them parses the whole tree both ways.
+	const parseTree = (scriptingEnabled: boolean) => {
+		const tree: DocumentReferences[] = [];
+		let noscript = false;
 		const pending: {
 			source: string;
 			inherited: readonly string[];
 		}[] = [{ source: document.html, inherited: [] }];
 		for (let next = pending.pop(); next; next = pending.pop()) {
+			noscript ||= /<noscript/i.test(next.source);
 			const { references: parsed, srcdocs } = parseReferences(
 				next.source,
 				scriptingEnabled,
 				next.inherited,
 			);
-			references.push(parsed);
+			tree.push(parsed);
 			for (const srcdoc of srcdocs)
 				pending.push({
 					source: srcdoc,
 					inherited: parsed.bases,
 				});
 		}
-	}
+		return { tree, noscript };
+	};
+	const withoutScripting = parseTree(false);
+	const references = withoutScripting.noscript
+		? [...withoutScripting.tree, ...parseTree(true).tree]
+		: withoutScripting.tree;
 	parsedDocuments.set(document, {
 		html: document.html,
 		references,
