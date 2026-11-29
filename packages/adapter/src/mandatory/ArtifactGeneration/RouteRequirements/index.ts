@@ -332,27 +332,28 @@ export function clientDocuments(
 			route.pattern,
 		) ?? []) {
 			const file = clientFile(evidence.clientDirectory, asset);
-			if (!evidence.clientHtml.has(file)) {
-				servedByRoutes.add(
-					publicPageUrl(
-						evidence,
-						endpointUrl(route, file, evidence.trailingSlash),
-					),
-				);
-				continue;
-			}
-			add(
-				file,
-				publicPageUrl(
-					evidence,
-					endpointUrl(route, file, evidence.trailingSlash),
-				),
+			const publicUrl = publicPageUrl(
+				evidence,
+				endpointUrl(route, file, evidence.trailingSlash),
+			);
+			const alias =
 				routeTrailingSlash(
 					"endpoint",
 					route.pattern,
 					evidence.trailingSlash,
-				) === "ignore",
-			);
+				) === "ignore";
+			if (evidence.clientHtml.has(file))
+				add(file, publicUrl, alias);
+			else {
+				// The Gateway serves a non-HTML endpoint at both spellings too.
+				servedByRoutes.add(publicUrl);
+				if (alias && publicUrl !== "/")
+					servedByRoutes.add(
+						publicUrl.endsWith("/")
+							? publicUrl.slice(0, -1)
+							: `${publicUrl}/`,
+					);
+			}
 		}
 	}
 	// The Gateway also serves a recursive 404 page at its scope's own URLs when no
@@ -413,7 +414,8 @@ interface DocumentReferences {
 	requests: string[];
 }
 
-const urlAttribute = /^(?:src|href|poster|content|data-.+)$/;
+// Resource attributes, plus `data-src`, the common lazy-loading source.
+const urlAttribute = /^(?:src|href|poster|content|data-src)$/;
 const cssWhitespace = /[\t\n\f\r ]/;
 
 /**
@@ -457,7 +459,7 @@ function cssUrls(css: string): string[] {
 		return value;
 	};
 	const identifierCharacter = (at: number) =>
-		/[-\w\u0080-￿]/.test(css[at] ?? "") ||
+		/[-\w\u0080-\uffff]/.test(css[at] ?? "") ||
 		(css[at] === "\\" && !/[\n\f\r]/.test(css[at + 1] ?? ""));
 	// Reads an identifier with its escapes decoded, as the function name `u\72l` is `url`.
 	const identifier = (): string => {
@@ -483,6 +485,10 @@ function cssUrls(css: string): string[] {
 		}
 		position++;
 	};
+	// Parenthesis depth, and the depths at which an image-set() is open: a
+	// string directly inside image-set() is an image URL, other strings are not.
+	let depth = 0;
+	const imageSets: number[] = [];
 	while (position < css.length) {
 		if (css.startsWith("/*", position)) {
 			const end = css.indexOf("*/", position + 2);
@@ -492,21 +498,39 @@ function cssUrls(css: string): string[] {
 		const character = css[position]!;
 		if (character === '"' || character === "'") {
 			position++;
-			string(character);
+			const value = string(character);
+			if (imageSets.at(-1) === depth) urls.push(value);
+			continue;
+		}
+		if (character === "(" || character === ")") {
+			position++;
+			if (character === "(") depth++;
+			else {
+				if (imageSets.at(-1) === depth) imageSets.pop();
+				depth = Math.max(0, depth - 1);
+			}
 			continue;
 		}
 		if (!identifierCharacter(position)) {
 			position++;
 			continue;
 		}
-		const name = identifier();
-		if (css[position] !== "(" || name.toLowerCase() !== "url")
+		const name = identifier().toLowerCase();
+		if (css[position] !== "(") continue;
+		if (name === "image-set" || name === "-webkit-image-set") {
+			position++;
+			depth++;
+			imageSets.push(depth);
 			continue;
+		}
+		if (name !== "url") continue;
 		position++;
 		while (cssWhitespace.test(css[position] ?? "")) position++;
 		const quote = css[position];
 		if (quote === '"' || quote === "'") {
+			// url("...") is a function; its closing parenthesis follows the string.
 			position++;
+			depth++;
 			urls.push(string(quote));
 			continue;
 		}
@@ -696,7 +720,11 @@ function parseReferences(
 			node.namespaceURI === html.NS.HTML;
 		for (const { name, value } of node.attrs) {
 			// A base URL only resolves other references; it is not itself a request.
-			if (name === "srcset" || name === "imagesrcset")
+			if (
+				name === "srcset" ||
+				name === "imagesrcset" ||
+				name === "data-srcset"
+			)
 				// A loop, not a spread: a generated srcset can exceed the argument limit.
 				for (const url of srcsetUrls(value))
 					references.urls.push(url);
@@ -1088,10 +1116,22 @@ export function reconcileRoutes(
 			files,
 			pageEmitters,
 		);
-		if (!file)
-			throw new Error(
-				`Could not match the Prerendered Route ${url} to a Client Artifact file.`,
-			);
+		if (!file) {
+			// Astro lists a page before rendering it and writes no file for a
+			// bodyless response; only a file it reports writing must exist.
+			const name = url.replace(/^\/+|\/+$/g, "");
+			const emitted =
+				url === "/"
+					? ["index.html"]
+					: [`${name}.html`, `${name}/index.html`];
+			if (
+				emitted.some((candidate) => pageEmitters.has(candidate))
+			)
+				throw new Error(
+					`Could not match the Prerendered Route ${url} to a Client Artifact file.`,
+				);
+			continue;
+		}
 		const emitters = [...(pageEmitters.get(file) ?? [])];
 		const route =
 			emitters.length === 1 ? emitters[0] : undefined;
