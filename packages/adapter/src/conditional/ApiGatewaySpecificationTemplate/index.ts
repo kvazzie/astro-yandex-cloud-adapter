@@ -45,13 +45,20 @@ type Segment = {
 
 /** Converts supported Astro segments without broadening a compound parameter. */
 function gatewayPattern(pattern: string): string {
+	// Astro allows a repeated name such as `/[id]/copy/[id]`; OpenAPI needs each
+	// path parameter once, so a repeat gets a distinct Gateway name.
+	const names = new Set<string>();
 	return pattern
 		.split("/")
 		.map((segment) => {
 			const dynamic =
 				/^\[(\.\.\.)?([A-Za-z_][A-Za-z_0-9]*)\]$/.exec(segment);
-			if (dynamic)
-				return `{${dynamic[2]}${dynamic[1] ? "+" : ""}}`;
+			if (dynamic) {
+				let name = dynamic[2]!;
+				while (names.has(name)) name += "_";
+				names.add(name);
+				return `{${name}${dynamic[1] ? "+" : ""}}`;
+			}
 			if (/[[\]{}]/.test(segment)) {
 				throw new Error(
 					`API Gateway cannot faithfully represent Astro route ${pattern}: compound or invalid parameter segments are unsupported. Use a whole-segment parameter, a static route, or your own compatible router.`,
@@ -193,33 +200,46 @@ function validatePriorities(
 ): void {
 	// Paths are unique here, so two fixed paths never overlap. Comparing each
 	// templated path with every other path keeps the work linear in fixed paths.
-	const templated = routes.filter(({ path }) =>
-		path.includes("{"),
-	);
-	const fixed = routes.filter(({ path }) => !path.includes("{"));
-	for (const [index, a] of templated.entries()) {
-		for (const b of [...templated.slice(index + 1), ...fixed]) {
-			if (a.artifactId === b.artifactId) continue;
-			if (!a.matchedByAstro || !b.matchedByAstro) continue;
-			const witness = overlappingPath(a.path, b.path);
-			if (
-				!witness ||
-				!astroMatches(a, witness, base) ||
-				!astroMatches(b, witness, base)
-			)
-				continue;
-			const gateway = gatewayPriority(a.path, b.path);
-			const astro = a.priority - b.priority;
-			if (
-				!gateway ||
-				!astro ||
-				Math.sign(gateway) !== Math.sign(astro)
-			) {
-				throw new Error(
-					`API Gateway cannot preserve Astro route priority between ${a.source} and ${b.source} at ${witness}. Use one shared Function Artifact for overlapping on-demand routes, remove the overlap, or supply a compatible user-owned router.`,
-				);
-			}
+	// Routes of one Serving Artifact never conflict, so each templated route is
+	// compared only with routes of other artifacts.
+	const templated = new Map<string, GatewayRoute[]>();
+	const fixed: GatewayRoute[] = [];
+	for (const route of routes)
+		if (!route.path.includes("{")) fixed.push(route);
+		else {
+			const group = templated.get(route.artifactId) ?? [];
+			group.push(route);
+			templated.set(route.artifactId, group);
 		}
+	const groups = [...templated.values()];
+	for (const [groupIndex, group] of groups.entries()) {
+		const others = [
+			...groups.slice(groupIndex + 1).flat(),
+			...fixed,
+		];
+		for (const a of group)
+			for (const b of others) {
+				if (a.artifactId === b.artifactId) continue;
+				if (!a.matchedByAstro || !b.matchedByAstro) continue;
+				const witness = overlappingPath(a.path, b.path);
+				if (
+					!witness ||
+					!astroMatches(a, witness, base) ||
+					!astroMatches(b, witness, base)
+				)
+					continue;
+				const gateway = gatewayPriority(a.path, b.path);
+				const astro = a.priority - b.priority;
+				if (
+					!gateway ||
+					!astro ||
+					Math.sign(gateway) !== Math.sign(astro)
+				) {
+					throw new Error(
+						`API Gateway cannot preserve Astro route priority between ${a.source} and ${b.source} at ${witness}. Use one shared Function Artifact for overlapping on-demand routes, remove the overlap, or supply a compatible user-owned router.`,
+					);
+				}
+			}
 	}
 }
 
