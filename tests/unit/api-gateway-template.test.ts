@@ -3060,3 +3060,126 @@ describe("full review 6102706278 regressions", () => {
 		},
 	);
 });
+
+describe("full review 6102910974 regressions", () => {
+	it("reaches the size guard without comparing every recursive 404 scope alias with every on-demand route", () => {
+		const count = 3_000;
+		const artifactId = "client:primary" as Extract<
+			RoutePlan["routes"][number],
+			{ kind: "prerendered" }
+		>["paths"][number]["artifactId"];
+		const notFoundPages = Array.from(
+			{ length: count },
+			(_, index) => ({
+				url: `/docs/s${index}/404`,
+				objectKey: `docs/s${index}/404/index.html`,
+				artifactId,
+			}),
+		);
+		const patterns = Array.from(
+			{ length: count },
+			(_, index) => `/api/r${index}/[id]`,
+		);
+		const manifest = defineDeploymentManifest({
+			schemaVersion: 1,
+			adapter: { version: "0.1.0-beta.0" },
+			target: Targets.ObjectStorageCloudFunctionsTarget,
+			modifiers: { apiGateway: true, recursive404: true },
+			gatewayTemplate: { path: "api-gateway.yaml" },
+			base: "/",
+			artifacts: {
+				client: { id: "client:primary", path: "client" },
+				functions: [
+					{
+						id: "function:shared",
+						path: "function",
+						runtime: "nodejs22",
+						entrypoint: "index.handler",
+					},
+				],
+			},
+			routes: {
+				prerendered: notFoundPages.map((page) => ({
+					kind: "page",
+					...page,
+				})),
+				onDemand: patterns.map((pattern) => ({
+					kind: "endpoint",
+					pattern,
+					artifactId: "function:shared",
+				})),
+				notFound: notFoundPages.map((page, index) => ({
+					scope: `/docs/s${index}`,
+					...page,
+				})),
+			},
+		});
+		expect(() =>
+			generateApiGatewaySpecificationTemplate(manifest, {
+				base: "/",
+				trailingSlash: "ignore",
+				routes: [
+					{
+						kind: "prerendered",
+						routeKind: "page",
+						pattern: "/docs/[scope]/404",
+						priority: count,
+						patternRegex: "^.*$",
+						paths: notFoundPages,
+					},
+					...patterns.map((pattern, index) => ({
+						kind: "on-demand" as const,
+						routeKind: "endpoint" as const,
+						pattern,
+						priority: index,
+						patternRegex: "^.*$",
+						origin: "project" as const,
+						artifactId: "function:shared" as Extract<
+							RoutePlan["routes"][number],
+							{ kind: "on-demand" }
+						>["artifactId"],
+					})),
+				],
+			}),
+		).toThrow(/exceeding the 3.5 MB limit/);
+	}, 5_000);
+
+	it.each([
+		{ file: "api/report ", url: "/api/report%20" },
+		{ file: "api/a\tb", url: "/api/a%09b" },
+	])(
+		"keeps spaces and controls of the emitted endpoint file $file in its URL",
+		({ file, url }) => {
+			const clientDirectory = new URL("file:///build/client/");
+			const route = {
+				type: "endpoint",
+				origin: "project",
+				pattern: "/api/[slug]",
+				isPrerendered: true,
+				patternRegex: /^.*$/,
+			} as unknown as IntegrationResolvedRoute;
+			const plan = reconcileRoutes({
+				base: "/",
+				clientDirectory,
+				clientFiles: [file],
+				clientHtml: new Map(),
+				pages: [],
+				resolvedRoutes: [route],
+				emittedAssets: new Map([
+					[
+						route.pattern,
+						[pathToFileURL(`/build/client/${file}`)],
+					],
+				]),
+				hasFunction: false,
+				trailingSlash: "never",
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			});
+			expect(plan.routes[0]).toMatchObject({
+				paths: [{ url, objectKey: file }],
+			});
+		},
+	);
+});
