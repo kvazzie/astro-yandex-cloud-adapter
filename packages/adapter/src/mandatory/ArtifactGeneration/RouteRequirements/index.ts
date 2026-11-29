@@ -486,8 +486,12 @@ export function clientDocuments(
 
 /** What a browser reads from an emitted document: its base and the URLs it requests. */
 interface DocumentReferences {
-	/** The `href` of the first `<base>` element in the document tree. */
-	baseHref: string | undefined;
+	/**
+	 * The `href` of the first `<base>` element of each document from the page
+	 * down to this one: a srcdoc document's fallback base URL is its parent's
+	 * base, so the hrefs resolve in order, each against the one before.
+	 */
+	bases: readonly string[];
 	/** URL attribute values and CSS `url()` references, with character references decoded. */
 	urls: string[];
 	/** `<link href>` values and `fetch("…")` targets in scripts. */
@@ -769,24 +773,21 @@ function documentReferences(
 		// An iframe `srcdoc` is a document of its own that the browser loads too.
 		// Its fallback base URL is the parent's base, so its own `<base>` is
 		// resolved against that, and without one it takes the parent's.
-		const pending: { source: string; inheritedBase?: string }[] =
-			[{ source: document.html }];
+		const pending: {
+			source: string;
+			inherited: readonly string[];
+		}[] = [{ source: document.html, inherited: [] }];
 		for (let next = pending.pop(); next; next = pending.pop()) {
 			const { references: parsed, srcdocs } = parseReferences(
 				next.source,
 				scriptingEnabled,
+				next.inherited,
 			);
-			parsed.baseHref =
-				parsed.baseHref === undefined
-					? next.inheritedBase
-					: nestedBase(parsed.baseHref, next.inheritedBase);
 			references.push(parsed);
 			for (const srcdoc of srcdocs)
 				pending.push({
 					source: srcdoc,
-					...(parsed.baseHref === undefined
-						? {}
-						: { inheritedBase: parsed.baseHref }),
+					inherited: parsed.bases,
 				});
 		}
 	}
@@ -805,12 +806,14 @@ function documentReferences(
 function parseReferences(
 	source: string,
 	scriptingEnabled: boolean,
+	inheritedBases: readonly string[],
 ): { references: DocumentReferences; srcdocs: string[] } {
 	const references: DocumentReferences = {
-		baseHref: undefined,
+		bases: inheritedBases,
 		urls: [],
 		requests: [],
 	};
+	let baseHref: string | undefined;
 	const srcdocs: string[] = [];
 	// Walks in tree order without recursion, so deep markup cannot exhaust the stack.
 	const pending = [
@@ -853,7 +856,7 @@ function parseReferences(
 				({ name }) => name === "href",
 			)?.value;
 			if (node.tagName === "base" && href !== undefined)
-				references.baseHref ??= href;
+				baseHref ??= href;
 			// Astro preloads an island with `<link rel="preload" as="fetch">`.
 			if (
 				node.tagName === "link" &&
@@ -889,59 +892,9 @@ function parseReferences(
 		)
 			pending.push(node.childNodes[index]!);
 	}
+	if (baseHref !== undefined)
+		references.bases = [...inheritedBases, baseHref];
 	return { references, srcdocs };
-}
-
-/**
- * A srcdoc document's `<base href>` resolved against the parent's base, as a
- * browser resolves it, so one href carries the whole chain. A data: or
- * javascript: base is ignored and the other applies. Against a relative parent
- * base the result stays relative to the page URL: both are resolved below a
- * sentinel directory deep enough that no `..` reaches its root, and the result
- * is spelled relative to that directory again.
- */
-function nestedBase(
-	child: string,
-	parent: string | undefined,
-): string {
-	const ignored = (value: string) =>
-		/^(?:data|javascript):/i.test(urlInput(value));
-	if (parent === undefined || ignored(parent)) return child;
-	if (ignored(child)) return parent;
-	if (URL.canParse(parent))
-		return URL.canParse(child, parent)
-			? new URL(child, parent).href
-			: parent;
-	if (URL.canParse(child)) return child;
-	const segmentCount = (value: string) =>
-		(urlInput(value).split(/[?#]/, 1)[0] ?? "").split(/[\\/]/)
-			.length;
-	const depth = segmentCount(parent) + segmentCount(child) + 1;
-	const directory = Array.from(
-		{ length: depth },
-		(_, index) => `s${index}`,
-	);
-	const pageName = "srcdoc-parent-page";
-	const page = `https://base.invalid/${directory.join("/")}/${pageName}`;
-	if (!URL.canParse(parent, page)) return child;
-	const parentUrl = new URL(parent, page);
-	if (!URL.canParse(child, parentUrl)) return parent;
-	const resolved = new URL(child, parentUrl);
-	const suffix = `${resolved.search}${resolved.hash}`;
-	// A root-relative parent fixes the path from the root.
-	const parentInput = urlInput(parent);
-	if (
-		/^[\\/]/.test(parentInput) &&
-		!/^[\\/]{2}/.test(parentInput)
-	)
-		return `${resolved.pathname}${suffix}`;
-	const parts = resolved.pathname.split("/").slice(1);
-	let kept = 0;
-	while (kept < depth && parts[kept] === directory[kept]) kept++;
-	const rest = parts.slice(kept).join("/");
-	if (kept === depth && rest === pageName) return suffix;
-	const relative = `${"../".repeat(depth - kept)}${rest}`;
-	return `${relative || "./"}${suffix}`;
 }
 
 /**
@@ -951,20 +904,25 @@ function nestedBase(
  */
 function documentBases(
 	urls: readonly string[],
-	href: string | undefined,
+	hrefs: readonly string[],
 	origin: string,
 ): string[] {
 	return urls.map((url) => {
-		const document = `${origin}${url}`;
-		const base =
-			href !== undefined && URL.canParse(href, document)
-				? new URL(href, document)
+		// A browser ignores a data:, javascript: or unparsable base, keeping the
+		// base it had; each srcdoc document's base resolves against its parent's.
+		let base = `${origin}${url}`;
+		for (const href of hrefs) {
+			const next = URL.canParse(href, base)
+				? new URL(href, base)
 				: undefined;
-		return base &&
-			base.protocol !== "data:" &&
-			base.protocol !== "javascript:"
-			? base.href
-			: document;
+			if (
+				next &&
+				next.protocol !== "data:" &&
+				next.protocol !== "javascript:"
+			)
+				base = next.href;
+		}
+		return base;
 	});
 }
 
@@ -1095,7 +1053,7 @@ function urlInput(value: string): string {
 function servedUrls(
 	document: ClientDocument,
 	reference: string,
-	baseHref: string | undefined,
+	hrefs: readonly string[],
 	origin: string,
 	endpoint?: string,
 ): readonly string[] {
@@ -1116,18 +1074,15 @@ function servedUrls(
 				new URL(origin).protocol || /^[\\/]/.test(scheme[2]!)
 		);
 	};
-	// A browser ignores a data:, javascript: or unparsable base and uses the
-	// document URL, so such a base neither fixes the depth nor climbs.
-	const base =
-		baseHref !== undefined &&
-		!/^(?:data|javascript):/i.test(urlInput(baseHref)) &&
-		URL.canParse(baseHref, origin)
-			? baseHref
-			: undefined;
-	if (
-		pathIndependent(reference) ||
-		(base !== undefined && pathIndependent(base))
-	)
+	// A browser ignores a data:, javascript: or unparsable base and keeps the
+	// one it had, so such a base neither fixes the depth nor climbs. Any base in
+	// the chain that does not depend on the page path fixes every later one.
+	const bases = hrefs.filter(
+		(href) =>
+			!/^(?:data|javascript):/i.test(urlInput(href)) &&
+			URL.canParse(href, origin),
+	);
+	if (pathIndependent(reference) || bases.some(pathIndependent))
 		return document.urls;
 	const scope =
 		document.fallbackScope === "/" ? "" : document.fallbackScope;
@@ -1147,7 +1102,8 @@ function servedUrls(
 		return count;
 	};
 	const climb =
-		climbs(reference) + (base === undefined ? 0 : climbs(base));
+		climbs(reference) +
+		bases.reduce((total, href) => total + climbs(href), 0);
 	// A reference reaches the endpoint from a document in the endpoint's own
 	// directory or any of its ancestors inside the scope, after climbing out of
 	// the segments below it; segment names do not matter once climbed. A
@@ -1194,11 +1150,11 @@ function requestsEndpoint(
 					servedUrls(
 						document,
 						reference,
-						references.baseHref,
+						references.bases,
 						origin,
 						endpoint,
 					),
-					references.baseHref,
+					references.bases,
 					origin,
 				)) {
 					const resolved = URL.canParse(reference, base)
@@ -1235,13 +1191,8 @@ function requestsServerIsland(
 		for (const references of documentReferences(document))
 			for (const target of references.requests)
 				for (const documentBase of documentBases(
-					servedUrls(
-						document,
-						target,
-						references.baseHref,
-						origin,
-					),
-					references.baseHref,
+					servedUrls(document, target, references.bases, origin),
+					references.bases,
 					origin,
 				)) {
 					const resolved = URL.canParse(target, documentBase)

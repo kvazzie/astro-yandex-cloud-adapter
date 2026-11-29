@@ -3538,6 +3538,52 @@ describe("full review 6103364945 regressions", () => {
 		).toEqual([imageRoute]);
 	});
 
+	it.each([
+		{
+			parent: ".",
+			child: "/",
+			src: "_image?href=x",
+			required: true,
+		},
+		{
+			parent: "https:assets/",
+			child: "icons/",
+			src: "../../../_image?href=x",
+			required: true,
+		},
+		{
+			parent: "/assets/",
+			child: "//cdn.example/images/",
+			src: "../_image?href=x",
+			required: false,
+		},
+		{
+			parent: "assets/",
+			child: "../api:v1/",
+			src: "../../_image?href=x",
+			required: true,
+		},
+	])(
+		"resolves srcdoc base $child after parent base $parent as a browser does",
+		({ parent, child, src, required }) => {
+			expect(
+				requiredOnDemandRoutes({
+					base: "/",
+					resolvedRoutes: [imageRoute],
+					clientDocuments: [
+						{
+							urls: ["/docs/page"],
+							html: `<base href="${parent}"><iframe srcdoc="&lt;base href='${child}'&gt;&lt;img src='${src}'&gt;"></iframe>`,
+						},
+					],
+					hasServerIslands: false,
+					hasRuntimeImages: false,
+					imageEndpoint: "/_image",
+				}),
+			).toEqual(required ? [imageRoute] : []);
+		},
+	);
+
 	it("counts a `..` hidden by tabs when bounding recursive 404 fallback depths", () => {
 		const route = {
 			...imageRoute,
