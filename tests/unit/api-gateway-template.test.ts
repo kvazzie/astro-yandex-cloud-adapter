@@ -4203,3 +4203,370 @@ describe("full review 6103991332 regressions", () => {
 		).toMatchObject({ priority: count - 1 });
 	}, 5_000);
 });
+
+describe("full review 6104213043 regressions", () => {
+	const imageRoute = {
+		type: "endpoint",
+		origin: "internal",
+		pattern: "/_image",
+		isPrerendered: false,
+	} as IntegrationResolvedRoute;
+
+	it("reports a page's missing reported file instead of serving a public file at the other path", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		const slug = {
+			type: "page",
+			origin: "project",
+			pattern: "/[...slug]",
+			entrypoint: "src/pages/[...slug].astro",
+			isPrerendered: true,
+			patternRegex: /^.*$/,
+		} as unknown as IntegrationResolvedRoute;
+		expect(() =>
+			reconcileRoutes({
+				base: "/",
+				clientDirectory,
+				// Only a public `guide/index.html`; the reported `guide.html` is missing.
+				clientFiles: ["guide/index.html"],
+				clientHtml: new Map(),
+				pages: [{ pathname: "guide/" }],
+				resolvedRoutes: [slug],
+				emittedAssets: new Map([
+					[
+						slug.pattern,
+						[new URL("guide.html", clientDirectory)],
+					],
+				]),
+				hasFunction: false,
+				trailingSlash: "always",
+				buildFormat: "preserve",
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toThrow(/Could not match the Prerendered Route \/guide\//);
+	});
+
+	it("does not give a page another route's file when the build format is unknown", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		const guide = {
+			type: "page",
+			origin: "project",
+			pattern: "/guide",
+			isPrerendered: true,
+			patternRegex: /^\/guide\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		const guideIndex = {
+			type: "page",
+			origin: "project",
+			pattern: "/guide/index",
+			isPrerendered: true,
+			patternRegex: /^\/guide\/index\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		// `/guide` is bodyless; a public `guide.html` sits at its output path.
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory,
+			clientFiles: ["guide.html", "guide/index.html"],
+			clientHtml: new Map(),
+			pages: [
+				{ pathname: "guide" },
+				{ pathname: "guide/index" },
+			],
+			resolvedRoutes: [guide, guideIndex],
+			emittedAssets: new Map([
+				[
+					guideIndex.pattern,
+					[new URL("guide/index.html", clientDirectory)],
+				],
+			]),
+			hasFunction: false,
+			trailingSlash: "ignore",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(
+			plan.routes.flatMap((route) =>
+				route.kind === "prerendered"
+					? route.paths.map(({ url, objectKey }) => [
+							url,
+							objectKey,
+						])
+					: [],
+			),
+		).toEqual([
+			["/guide", "guide.html"],
+			["/guide/index", "guide/index.html"],
+		]);
+	});
+
+	it("matches a decomposed page path against Astro's NFC regex when the build format is unknown", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		const page = {
+			type: "page",
+			origin: "project",
+			pattern: "/cafe\u0301",
+			isPrerendered: true,
+			patternRegex: /^\/café\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		const file = "cafe\u0301/index.html";
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory,
+			clientFiles: [file],
+			clientHtml: new Map(),
+			pages: [{ pathname: "cafe\u0301/" }],
+			resolvedRoutes: [page],
+			emittedAssets: new Map([
+				[page.pattern, [pathToFileURL(`/build/client/${file}`)]],
+			]),
+			hasFunction: false,
+			trailingSlash: "ignore",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(plan.routes[0]).toMatchObject({
+			paths: [{ objectKey: file }],
+		});
+	});
+
+	it("keeps a page whose parameter value starts with a combining mark when the build format is unknown", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		const page = {
+			type: "page",
+			origin: "project",
+			pattern: "/e[id]",
+			isPrerendered: true,
+			patternRegex: /^\/e([^/]+?)\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		const file = "e\u0301/index.html";
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory,
+			clientFiles: [file],
+			clientHtml: new Map(),
+			pages: [{ pathname: "e\u0301/" }],
+			resolvedRoutes: [page],
+			emittedAssets: new Map([
+				[page.pattern, [pathToFileURL(`/build/client/${file}`)]],
+			]),
+			hasFunction: false,
+			trailingSlash: "ignore",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(plan.routes[0]).toMatchObject({
+			paths: [{ objectKey: file }],
+		});
+	});
+
+	it("gives a public file the route that accepts Astro's own spelling of its URL", () => {
+		const composed = {
+			type: "page",
+			origin: "project",
+			pattern: "/é",
+			isPrerendered: true,
+			patternRegex: /^\/é\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		const dynamic = {
+			type: "page",
+			origin: "project",
+			pattern: "/e[id]",
+			isPrerendered: true,
+			patternRegex: /^\/e([^/]+?)\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		// `/e[id]` with id "\u0301" lists `e\u0301/`; it is bodyless and a public
+		// file sits at its output path.
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory: new URL("file:///build/client/"),
+			clientFiles: ["e\u0301/index.html"],
+			clientHtml: new Map(),
+			pages: [{ pathname: "e\u0301/" }],
+			resolvedRoutes: [composed, dynamic],
+			emittedAssets: new Map(),
+			hasFunction: false,
+			trailingSlash: "ignore",
+			buildFormat: "directory",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(plan.routes[0]).toMatchObject({
+			pattern: "/e[id]",
+			paths: [{ objectKey: "e\u0301/index.html" }],
+		});
+	});
+
+	it("matches the path Astro generates for a dynamic route below a decomposed literal", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		// Astro 7.1.6 `getRouteGenerator` normalizes each static part and each
+		// parameter value on its own, so `/cafe\u0301/e[id]` with id "\u0301"
+		// lists `café/e\u0301/`, which its NFC regex accepts as spelled.
+		const page = {
+			type: "page",
+			origin: "project",
+			pattern: "/cafe\u0301/e[id]",
+			isPrerendered: true,
+			patternRegex: /^\/café\/e([^/]+?)\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		const file = "café/e\u0301/index.html";
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory,
+			clientFiles: [file],
+			clientHtml: new Map(),
+			pages: [{ pathname: "café/e\u0301/" }],
+			resolvedRoutes: [page],
+			emittedAssets: new Map([
+				[page.pattern, [pathToFileURL(`/build/client/${file}`)]],
+			]),
+			hasFunction: false,
+			trailingSlash: "ignore",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(plan.routes[0]).toMatchObject({
+			paths: [{ objectKey: file }],
+		});
+	});
+
+	it.each([
+		{
+			pattern: "/rate%AB[id]",
+			regex: /^\/rate%AB([^/]+?)\/?$/,
+			planned: "/rate%25AB[id]",
+		},
+		// Astro reads `%5B` in a route file name as an escaped literal bracket.
+		{
+			pattern: "/rate%5B[id]",
+			regex: /^\/rate\[([^/]+?)\/?$/,
+			planned: "/rate%5B[id]",
+		},
+	])(
+		"encodes the literal text of the mixed on-demand segment $pattern",
+		({ pattern, regex, planned }) => {
+			const page = {
+				type: "page",
+				origin: "project",
+				pattern,
+				isPrerendered: false,
+				patternRegex: regex,
+			} as unknown as IntegrationResolvedRoute;
+			const plan = reconcileRoutes({
+				base: "/",
+				clientDirectory: new URL("file:///build/client/"),
+				clientFiles: [],
+				clientHtml: new Map(),
+				pages: [],
+				resolvedRoutes: [page],
+				emittedAssets: new Map(),
+				hasFunction: true,
+				trailingSlash: "ignore",
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			});
+			expect(manifestRoutes(plan).onDemand).toMatchObject([
+				{ pattern: planned },
+			]);
+		},
+	);
+
+	it("bounds recursive 404 samples by the net climb when `a/..` pairs cancel", () => {
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [imageRoute],
+				clientDocuments: [
+					{
+						urls: ["/docs/404/", "/docs/404"],
+						html: `<img src="${"a/../".repeat(30_000)}logo.png">`,
+						fallbackScope: "/docs",
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toEqual([]);
+	}, 5_000);
+
+	it("checks an image endpoint configured below /_server-islands/ as the image route", () => {
+		const route = {
+			...imageRoute,
+			pattern: "/_server-islands/media/resize",
+		} as IntegrationResolvedRoute;
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [route],
+				clientDocuments: [
+					{
+						urls: ["/"],
+						html: '<img src="/_server-islands/media/resize?href=x">',
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_server-islands/media/resize",
+			}),
+		).toEqual([route]);
+	});
+
+	it("plans an on-demand route with a literal percent sign at its encoded pattern", () => {
+		const page = {
+			type: "page",
+			origin: "project",
+			pattern: "/rate%AB",
+			isPrerendered: false,
+			patternRegex: /^\/rate%AB\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory: new URL("file:///build/client/"),
+			clientFiles: [],
+			clientHtml: new Map(),
+			pages: [],
+			resolvedRoutes: [page],
+			emittedAssets: new Map(),
+			hasFunction: true,
+			trailingSlash: "ignore",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		const routes = manifestRoutes(plan);
+		expect(routes.onDemand).toMatchObject([
+			{ pattern: "/rate%25AB" },
+		]);
+		expect(() =>
+			encodeDeploymentManifest(
+				defineDeploymentManifest({
+					schemaVersion: 1,
+					adapter: { version: "0.1.0-beta.0" },
+					target: Targets.ObjectStorageCloudFunctionsTarget,
+					modifiers: { apiGateway: true },
+					gatewayTemplate: { path: "api-gateway.yaml" },
+					base: "/",
+					artifacts: {
+						client: { id: "client:primary", path: "client" },
+						functions: [
+							{
+								id: "function:shared",
+								path: "function",
+								runtime: "nodejs22",
+								entrypoint: "index.handler",
+							},
+						],
+					},
+					routes,
+				}),
+			),
+		).not.toThrow();
+	});
+});
