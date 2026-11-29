@@ -3183,3 +3183,243 @@ describe("full review 6102910974 regressions", () => {
 		},
 	);
 });
+
+describe("full review 6103129286 regressions", () => {
+	const clientId = "client:primary" as Extract<
+		RoutePlan["routes"][number],
+		{ kind: "prerendered" }
+	>["paths"][number]["artifactId"];
+	const functionId = "function:shared" as Extract<
+		RoutePlan["routes"][number],
+		{ kind: "on-demand" }
+	>["artifactId"];
+	const manifestWith = (
+		prerendered: {
+			kind: "page" | "endpoint";
+			url: string;
+			objectKey: string;
+		}[],
+		onDemand: { kind: "page" | "endpoint"; pattern: string }[],
+	) =>
+		defineDeploymentManifest({
+			schemaVersion: 1,
+			adapter: { version: "0.1.0-beta.0" },
+			target: Targets.ObjectStorageCloudFunctionsTarget,
+			modifiers: { apiGateway: true },
+			gatewayTemplate: { path: "api-gateway.yaml" },
+			base: "/",
+			artifacts: {
+				client: { id: "client:primary", path: "client" },
+				functions: [
+					{
+						id: "function:shared",
+						path: "function",
+						runtime: "nodejs22",
+						entrypoint: "index.handler",
+					},
+				],
+			},
+			routes: {
+				prerendered: prerendered.map((route) => ({
+					...route,
+					artifactId: "client:primary",
+				})),
+				onDemand: onDemand.map((route) => ({
+					...route,
+					artifactId: "function:shared",
+				})),
+				notFound: [],
+			},
+		});
+
+	it("gives an on-demand route its own priority when a prerendered endpoint shares its pattern", () => {
+		const manifest = manifestWith(
+			[
+				{
+					kind: "endpoint",
+					url: "/posts/a",
+					objectKey: "posts/a",
+				},
+			],
+			[{ kind: "page", pattern: "/posts/[id]" }],
+		);
+		// Astro orders the prerendered endpoint ahead of the on-demand page.
+		const template = generateApiGatewaySpecificationTemplate(
+			manifest,
+			{
+				base: "/",
+				trailingSlash: "never",
+				routes: [
+					{
+						kind: "prerendered",
+						routeKind: "endpoint",
+						pattern: "/posts/[id]",
+						priority: 0,
+						patternRegex: "^\\/posts\\/([^/]+?)$",
+						paths: [
+							{
+								url: "/posts/a",
+								objectKey: "posts/a",
+								artifactId: clientId,
+							},
+						],
+					},
+					{
+						kind: "on-demand",
+						routeKind: "page",
+						pattern: "/posts/[id]",
+						priority: 1,
+						patternRegex: "^\\/posts\\/([^/]+?)$",
+						origin: "project",
+						artifactId: functionId,
+					},
+				],
+			},
+		);
+		expect(
+			template.paths["/posts/a"]?.get?.[
+				"x-yc-apigateway-integration"
+			],
+		).toMatchObject({
+			type: "object_storage",
+			object: "posts/a",
+		});
+		expect(
+			template.paths["/posts/{id}"]?.[
+				"x-yc-apigateway-any-method"
+			]?.["x-yc-apigateway-integration"],
+		).toMatchObject({ type: "cloud_functions" });
+	});
+
+	it("rejects an Object Storage key that API Gateway would substitute as a variable", () => {
+		const manifest = manifestWith(
+			[
+				{
+					kind: "page",
+					url: "/docs/$%7Bvar.bucket%7D/",
+					objectKey: "docs/${var.bucket}/index.html",
+				},
+			],
+			[{ kind: "page", pattern: "/api/[id]" }],
+		);
+		expect(() =>
+			generateApiGatewaySpecificationTemplate(manifest, {
+				base: "/",
+				trailingSlash: "always",
+				routes: [
+					{
+						kind: "prerendered",
+						routeKind: "page",
+						pattern: "/docs/[slug]",
+						priority: 0,
+						patternRegex: "^.*$",
+						paths: [
+							{
+								url: "/docs/$%7Bvar.bucket%7D/",
+								objectKey: "docs/${var.bucket}/index.html",
+								artifactId: clientId,
+							},
+						],
+					},
+					{
+						kind: "on-demand",
+						routeKind: "page",
+						pattern: "/api/[id]",
+						priority: 1,
+						patternRegex: "^\\/api\\/([^/]+?)\\/$",
+						origin: "project",
+						artifactId: functionId,
+					},
+				],
+			}),
+		).toThrow(
+			/\/docs\/\$%7Bvar\.bucket%7D\/.*substitutes as a specification variable/,
+		);
+	});
+
+	it("treats an absolute image URL as another origin when site is unset", () => {
+		const imageRoute = {
+			type: "endpoint",
+			origin: "internal",
+			pattern: "/_image",
+			isPrerendered: false,
+		} as IntegrationResolvedRoute;
+		// Without `site` the application's origin is unknown; an absolute
+		// same-origin request needs `site` (Astro's <Image> emits root-relative URLs).
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [imageRoute],
+				clientDocuments: [
+					{
+						urls: ["/"],
+						html: '<img src="https://app.example/_image?href=x">',
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toEqual([]);
+	});
+
+	it("checks recursive 404 scope aliases without matching every on-demand route", () => {
+		const count = 3_000;
+		const clientDirectory = new URL("file:///build/client/");
+		const notFound = {
+			type: "page",
+			origin: "project",
+			pattern: "/docs/[scope]/404",
+			isPrerendered: true,
+			patternRegex: /^\/docs\/([^/]+?)\/404\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		const onDemand = Array.from(
+			{ length: count },
+			(_, index) =>
+				({
+					type: "endpoint",
+					origin: "project",
+					pattern: `/api/r${index}/[id]`,
+					isPrerendered: false,
+					patternRegex: new RegExp(
+						`^\\/api\\/r${index}\\/([^/]+?)\\/?$`,
+					),
+				}) as unknown as IntegrationResolvedRoute,
+		);
+		const files = Array.from(
+			{ length: count },
+			(_, index) => `docs/s${index}/404/index.html`,
+		);
+		const documents = clientDocuments({
+			base: "/",
+			clientDirectory,
+			clientFiles: files,
+			clientHtml: new Map(
+				files.map((file) => [file, "<p>Missing</p>"]),
+			),
+			pages: files.map((_, index) => ({
+				pathname: `docs/s${index}/404/`,
+			})),
+			resolvedRoutes: [notFound, ...onDemand],
+			emittedAssets: new Map([
+				[
+					notFound.pattern,
+					files.map((file) => new URL(file, clientDirectory)),
+				],
+			]),
+			hasFunction: true,
+			trailingSlash: "ignore",
+			buildFormat: "directory",
+			recursive404: true,
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(documents[0]?.urls).toEqual([
+			"/docs/s0/404/",
+			"/docs/s0/404",
+			"/docs/s0",
+			"/docs/s0/",
+		]);
+	}, 5_000);
+});
