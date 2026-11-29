@@ -359,6 +359,22 @@ function fallbackPath(scope: string, name: string): string {
 }
 
 /**
+ * Yandex substitutes `${var.name}` specification variables anywhere in the
+ * template and documents no escape, so an object key containing `${` would read
+ * another object after substitution.
+ */
+function literalObjectKey(
+	objectKey: string,
+	url: string,
+): string {
+	if (objectKey.includes("${"))
+		throw new Error(
+			`API Gateway cannot serve ${url}: its Object Storage key ${objectKey} contains "\${", which API Gateway substitutes as a specification variable. Rename the page or parameter value, or use a compatible user-owned router.`,
+		);
+	return objectKey;
+}
+
+/**
  * The fallback capture name for a 404 object key. Yandex substitutes path
  * parameters into `object`, so the name must not occur there as a token.
  */
@@ -457,9 +473,12 @@ export function generateApiGatewaySpecificationTemplate(
 		RoutePlan["routes"][number]
 	>();
 	for (const candidate of routePlan.routes) {
-		if (!plannedByPattern.has(candidate.pattern))
-			plannedByPattern.set(candidate.pattern, candidate);
-		if (candidate.kind === "prerendered")
+		// Only on-demand records are looked up by pattern: a prerendered endpoint
+		// sharing `/posts/[id]` with an on-demand page must not lend it its priority.
+		if (candidate.kind === "on-demand") {
+			if (!plannedByPattern.has(candidate.pattern))
+				plannedByPattern.set(candidate.pattern, candidate);
+		} else
 			for (const { url } of candidate.paths)
 				if (!plannedByUrl.has(url))
 					plannedByUrl.set(url, candidate);
@@ -493,7 +512,7 @@ export function generateApiGatewaySpecificationTemplate(
 			"x-yc-apigateway-integration": {
 				type: "object_storage",
 				bucket: "${var.bucket}",
-				object: route.objectKey,
+				object: literalObjectKey(route.objectKey, route.url),
 				service_account_id: "${var.storage_service_account_id}",
 			},
 		};
@@ -668,7 +687,7 @@ export function generateApiGatewaySpecificationTemplate(
 				"x-yc-apigateway-integration": {
 					type: "object_storage",
 					bucket: "${var.bucket}",
-					object: scope.objectKey,
+					object: literalObjectKey(scope.objectKey, scope.url),
 					service_account_id:
 						"${var.storage_service_account_id}",
 				},
