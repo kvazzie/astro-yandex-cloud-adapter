@@ -2598,3 +2598,284 @@ describe("completed-build route requirements", () => {
 		else expect(plan().routes).toEqual([]);
 	});
 });
+
+describe("full review 6102512425 regressions", () => {
+	const imageRoute = {
+		type: "endpoint",
+		origin: "internal",
+		pattern: "/_image",
+		isPrerendered: false,
+	} as IntegrationResolvedRoute;
+	const clientId = "client:primary" as Extract<
+		RoutePlan["routes"][number],
+		{ kind: "prerendered" }
+	>["paths"][number]["artifactId"];
+	const functionId = "function:shared" as Extract<
+		RoutePlan["routes"][number],
+		{ kind: "on-demand" }
+	>["artifactId"];
+
+	it("reaches the size guard without comparing routes whose leading literal segments differ", () => {
+		const count = 3_000;
+		const pages = Array.from({ length: count }, (_, index) => ({
+			url: `/docs/${index}`,
+			objectKey: `docs/${index}/index.html`,
+			artifactId: clientId,
+		}));
+		const patterns = Array.from(
+			{ length: count },
+			(_, index) => `/api/r${index}/[id]`,
+		);
+		const manifest = defineDeploymentManifest({
+			schemaVersion: 1,
+			adapter: { version: "0.1.0-beta.0" },
+			target: Targets.ObjectStorageCloudFunctionsTarget,
+			modifiers: { apiGateway: true },
+			gatewayTemplate: { path: "api-gateway.yaml" },
+			base: "/",
+			artifacts: {
+				client: { id: "client:primary", path: "client" },
+				functions: [
+					{
+						id: "function:shared",
+						path: "function",
+						runtime: "nodejs22",
+						entrypoint: "index.handler",
+					},
+				],
+			},
+			routes: {
+				prerendered: pages.map((page) => ({
+					kind: "page",
+					...page,
+				})),
+				onDemand: patterns.map((pattern) => ({
+					kind: "endpoint",
+					pattern,
+					artifactId: "function:shared",
+				})),
+				notFound: [],
+			},
+		});
+		expect(() =>
+			generateApiGatewaySpecificationTemplate(manifest, {
+				base: "/",
+				trailingSlash: "ignore",
+				routes: [
+					{
+						kind: "prerendered",
+						routeKind: "page",
+						pattern: "/docs/[id]",
+						priority: count,
+						patternRegex: "^.*$",
+						paths: pages,
+					},
+					...patterns.map((pattern, index) => ({
+						kind: "on-demand" as const,
+						routeKind: "endpoint" as const,
+						pattern,
+						priority: index,
+						patternRegex: "^.*$",
+						origin: "project" as const,
+						artifactId: functionId,
+					})),
+				],
+			}),
+		).toThrow(/exceeding the 3.5 MB limit/);
+	}, 5_000);
+
+	it("emits one Gateway path for a recursive 404 fallback and a catch-all of the same shape", () => {
+		const template = templateFor("/page", "/[...slug]", 0, 1, {
+			recursive404: true,
+		});
+		const greedy = Object.keys(template.paths).filter((path) =>
+			/^\/\{[^{}]+\+\}$/.test(path),
+		);
+		expect(greedy).toHaveLength(1);
+		// The on-demand catch-all answers every URL the fallback would.
+		expect(
+			template.paths[greedy[0]!]?.[
+				"x-yc-apigateway-any-method"
+			]?.["x-yc-apigateway-integration"],
+		).toMatchObject({ type: "cloud_functions" });
+	});
+
+	it("does not give an unwritten page another page's file under build.format file", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		const slug = {
+			type: "page",
+			origin: "project",
+			pattern: "/[...slug]",
+			isPrerendered: true,
+			patternRegex: /^\/(.*?)\/$/,
+		} as unknown as IntegrationResolvedRoute;
+		// An Astro 7.1.6 probe build lists both pages but writes only
+		// `guide/index.html` when `/guide/` returns a bodyless 204.
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory,
+			clientFiles: ["guide/index.html"],
+			clientHtml: new Map(),
+			pages: [
+				{ pathname: "guide/" },
+				{ pathname: "guide/index/" },
+			],
+			resolvedRoutes: [slug],
+			emittedAssets: new Map([
+				[
+					slug.pattern,
+					[new URL("guide/index.html", clientDirectory)],
+				],
+			]),
+			hasFunction: false,
+			trailingSlash: "always",
+			buildFormat: "file",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(
+			plan.routes.flatMap((route) =>
+				route.kind === "prerendered"
+					? route.paths.map(({ url, objectKey }) => [
+							url,
+							objectKey,
+						])
+					: [],
+			),
+		).toEqual([["/guide/index/", "guide/index.html"]]);
+	});
+
+	it("assigns a generated /500/ page its directory file under build.format directory", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		const slug = {
+			type: "page",
+			origin: "project",
+			pattern: "/[slug]",
+			isPrerendered: true,
+			patternRegex: /^\/([^/]+?)\/$/,
+		} as unknown as IntegrationResolvedRoute;
+		// Astro writes `/500/` as `500/index.html`; only the exact `/500` is `500.html`.
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory,
+			clientFiles: ["500/index.html"],
+			clientHtml: new Map(),
+			pages: [{ pathname: "500/" }],
+			resolvedRoutes: [slug],
+			emittedAssets: new Map([
+				[
+					slug.pattern,
+					[new URL("500/index.html", clientDirectory)],
+				],
+			]),
+			hasFunction: false,
+			trailingSlash: "always",
+			buildFormat: "directory",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(plan.routes[0]).toMatchObject({
+			paths: [{ url: "/500/", objectKey: "500/index.html" }],
+		});
+	});
+
+	it.each([
+		// An Astro 7.1.6 probe build writes the slug `rate%AB` as `api/rate%AB.txt`.
+		{ file: "api/rate%AB.txt", url: "/api/rate%25AB.txt" },
+		// ...and escapes `?` in the slug `q?x` as `api/q%3Fx.txt`.
+		{ file: "api/q%3Fx.txt", url: "/api/q%3Fx.txt" },
+	])(
+		"serves the emitted endpoint file $file at $url",
+		({ file, url }) => {
+			const clientDirectory = new URL("file:///build/client/");
+			const route = {
+				type: "endpoint",
+				origin: "project",
+				pattern: "/api/[slug].txt",
+				isPrerendered: true,
+				patternRegex: /^.*$/,
+			} as unknown as IntegrationResolvedRoute;
+			const plan = reconcileRoutes({
+				base: "/",
+				clientDirectory,
+				clientFiles: [file],
+				clientHtml: new Map(),
+				pages: [],
+				resolvedRoutes: [route],
+				emittedAssets: new Map([
+					[
+						route.pattern,
+						[pathToFileURL(`/build/client/${file}`)],
+					],
+				]),
+				hasFunction: false,
+				trailingSlash: "never",
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			});
+			expect(plan.routes[0]).toMatchObject({
+				paths: [{ url, objectKey: file }],
+			});
+			const manifest = defineDeploymentManifest({
+				schemaVersion: 1,
+				adapter: { version: "0.1.0-beta.0" },
+				target: Targets.ObjectStorageTarget,
+				modifiers: { apiGateway: false },
+				base: "/",
+				artifacts: {
+					client: { id: "client:primary", path: "client" },
+					functions: [],
+				},
+				routes: manifestRoutes(plan),
+			});
+			expect(() =>
+				encodeDeploymentManifest(manifest),
+			).not.toThrow();
+		},
+	);
+
+	it("reads image requests from an inline SVG style sheet", () => {
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [imageRoute],
+				clientDocuments: [
+					{
+						urls: ["/"],
+						html: "<svg><style>svg{background-image:url(/_image?href=x)}</style></svg>",
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toEqual([imageRoute]);
+	});
+
+	it("samples a recursive 404 document below the image endpoint's own path", () => {
+		const route = {
+			...imageRoute,
+			pattern: "/docs/_image",
+			patternRegex: /^\/docs\/_image\/?$/,
+		} as IntegrationResolvedRoute;
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [route],
+				clientDocuments: [
+					{
+						urls: ["/docs/404/", "/docs/404"],
+						html: '<img src="./?href=x">',
+						fallbackScope: "/docs",
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/docs/_image",
+			}),
+		).toEqual([route]);
+	});
+});
