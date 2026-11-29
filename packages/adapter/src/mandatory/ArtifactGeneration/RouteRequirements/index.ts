@@ -151,6 +151,13 @@ function writesPageFile(
 ): boolean {
 	const emitters = pageEmitters.get(candidate);
 	if (!emitters) return false;
+	// With an unknown format a candidate can be another page's output
+	// (`guide/index.html` for `/guide/index`), so only an emitter whose route
+	// matches the URL owns it.
+	if (format === undefined)
+		return [...emitters].some(({ patternRegex }) =>
+			patternRegex.test(url),
+		);
 	const pathname = url.replace(/^\/+|\/+$/g, "");
 	if (format !== "preserve" || !pathname) return true;
 	return [...emitters].some(
@@ -202,7 +209,7 @@ function pageFile(
 					),
 				) ??
 				existing.find((candidate) =>
-					pageEmitters.has(candidate),
+					writesPageFile(url, format, candidate, pageEmitters),
 				));
 	if (owned) return owned;
 	// A file Astro reported for this page but missing from the Client Artifact

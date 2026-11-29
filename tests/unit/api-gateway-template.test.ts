@@ -4247,6 +4247,60 @@ describe("full review 6104213043 regressions", () => {
 		).toThrow(/Could not match the Prerendered Route \/guide\//);
 	});
 
+	it("does not give a page another route's file when the build format is unknown", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		const guide = {
+			type: "page",
+			origin: "project",
+			pattern: "/guide",
+			isPrerendered: true,
+			patternRegex: /^\/guide\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		const guideIndex = {
+			type: "page",
+			origin: "project",
+			pattern: "/guide/index",
+			isPrerendered: true,
+			patternRegex: /^\/guide\/index\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		// `/guide` is bodyless; a public `guide.html` sits at its output path.
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory,
+			clientFiles: ["guide.html", "guide/index.html"],
+			clientHtml: new Map(),
+			pages: [
+				{ pathname: "guide" },
+				{ pathname: "guide/index" },
+			],
+			resolvedRoutes: [guide, guideIndex],
+			emittedAssets: new Map([
+				[
+					guideIndex.pattern,
+					[new URL("guide/index.html", clientDirectory)],
+				],
+			]),
+			hasFunction: false,
+			trailingSlash: "ignore",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(
+			plan.routes.flatMap((route) =>
+				route.kind === "prerendered"
+					? route.paths.map(({ url, objectKey }) => [
+							url,
+							objectKey,
+						])
+					: [],
+			),
+		).toEqual([
+			["/guide", "guide.html"],
+			["/guide/index", "guide/index.html"],
+		]);
+	});
+
 	it("bounds recursive 404 samples by the net climb when `a/..` pairs cancel", () => {
 		expect(
 			requiredOnDemandRoutes({
