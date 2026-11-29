@@ -105,7 +105,35 @@ function objectKey(base: string, path: string): string {
 	return base === "/" ? path : `${base.slice(1)}/${path}`;
 }
 
-/** Prefers page-owned output; other files remain candidates only for diagnostics. */
+/**
+ * The files Astro can write for the page at `url`, most likely first. Astro
+ * 7.1.6 (`getOutFile`) writes exactly `x.html` under "file" and `x/index.html`
+ * under "directory", except `404.html` and `500.html`; only "preserve", which
+ * follows the source file, and an unknown format leave two candidates.
+ */
+function pageFileCandidates(
+	url: string,
+	format: RouteEvidence["buildFormat"],
+): string[] {
+	const pathname = url.replace(/^\/+|\/+$/g, "");
+	if (!pathname) return ["index.html"];
+	const fileName = `${pathname}.html`;
+	const indexName = `${pathname}/index.html`;
+	const statusPage = pathname === "404" || pathname === "500";
+	if (format === "file") return [fileName];
+	if (format === "directory")
+		return [statusPage ? fileName : indexName];
+	return url.endsWith("/")
+		? [indexName, fileName]
+		: [fileName, indexName];
+}
+
+/**
+ * Prefers page-owned output; other files remain candidates only for diagnostics.
+ * Under "file" or "directory", another page's file is never borrowed: for a
+ * bodyless `/guide/` beside a written `/guide/index/`, Astro writes only
+ * `guide/index.html`, and that file belongs to the child page.
+ */
 function pageFile(
 	url: string,
 	format: RouteEvidence["buildFormat"],
@@ -116,21 +144,9 @@ function pageFile(
 	>,
 ): string | undefined {
 	const pathname = url.replace(/^\/+|\/+$/g, "");
-	// Astro writes `x.html` under "file" and `x/index.html` under "directory",
-	// except `404.html` and `500.html`; "preserve" follows the source file.
-	const fileName = `${pathname}.html`;
 	const indexName = `${pathname}/index.html`;
-	const statusPage = pathname === "404" || pathname === "500";
-	const candidates =
-		url === "/"
-			? ["index.html"]
-			: format === "file" ||
-				  (format === "directory" && statusPage) ||
-				  (format !== "directory" && !url.endsWith("/"))
-				? [fileName, indexName]
-				: [indexName, fileName];
-	const existing = candidates.filter((candidate) =>
-		files.has(candidate),
+	const existing = pageFileCandidates(url, format).filter(
+		(candidate) => files.has(candidate),
 	);
 	// Under "preserve", an index source file writes `x/index.html` and any other
 	// source file writes `x.html`, whatever the URL's slash spelling.
@@ -194,9 +210,8 @@ function pageUrl(pathname: string): string {
 const unknownOrigin = "https://application.invalid";
 
 /**
- * Spells a decoded page path as its canonical URL path, as the Manifest
- * requires. Astro already escapes `#` and `?` in page parameters, so an
- * existing `%XX` escape stays as it is and only a bare `%` is encoded.
+ * Spells a page path whose only escapes are `%23` and `%3F` as its canonical
+ * URL path, as the Manifest requires; a bare `%` is encoded.
  */
 function canonicalUrlPath(path: string): string {
 	return new URL(
@@ -209,6 +224,15 @@ function canonicalUrlPath(path: string): string {
 	).pathname;
 }
 
+/**
+ * Astro 7.1.6 escapes only `#` and `?` in a parameter (`%23`, `%3F`) and keeps
+ * every other `%` literally: the slug `rate%AB` writes `api/rate%AB.txt`, which
+ * is served at `/api/rate%25AB.txt`. Other `%` signs are therefore literal.
+ */
+function literalPercents(path: string): string {
+	return path.replace(/%(?!23|3F)/g, "%25");
+}
+
 function publicPageUrl(
 	evidence: Pick<RouteEvidence, "base" | "trailingSlash">,
 	url: string,
@@ -217,7 +241,9 @@ function publicPageUrl(
 		evidence.base !== "/" &&
 		evidence.trailingSlash === "never"
 		? evidence.base
-		: canonicalUrlPath(withBase(evidence.base, url));
+		: canonicalUrlPath(
+				withBase(evidence.base, literalPercents(url)),
+			);
 }
 
 /** A Client Artifact file's path relative to the client directory, with forward slashes. */
@@ -241,7 +267,8 @@ function endpointUrl(
 	file: string,
 	trailingSlash: RoutePlan["trailingSlash"],
 ): string {
-	// Astro already escaped the emitted name, so `publicPageUrl` canonicalizes it as is.
+	// Astro already escaped `#` and `?` in the emitted name; `publicPageUrl`
+	// keeps those escapes and encodes every other `%`.
 	const url = `/${file}`;
 	return routeTrailingSlash(
 		"endpoint",
@@ -737,6 +764,14 @@ function parseReferences(
 				for (const url of cssUrls(value))
 					references.urls.push(url);
 		}
+		// An inline SVG `<style>` is a style sheet too (SVG 2 §6.3).
+		if (
+			node.tagName === "style" &&
+			(node.namespaceURI === html.NS.HTML ||
+				node.namespaceURI === html.NS.SVG)
+		)
+			for (const url of cssUrls(textContent(node)))
+				references.urls.push(url);
 		if (node.namespaceURI === html.NS.HTML) {
 			const href = node.attrs.find(
 				({ name }) => name === "href",
@@ -754,9 +789,6 @@ function parseReferences(
 				attribute(node, "as")?.toLowerCase() === "fetch"
 			)
 				references.requests.push(href);
-			if (node.tagName === "style")
-				for (const url of cssUrls(textContent(node)))
-					references.urls.push(url);
 			if (node.tagName === "script")
 				for (const [, literal = ""] of textContent(
 					node,
@@ -899,10 +931,12 @@ function servedUrls(
 		(base === undefined ? 0 : segments(base));
 	// A reference reaches the endpoint from a document in the endpoint's own
 	// directory or any of its ancestors inside the scope, after climbing out of
-	// the segments below it; segment names do not matter once climbed.
+	// the segments below it; segment names do not matter once climbed. A
+	// document below the endpoint's own path also reaches its slash spelling
+	// (`./?href=x` from `/docs/_image/missing`), so that path is sampled too.
 	const directories = new Set([scope]);
 	if (endpoint !== undefined) {
-		const parts = endpoint.split("/").slice(1, -1);
+		const parts = endpoint.split("/").slice(1);
 		for (let length = parts.length; length >= 0; length--) {
 			const directory = parts.slice(0, length).join("/");
 			const path = directory ? `/${directory}` : "";
@@ -1119,13 +1153,10 @@ export function reconcileRoutes(
 		if (!file) {
 			// Astro lists a page before rendering it and writes no file for a
 			// bodyless response; only a file it reports writing must exist.
-			const name = url.replace(/^\/+|\/+$/g, "");
-			const emitted =
-				url === "/"
-					? ["index.html"]
-					: [`${name}.html`, `${name}/index.html`];
 			if (
-				emitted.some((candidate) => pageEmitters.has(candidate))
+				pageFileCandidates(url, evidence.buildFormat).some(
+					(candidate) => pageEmitters.has(candidate),
+				)
 			)
 				throw new Error(
 					`Could not match the Prerendered Route ${url} to a Client Artifact file.`,
