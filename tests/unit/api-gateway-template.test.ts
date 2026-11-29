@@ -3607,6 +3607,30 @@ describe("full review 6103364945 regressions", () => {
 		).toEqual([route]);
 	});
 
+	it("counts the climbs of same-scheme relative references and bases", () => {
+		const route = {
+			...imageRoute,
+			pattern: "/docs/_image",
+		} as IntegrationResolvedRoute;
+		// From `/docs/a/b/c/page`, the chain resolves to `/docs/_image`.
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [route],
+				clientDocuments: [
+					{
+						urls: ["/docs/404/", "/docs/404"],
+						html: `<base href="https:../"><iframe srcdoc="&lt;base href='https:../'&gt;&lt;img src='https:../_image?href=x'&gt;"></iframe>`,
+						fallbackScope: "/docs",
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/docs/_image",
+			}),
+		).toEqual([route]);
+	});
+
 	it("bounds recursive 404 fallback depths by upward navigation only", () => {
 		expect(
 			requiredOnDemandRoutes({

@@ -1094,9 +1094,13 @@ function servedUrls(
 	// navigate.
 	const climbs = (value: string) => {
 		let count = 0;
-		// Tabs and newlines the URL parser drops can hide a `..` segment.
+		// Tabs and newlines the URL parser drops can hide a `..` segment, and so
+		// can the document's own scheme, which keeps `https:../` relative (any
+		// other scheme was already treated as path-independent).
 		for (const segment of (
-			urlInput(value).split(/[?#]/, 1)[0] ?? ""
+			urlInput(value)
+				.replace(/^[A-Za-z][A-Za-z\d+.-]*:/, "")
+				.split(/[?#]/, 1)[0] ?? ""
 		).split(/[\\/]/))
 			if (/^(?:\.|%2e){2}$/i.test(segment)) count++;
 		return count;
