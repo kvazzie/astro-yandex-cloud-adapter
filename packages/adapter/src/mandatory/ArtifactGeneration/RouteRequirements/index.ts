@@ -853,8 +853,12 @@ function parseReferences(
 				for (const url of srcsetUrls(value))
 					references.urls.push(url);
 			else if (
-				urlAttribute.test(name) &&
-				!(isBase && name === "href")
+				(urlAttribute.test(name) &&
+					!(isBase && name === "href")) ||
+				// `<object data>` loads its resource; `data` elsewhere does not.
+				(name === "data" &&
+					node.tagName === "object" &&
+					node.namespaceURI === html.NS.HTML)
 			)
 				references.urls.push(value);
 			if (name === "style")
@@ -1151,10 +1155,21 @@ function servedUrls(
 				directories.add(path);
 		}
 	}
+	// From a document `depth` segments below a directory, `climb` levels of
+	// navigation land at or above that directory only when `depth` is within
+	// the directory's own depth of `climb`; a landing below it stays inside the
+	// sampled `_` segments, which name no endpoint. Only those depths are
+	// sampled, so a reference with 30,000 `../` adds a few paths, not 30,000.
 	const urls = new Set(document.urls);
-	for (const directory of directories)
-		for (let depth = 0; depth < climb + 2; depth++)
+	for (const directory of directories) {
+		const directoryDepth = directory.split("/").length - 1;
+		for (
+			let depth = Math.max(0, climb - directoryDepth - 1);
+			depth < climb + 2;
+			depth++
+		)
 			urls.add(`${directory}/${"_/".repeat(depth)}_`);
+	}
 	return [...urls];
 }
 
@@ -1250,6 +1265,26 @@ type RequirementEvidence = Pick<
 	| "imageEndpoint"
 > & { clientDocuments: readonly ClientDocument[] };
 
+/**
+ * The pattern Astro 7.1.6 (`parseRoute`) registers for a configured route such
+ * as `image.endpoint.route`: without leading or trailing slashes, and without a
+ * route file extension (`/media/_image/` registers `/media/_image`). Requests
+ * keep the configured spelling.
+ */
+const routeFileExtension =
+	/\.(?:astro|md|mdx|markdown|mdown|mkdn|mkd|mdwn|js|ts)$/;
+function registeredRoutePattern(route: string): string {
+	const trimmed = route.replace(/^\/+|\/+$/g, "");
+	const parts = trimmed ? trimmed.split("/") : [];
+	const last = parts.at(-1);
+	if (last !== undefined && routeFileExtension.test(last)) {
+		const name = last.replace(routeFileExtension, "");
+		if (name === "index") parts.pop();
+		else parts[parts.length - 1] = name;
+	}
+	return `/${parts.join("/")}`;
+}
+
 function isActiveInternalRoute(
 	route: IntegrationResolvedRoute,
 	evidence: RequirementEvidence,
@@ -1266,7 +1301,7 @@ function isActiveInternalRoute(
 				evidence.site,
 			)
 		);
-	if (route.pattern === imageEndpoint)
+	if (route.pattern === registeredRoutePattern(imageEndpoint))
 		return (
 			evidence.hasRuntimeImages ||
 			requestsEndpoint(
@@ -1290,6 +1325,27 @@ export function requiredOnDemandRoutes(
 			(route.type === "page" || route.type === "endpoint") &&
 			!route.isPrerendered &&
 			isActiveInternalRoute(route, evidence),
+	);
+}
+
+/** The prerendered page route that owns a URL by its pattern alone. */
+function publicFileRoute(
+	routes: readonly IntegrationResolvedRoute[],
+	url: string,
+): IntegrationResolvedRoute | undefined {
+	const matches = routes.filter(
+		(route) =>
+			route.type === "page" &&
+			route.isPrerendered &&
+			route.patternRegex.test(url),
+	);
+	const exact = matches.find(
+		(route) =>
+			route.pattern.replace(/\/$/, "") ===
+			url.replace(/\/$/, ""),
+	);
+	return (
+		exact ?? (matches.length === 1 ? matches[0] : undefined)
 	);
 }
 
@@ -1367,8 +1423,16 @@ export function reconcileRoutes(
 			continue;
 		}
 		const emitters = [...(pageEmitters.get(file) ?? [])];
+		// A file no page reported writing is a public file at the page's output
+		// path (`public/empty/index.html` beside a bodyless `/empty/`); the static
+		// host serves it there, so the page's route is the one whose pattern
+		// matches the URL, as the merge-base planner identified it.
 		const route =
-			emitters.length === 1 ? emitters[0] : undefined;
+			emitters.length === 1
+				? emitters[0]
+				: emitters.length === 0
+					? publicFileRoute(resolvedRoutes, url)
+					: undefined;
 		if (!route)
 			throw new Error(
 				emitters.length === 0
@@ -1481,8 +1545,14 @@ export function routeTrailingSlash(
 	routeKind: "page" | "endpoint",
 	pattern: string,
 	trailingSlash: RoutePlan["trailingSlash"],
+	origin?: string,
 ): RoutePlan["trailingSlash"] {
-	return routeKind === "endpoint" && hasFileExtension(pattern)
+	// Astro 7.1.6 builds its internal routes (the image endpoint and server
+	// islands) with `getPattern(…, config.trailingSlash)`, without the
+	// file-extension rule, so `/media/resize.png` takes the configured policy.
+	return origin !== "internal" &&
+		routeKind === "endpoint" &&
+		hasFileExtension(pattern)
 		? "never"
 		: trailingSlash;
 }

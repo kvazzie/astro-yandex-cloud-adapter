@@ -3695,3 +3695,181 @@ describe("full review 6103364945 regressions", () => {
 		).toEqual([]);
 	}, 5_000);
 });
+
+describe("full review 6103760585 regressions", () => {
+	const imageRoute = {
+		type: "endpoint",
+		origin: "internal",
+		pattern: "/_image",
+		isPrerendered: false,
+	} as IntegrationResolvedRoute;
+	const clientId = "client:primary" as Extract<
+		RoutePlan["routes"][number],
+		{ kind: "prerendered" }
+	>["paths"][number]["artifactId"];
+	const functionId = "function:shared" as Extract<
+		RoutePlan["routes"][number],
+		{ kind: "on-demand" }
+	>["artifactId"];
+
+	it("gives an internal image endpoint with an extension the configured slash policy", () => {
+		const page = {
+			url: "/media/resize.png/",
+			objectKey: "media/resize.png/index.html",
+			artifactId: clientId,
+		};
+		const manifest = defineDeploymentManifest({
+			schemaVersion: 1,
+			adapter: { version: "0.1.0-beta.0" },
+			target: Targets.ObjectStorageCloudFunctionsTarget,
+			modifiers: { apiGateway: true },
+			gatewayTemplate: { path: "api-gateway.yaml" },
+			base: "/",
+			artifacts: {
+				client: { id: "client:primary", path: "client" },
+				functions: [
+					{
+						id: "function:shared",
+						path: "function",
+						runtime: "nodejs22",
+						entrypoint: "index.handler",
+					},
+				],
+			},
+			routes: {
+				prerendered: [{ kind: "page", ...page }],
+				onDemand: [
+					{
+						kind: "endpoint",
+						pattern: "/media/resize.png",
+						artifactId: "function:shared",
+					},
+				],
+				notFound: [],
+			},
+		});
+		// Astro 7.1.6 registers `/media/resize.png` under "always" as `^\/media\/resize\.png\/$`.
+		const template = generateApiGatewaySpecificationTemplate(
+			manifest,
+			{
+				base: "/",
+				trailingSlash: "always",
+				routes: [
+					{
+						kind: "on-demand",
+						routeKind: "endpoint",
+						pattern: "/media/resize.png",
+						priority: 0,
+						patternRegex: "^\\/media\\/resize\\.png\\/$",
+						origin: "internal",
+						artifactId: functionId,
+					},
+					{
+						kind: "prerendered",
+						routeKind: "page",
+						pattern: "/[...slug]",
+						priority: 1,
+						patternRegex: "^(?:\\/(.*?))?\\/$",
+						paths: [page],
+					},
+				],
+			},
+		);
+		expect(
+			template.paths["/media/resize.png/"]?.[
+				"x-yc-apigateway-any-method"
+			]?.["x-yc-apigateway-integration"],
+		).toMatchObject({ type: "cloud_functions" });
+	});
+
+	it.each([
+		{
+			html: '<object type="image/png" data="/_image?href=%2Fphoto.png&amp;w=320"></object>',
+			required: true,
+		},
+		{
+			html: '<div data="/_image?href=x"></div>',
+			required: false,
+		},
+	])(
+		"reads an object's data URL as a request: $html",
+		({ html, required }) => {
+			expect(
+				requiredOnDemandRoutes({
+					base: "/",
+					resolvedRoutes: [imageRoute],
+					clientDocuments: [{ urls: ["/"], html }],
+					hasServerIslands: false,
+					hasRuntimeImages: false,
+					imageEndpoint: "/_image",
+				}),
+			).toEqual(required ? [imageRoute] : []);
+		},
+	);
+
+	it("samples only the depths a long run of `../` can land on", () => {
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [imageRoute],
+				clientDocuments: [
+					{
+						urls: ["/docs/404/", "/docs/404"],
+						// A reference that never reaches the endpoint resolves every sample.
+						html: `<img src="${"../".repeat(30_000)}logo.png">`,
+						fallbackScope: "/docs",
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toEqual([]);
+	}, 5_000);
+
+	it("identifies the image route by the pattern Astro registers for a slashed endpoint", () => {
+		const route = {
+			...imageRoute,
+			pattern: "/media/_image",
+		} as IntegrationResolvedRoute;
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [route],
+				clientDocuments: [],
+				hasServerIslands: false,
+				hasRuntimeImages: true,
+				imageEndpoint: "/media/_image/",
+			}),
+		).toEqual([route]);
+	});
+
+	it("serves a public file at a bodyless page's output path", () => {
+		const page = {
+			type: "page",
+			origin: "project",
+			pattern: "/empty",
+			isPrerendered: true,
+			patternRegex: /^\/empty\/$/,
+		} as unknown as IntegrationResolvedRoute;
+		// Astro lists `/empty/` but reports no generated file for its 204.
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory: new URL("file:///build/client/"),
+			clientFiles: ["empty/index.html"],
+			clientHtml: new Map(),
+			pages: [{ pathname: "empty/" }],
+			resolvedRoutes: [page],
+			emittedAssets: new Map(),
+			hasFunction: false,
+			trailingSlash: "always",
+			buildFormat: "directory",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(plan.routes[0]).toMatchObject({
+			paths: [{ url: "/empty/", objectKey: "empty/index.html" }],
+		});
+	});
+});
