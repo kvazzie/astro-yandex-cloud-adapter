@@ -434,11 +434,13 @@ export function clientDocuments(
 	}
 	// The Gateway also serves a recursive 404 page at its scope's own URLs when no
 	// route takes them.
-	const onDemand = evidence.resolvedRoutes.filter(
-		(route) =>
-			(route.type === "page" || route.type === "endpoint") &&
-			!route.isPrerendered &&
-			route.origin !== "internal",
+	const onDemand = routeIndex(
+		evidence.resolvedRoutes.filter(
+			(route) =>
+				(route.type === "page" || route.type === "endpoint") &&
+				!route.isPrerendered &&
+				route.origin !== "internal",
+		),
 	);
 	for (const [file, scope] of fallbackScopes)
 		for (const alias of new Set([
@@ -449,13 +451,15 @@ export function clientDocuments(
 				!servedByRoutes.has(alias) &&
 				// The Gateway sends both slash spellings of an on-demand path to the
 				// function, including the one Astro only redirects.
-				!onDemand.some((route) =>
-					[
-						alias,
-						alias.endsWith("/")
-							? alias.slice(0, -1)
-							: `${alias}/`,
-					].some((spelling) =>
+				![
+					alias,
+					alias.endsWith("/") ? alias.slice(0, -1) : `${alias}/`,
+				].some((spelling) =>
+					routeCandidates(
+						spelling,
+						evidence.base,
+						onDemand,
+					).some((route) =>
 						matchesRoute(
 							spelling,
 							evidence.base,
@@ -890,6 +894,80 @@ function documentBases(
  * matches it: below `base` and decoded. Under "ignore" it accepts both slash
  * spellings of the endpoint.
  */
+/**
+ * Astro routes indexed by the literal segments their pattern starts with, so a
+ * concrete path is matched only against routes whose literal prefix it can
+ * meet: `/docs/s1/` never reaches `/api/r1/[id]`. A case-insensitive pattern
+ * keeps no prefix.
+ */
+interface RouteIndexNode {
+	routes: IntegrationResolvedRoute[];
+	children: Map<string, RouteIndexNode>;
+}
+
+function routeIndex(
+	routes: readonly IntegrationResolvedRoute[],
+): RouteIndexNode {
+	const root: RouteIndexNode = {
+		routes: [],
+		children: new Map(),
+	};
+	for (const route of routes) {
+		let node = root;
+		if (!route.patternRegex.flags.includes("i"))
+			for (const segment of route.pattern.split("/").slice(1)) {
+				if (segment.includes("[")) break;
+				let child = node.children.get(segment);
+				if (!child) {
+					child = { routes: [], children: new Map() };
+					node.children.set(segment, child);
+				}
+				node = child;
+			}
+		node.routes.push(route);
+	}
+	return root;
+}
+
+/** The indexed routes that can match `pathname`, after removing `base` as Astro does. */
+function routeCandidates(
+	pathname: string,
+	appBase: string,
+	root: RouteIndexNode,
+): IntegrationResolvedRoute[] {
+	const path =
+		appBase === "/"
+			? pathname
+			: pathname === appBase
+				? "/"
+				: pathname.startsWith(`${appBase}/`)
+					? pathname.slice(appBase.length)
+					: undefined;
+	if (path === undefined) return [];
+	// Loops, not spreads: a bucket can exceed the argument limit.
+	const found: IntegrationResolvedRoute[] = [];
+	let node: RouteIndexNode | undefined = root;
+	for (const segment of path.split("/").slice(1)) {
+		for (const route of node.routes) found.push(route);
+		let decoded = segment;
+		try {
+			// As `matchesRoute` decodes: `%2F` stays escaped.
+			decoded = decodeURI(segment);
+		} catch {
+			// Astro matches an undecodable segment as it is.
+		}
+		node = node.children.get(decoded);
+		if (!node) return found;
+	}
+	const pending = [node];
+	for (let next = pending.pop(); next; next = pending.pop()) {
+		for (const route of next.routes) found.push(route);
+		for (const child of next.children.values())
+			pending.push(child);
+	}
+	return found;
+}
+
 function matchesRoute(
 	pathname: string,
 	appBase: string,
@@ -1004,7 +1082,10 @@ function servedUrls(
  * Matches a request to the application's endpoint in a URL attribute, a
  * `srcset` candidate or CSS url(), not in text, a comment or a URL on another
  * origin such as a CDN. Each reference resolves against the document base as a
- * browser resolves it, and a request has a query.
+ * browser resolves it, and a request has a query. Without `site`, the
+ * application's origin is unknown, so every absolute or protocol-relative URL
+ * counts as another origin: an absolute same-origin request needs `site`.
+ * Astro's `<Image>` and `getImage()` emit root-relative endpoint URLs.
  */
 function requestsEndpoint(
 	documents: readonly ClientDocument[],
