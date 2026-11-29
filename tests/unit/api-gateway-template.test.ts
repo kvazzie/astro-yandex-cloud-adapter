@@ -4672,3 +4672,50 @@ describe("full review 6104684587 regressions", () => {
 		).toEqual([]);
 	});
 });
+
+describe("full review 6104919133 regressions", () => {
+	const islandRoute = {
+		type: "page",
+		origin: "internal",
+		pattern: "/_server-islands/[name]",
+		isPrerendered: false,
+	} as IntegrationResolvedRoute;
+
+	it("does not read island requests from the text of a script with src", () => {
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [islandRoute],
+				clientDocuments: [
+					{
+						urls: ["/"],
+						html: '<script type="module" src="/app.js">fetch("/_server-islands/Card")</script>',
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toEqual([]);
+	});
+
+	it("samples the island directory for a recursive 404 document's island preload", () => {
+		// Served at `/docs/_server-islands/group/missing`, `../Card` reaches an island.
+		expect(
+			requiredOnDemandRoutes({
+				base: "/docs",
+				resolvedRoutes: [islandRoute],
+				clientDocuments: [
+					{
+						urls: ["/docs/404/", "/docs/404"],
+						html: '<link rel="preload" as="fetch" href="../Card">',
+						fallbackScope: "/docs",
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toEqual([islandRoute]);
+	});
+});
