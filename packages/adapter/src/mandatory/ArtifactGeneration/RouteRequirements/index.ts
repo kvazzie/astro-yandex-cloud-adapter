@@ -1124,22 +1124,41 @@ function servedUrls(
 	// reference of them adds no depth. URL parsing treats a backslash as a path
 	// separator for HTTP(S) URLs, and separators in a query or fragment do not
 	// navigate.
-	const climbs = (value: string) => {
-		let count = 0;
-		// Tabs and newlines the URL parser drops can hide a `..` segment, and so
-		// can the document's own scheme, which keeps `https:../` relative (any
-		// other scheme was already treated as path-independent).
-		for (const segment of (
+	// Tabs and newlines the URL parser drops can hide a `..` segment, and so
+	// can the document's own scheme, which keeps `https:../` relative (any
+	// other scheme was already treated as path-independent).
+	const pathSegments = (value: string) =>
+		(
 			urlInput(value)
 				.replace(/^[A-Za-z][A-Za-z\d+.-]*:/, "")
 				.split(/[?#]/, 1)[0] ?? ""
-		).split(/[\\/]/))
-			if (/^(?:\.|%2e){2}$/i.test(segment)) count++;
-		return count;
-	};
-	const climb =
-		climbs(reference) +
-		bases.reduce((total, href) => total + climbs(href), 0);
+		).split(/[\\/]/);
+	const isUp = (segment: string) =>
+		/^(?:\.|%2e){2}$/i.test(segment);
+	const chain = [...bases, reference];
+	// Every `..`, which bounds the deepest sample.
+	let climb = 0;
+	for (const value of chain)
+		for (const segment of pathSegments(value))
+			if (isUp(segment)) climb++;
+	// The levels the chain climbs above the page's directory, after a `..`
+	// cancels a named segment before it (`a/../`), which bounds the shallowest.
+	let netClimb = 0;
+	let named = 0;
+	for (const value of chain) {
+		const segments = pathSegments(value);
+		for (const [index, segment] of segments.entries()) {
+			if (isUp(segment)) {
+				if (named > 0) named--;
+				else netClimb++;
+			} else if (
+				index < segments.length - 1 &&
+				!/^(?:\.|%2e)$/i.test(segment)
+			)
+				// A final named segment is a file name, never a directory to climb.
+				named++;
+		}
+	}
 	// A reference reaches the endpoint from a document in the endpoint's own
 	// directory or any of its ancestors inside the scope, after climbing out of
 	// the segments below it; segment names do not matter once climbed. A
@@ -1155,16 +1174,16 @@ function servedUrls(
 				directories.add(path);
 		}
 	}
-	// From a document `depth` segments below a directory, `climb` levels of
-	// navigation land at or above that directory only when `depth` is within
-	// the directory's own depth of `climb`; a landing below it stays inside the
-	// sampled `_` segments, which name no endpoint. Only those depths are
-	// sampled, so a reference with 30,000 `../` adds a few paths, not 30,000.
+	// From a document `depth` segments below a directory, the chain lands at or
+	// above that directory only when `depth` is within the directory's own
+	// depth of its net climb; a landing below it stays inside the sampled `_`
+	// segments, which name no endpoint. Only those depths are sampled, so a
+	// reference with 30,000 `../` adds a few paths, not 30,000.
 	const urls = new Set(document.urls);
 	for (const directory of directories) {
 		const directoryDepth = directory.split("/").length - 1;
 		for (
-			let depth = Math.max(0, climb - directoryDepth - 1);
+			let depth = Math.max(0, netClimb - directoryDepth - 1);
 			depth < climb + 2;
 			depth++
 		)

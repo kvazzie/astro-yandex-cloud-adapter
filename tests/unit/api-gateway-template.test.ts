@@ -3827,6 +3827,30 @@ describe("full review 6103760585 regressions", () => {
 		).toEqual([]);
 	}, 5_000);
 
+	it("samples the shallow depths a reference reaches after `a/..` pairs cancel", () => {
+		const route = {
+			...imageRoute,
+			pattern: "/media/_image",
+		} as IntegrationResolvedRoute;
+		// From `/media/a/b/missing` the six pairs cancel and `../../` reaches `/media`.
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [route],
+				clientDocuments: [
+					{
+						urls: ["/404/", "/404"],
+						html: `<img src="${"a/../".repeat(6)}../../_image?href=x">`,
+						fallbackScope: "/",
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/media/_image",
+			}),
+		).toEqual([route]);
+	});
+
 	it("identifies the image route by the pattern Astro registers for a slashed endpoint", () => {
 		const route = {
 			...imageRoute,
