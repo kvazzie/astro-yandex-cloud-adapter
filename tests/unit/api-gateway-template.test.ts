@@ -4363,6 +4363,78 @@ describe("full review 6104213043 regressions", () => {
 		});
 	});
 
+	it("gives a public file the route that accepts Astro's own spelling of its URL", () => {
+		const composed = {
+			type: "page",
+			origin: "project",
+			pattern: "/é",
+			isPrerendered: true,
+			patternRegex: /^\/é\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		const dynamic = {
+			type: "page",
+			origin: "project",
+			pattern: "/e[id]",
+			isPrerendered: true,
+			patternRegex: /^\/e([^/]+?)\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		// `/e[id]` with id "\u0301" lists `e\u0301/`; it is bodyless and a public
+		// file sits at its output path.
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory: new URL("file:///build/client/"),
+			clientFiles: ["e\u0301/index.html"],
+			clientHtml: new Map(),
+			pages: [{ pathname: "e\u0301/" }],
+			resolvedRoutes: [composed, dynamic],
+			emittedAssets: new Map(),
+			hasFunction: false,
+			trailingSlash: "ignore",
+			buildFormat: "directory",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(plan.routes[0]).toMatchObject({
+			pattern: "/e[id]",
+			paths: [{ objectKey: "e\u0301/index.html" }],
+		});
+	});
+
+	it("matches the path Astro generates for a dynamic route below a decomposed literal", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		// Astro 7.1.6 `getRouteGenerator` normalizes each static part and each
+		// parameter value on its own, so `/cafe\u0301/e[id]` with id "\u0301"
+		// lists `café/e\u0301/`, which its NFC regex accepts as spelled.
+		const page = {
+			type: "page",
+			origin: "project",
+			pattern: "/cafe\u0301/e[id]",
+			isPrerendered: true,
+			patternRegex: /^\/café\/e([^/]+?)\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		const file = "café/e\u0301/index.html";
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory,
+			clientFiles: [file],
+			clientHtml: new Map(),
+			pages: [{ pathname: "café/e\u0301/" }],
+			resolvedRoutes: [page],
+			emittedAssets: new Map([
+				[page.pattern, [pathToFileURL(`/build/client/${file}`)]],
+			]),
+			hasFunction: false,
+			trailingSlash: "ignore",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(plan.routes[0]).toMatchObject({
+			paths: [{ objectKey: file }],
+		});
+	});
+
 	it("encodes a literal percent sign in a mixed on-demand segment", () => {
 		const page = {
 			type: "page",

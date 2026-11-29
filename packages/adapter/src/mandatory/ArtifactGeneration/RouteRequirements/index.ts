@@ -1408,12 +1408,19 @@ function publicFileRoute(
 	routes: readonly IntegrationResolvedRoute[],
 	url: string,
 ): IntegrationResolvedRoute | undefined {
-	const matches = routes.filter(
-		(route) =>
-			route.type === "page" &&
-			route.isPrerendered &&
-			matchesPageUrl(route.patternRegex, url),
+	const pages = routes.filter(
+		(route) => route.type === "page" && route.isPrerendered,
 	);
+	// A route that accepts the URL as Astro spelled it outranks one that only
+	// accepts its NFC spelling: `e\u0301/` from `/e[id]` is not the page `/é`.
+	const raw = pages.filter((route) =>
+		route.patternRegex.test(url),
+	);
+	const matches = raw.length
+		? raw
+		: pages.filter((route) =>
+				matchesPageUrl(route.patternRegex, url),
+			);
 	const exact = matches.find(
 		(route) =>
 			route.pattern.replace(/\/$/, "") ===
