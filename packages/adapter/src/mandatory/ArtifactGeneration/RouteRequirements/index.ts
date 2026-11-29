@@ -189,25 +189,30 @@ function pageFile(
 	const existing = pageFileCandidates(url, format).filter(
 		(candidate) => files.has(candidate),
 	);
-	if (format === "preserve")
-		return (
-			existing.find((candidate) =>
-				writesPageFile(url, format, candidate, pageEmitters),
-			) ??
-			// A file without emitter evidence reaches the missing-evidence
-			// diagnostic.
-			existing.find((candidate) => !pageEmitters.has(candidate))
-		);
 	// With an unknown format, `/guide/` and `/guide/index/` can emit `guide.html`
 	// and `guide/index.html`; the file whose page route matches the URL owns it.
-	return (
-		existing.find((candidate) =>
-			[...(pageEmitters.get(candidate) ?? [])].some(
-				({ patternRegex }) => patternRegex.test(url),
-			),
-		) ??
-		existing.find((candidate) => pageEmitters.has(candidate)) ??
-		existing[0]
+	const owned =
+		format === "preserve"
+			? existing.find((candidate) =>
+					writesPageFile(url, format, candidate, pageEmitters),
+				)
+			: (existing.find((candidate) =>
+					[...(pageEmitters.get(candidate) ?? [])].some(
+						({ patternRegex }) => patternRegex.test(url),
+					),
+				) ??
+				existing.find((candidate) =>
+					pageEmitters.has(candidate),
+				));
+	if (owned) return owned;
+	// A file Astro reported for this page but missing from the Client Artifact
+	// is not replaced by a public file at the other candidate path; the caller
+	// reports it. Without a reported file, a public file at a candidate path is
+	// what the static host serves.
+	if (reportsPageFile(url, format, pageEmitters))
+		return undefined;
+	return existing.find(
+		(candidate) => !pageEmitters.has(candidate),
 	);
 }
 
@@ -1154,13 +1159,8 @@ function servedUrls(
 	const isUp = (segment: string) =>
 		/^(?:\.|%2e){2}$/i.test(segment);
 	const chain = [...bases, reference];
-	// Every `..`, which bounds the deepest sample.
-	let climb = 0;
-	for (const value of chain)
-		for (const segment of pathSegments(value))
-			if (isUp(segment)) climb++;
 	// The levels the chain climbs above the page's directory, after a `..`
-	// cancels a named segment before it (`a/../`), which bounds the shallowest.
+	// cancels a named segment before it (`a/../`), which bounds the samples.
 	let netClimb = 0;
 	let named = 0;
 	for (const value of chain) {
@@ -1202,7 +1202,7 @@ function servedUrls(
 		const directoryDepth = directory.split("/").length - 1;
 		for (
 			let depth = Math.max(0, netClimb - directoryDepth - 1);
-			depth < climb + 2;
+			depth < netClimb + 2;
 			depth++
 		)
 			urls.add(`${directory}/${"_/".repeat(depth)}_`);
@@ -1328,8 +1328,10 @@ function isActiveInternalRoute(
 ): boolean {
 	const { clientDocuments, imageEndpoint } = evidence;
 	if (route.origin !== "internal") return true;
-	if (route.pattern.startsWith("/_actions/")) return true;
-	if (route.pattern.startsWith("/_server-islands/"))
+	// Astro 7.1.6 registers these exact patterns; a configured image endpoint
+	// such as `/_server-islands/media/resize` is a different route.
+	if (route.pattern === "/_actions/[...path]") return true;
+	if (route.pattern === "/_server-islands/[name]")
 		return (
 			evidence.hasServerIslands ||
 			requestsServerIsland(
@@ -1525,7 +1527,9 @@ export function reconcileRoutes(
 							.map((segment) =>
 								segment.includes("[")
 									? segment
-									: segment.normalize(),
+									: // Astro matches the literal after decoding the
+										// pathname, so a `%` in it is a literal `%`.
+										segment.normalize().replaceAll("%", "%25"),
 							)
 							.join("/"),
 					),

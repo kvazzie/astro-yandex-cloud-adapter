@@ -4203,3 +4203,140 @@ describe("full review 6103991332 regressions", () => {
 		).toMatchObject({ priority: count - 1 });
 	}, 5_000);
 });
+
+describe("full review 6104213043 regressions", () => {
+	const imageRoute = {
+		type: "endpoint",
+		origin: "internal",
+		pattern: "/_image",
+		isPrerendered: false,
+	} as IntegrationResolvedRoute;
+
+	it("reports a page's missing reported file instead of serving a public file at the other path", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		const slug = {
+			type: "page",
+			origin: "project",
+			pattern: "/[...slug]",
+			entrypoint: "src/pages/[...slug].astro",
+			isPrerendered: true,
+			patternRegex: /^.*$/,
+		} as unknown as IntegrationResolvedRoute;
+		expect(() =>
+			reconcileRoutes({
+				base: "/",
+				clientDirectory,
+				// Only a public `guide/index.html`; the reported `guide.html` is missing.
+				clientFiles: ["guide/index.html"],
+				clientHtml: new Map(),
+				pages: [{ pathname: "guide/" }],
+				resolvedRoutes: [slug],
+				emittedAssets: new Map([
+					[
+						slug.pattern,
+						[new URL("guide.html", clientDirectory)],
+					],
+				]),
+				hasFunction: false,
+				trailingSlash: "always",
+				buildFormat: "preserve",
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toThrow(/Could not match the Prerendered Route \/guide\//);
+	});
+
+	it("bounds recursive 404 samples by the net climb when `a/..` pairs cancel", () => {
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [imageRoute],
+				clientDocuments: [
+					{
+						urls: ["/docs/404/", "/docs/404"],
+						html: `<img src="${"a/../".repeat(30_000)}logo.png">`,
+						fallbackScope: "/docs",
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toEqual([]);
+	}, 5_000);
+
+	it("checks an image endpoint configured below /_server-islands/ as the image route", () => {
+		const route = {
+			...imageRoute,
+			pattern: "/_server-islands/media/resize",
+		} as IntegrationResolvedRoute;
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [route],
+				clientDocuments: [
+					{
+						urls: ["/"],
+						html: '<img src="/_server-islands/media/resize?href=x">',
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_server-islands/media/resize",
+			}),
+		).toEqual([route]);
+	});
+
+	it("plans an on-demand route with a literal percent sign at its encoded pattern", () => {
+		const page = {
+			type: "page",
+			origin: "project",
+			pattern: "/rate%AB",
+			isPrerendered: false,
+			patternRegex: /^\/rate%AB\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory: new URL("file:///build/client/"),
+			clientFiles: [],
+			clientHtml: new Map(),
+			pages: [],
+			resolvedRoutes: [page],
+			emittedAssets: new Map(),
+			hasFunction: true,
+			trailingSlash: "ignore",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		const routes = manifestRoutes(plan);
+		expect(routes.onDemand).toMatchObject([
+			{ pattern: "/rate%25AB" },
+		]);
+		expect(() =>
+			encodeDeploymentManifest(
+				defineDeploymentManifest({
+					schemaVersion: 1,
+					adapter: { version: "0.1.0-beta.0" },
+					target: Targets.ObjectStorageCloudFunctionsTarget,
+					modifiers: { apiGateway: true },
+					gatewayTemplate: { path: "api-gateway.yaml" },
+					base: "/",
+					artifacts: {
+						client: { id: "client:primary", path: "client" },
+						functions: [
+							{
+								id: "function:shared",
+								path: "function",
+								runtime: "nodejs22",
+								entrypoint: "index.handler",
+							},
+						],
+					},
+					routes,
+				}),
+			),
+		).not.toThrow();
+	});
+});
