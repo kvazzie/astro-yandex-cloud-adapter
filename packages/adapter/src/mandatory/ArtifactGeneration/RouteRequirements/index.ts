@@ -762,12 +762,31 @@ function documentReferences(
 ): readonly DocumentReferences[] {
 	const cached = parsedDocuments.get(document);
 	if (cached?.html === document.html) return cached.references;
-	const references = /<noscript/i.test(document.html)
-		? [
-				parseReferences(document.html, false),
-				parseReferences(document.html, true),
-			]
-		: [parseReferences(document.html, false)];
+	const references: DocumentReferences[] = [];
+	for (const scriptingEnabled of /<noscript/i.test(document.html)
+		? [false, true]
+		: [false]) {
+		// An iframe `srcdoc` is a document of its own that the browser loads too.
+		// Without a `<base>` of its own it takes the parent's base URL; a relative
+		// `<base>` of its own is resolved like the parent's, against the page URL.
+		const pending: { source: string; inheritedBase?: string }[] =
+			[{ source: document.html }];
+		for (let next = pending.pop(); next; next = pending.pop()) {
+			const { references: parsed, srcdocs } = parseReferences(
+				next.source,
+				scriptingEnabled,
+			);
+			parsed.baseHref ??= next.inheritedBase;
+			references.push(parsed);
+			for (const srcdoc of srcdocs)
+				pending.push({
+					source: srcdoc,
+					...(parsed.baseHref === undefined
+						? {}
+						: { inheritedBase: parsed.baseHref }),
+				});
+		}
+	}
 	parsedDocuments.set(document, {
 		html: document.html,
 		references,
@@ -783,12 +802,13 @@ function documentReferences(
 function parseReferences(
 	source: string,
 	scriptingEnabled: boolean,
-): DocumentReferences {
+): { references: DocumentReferences; srcdocs: string[] } {
 	const references: DocumentReferences = {
 		baseHref: undefined,
 		urls: [],
 		requests: [],
 	};
+	const srcdocs: string[] = [];
 	// Walks in tree order without recursion, so deep markup cannot exhaust the stack.
 	const pending = [
 		...parse(source, { scriptingEnabled }).childNodes,
@@ -842,6 +862,10 @@ function parseReferences(
 				attribute(node, "as")?.toLowerCase() === "fetch"
 			)
 				references.requests.push(href);
+			if (node.tagName === "iframe") {
+				const srcdoc = attribute(node, "srcdoc");
+				if (srcdoc !== undefined) srcdocs.push(srcdoc);
+			}
 			if (node.tagName === "script")
 				for (const [, literal = ""] of textContent(
 					node,
@@ -862,7 +886,7 @@ function parseReferences(
 		)
 			pending.push(node.childNodes[index]!);
 	}
-	return references;
+	return { references, srcdocs };
 }
 
 /**
@@ -897,8 +921,9 @@ function documentBases(
 /**
  * Astro routes indexed by the literal segments their pattern starts with, so a
  * concrete path is matched only against routes whose literal prefix it can
- * meet: `/docs/s1/` never reaches `/api/r1/[id]`. A case-insensitive pattern
- * keeps no prefix.
+ * meet: `/docs/s1/` never reaches `/api/r1/[id]`. Only segments that every
+ * spelling leaves unchanged are indexed, and a case-insensitive pattern keeps
+ * no prefix.
  */
 interface RouteIndexNode {
 	routes: IntegrationResolvedRoute[];
@@ -916,7 +941,10 @@ function routeIndex(
 		let node = root;
 		if (!route.patternRegex.flags.includes("i"))
 			for (const segment of route.pattern.split("/").slice(1)) {
-				if (segment.includes("[")) break;
+				// Astro escapes some literal characters in its regex (`#` as
+				// `%23`); a segment of other characters is left unindexed.
+				if (!/^[A-Za-z0-9._~!$&'()*+,;=:@-]*$/.test(segment))
+					break;
 				let child = node.children.get(segment);
 				if (!child) {
 					child = { routes: [], children: new Map() };
@@ -1049,13 +1077,21 @@ function servedUrls(
 	const scope =
 		document.fallbackScope === "/" ? "" : document.fallbackScope;
 	// The reference and a relative <base href> can each climb path segments.
-	// URL parsing treats a backslash as a path separator for HTTP(S) URLs, and
-	// separators in a query or fragment do not navigate.
-	const segments = (value: string) =>
-		(value.split(/[?#]/, 1)[0] ?? "").split(/[\\/]/).length;
+	// Only `..` segments (also spelled `%2e`) remove a segment from the path the
+	// reference resolves against; `./` and named segments never climb, so a long
+	// reference of them adds no depth. URL parsing treats a backslash as a path
+	// separator for HTTP(S) URLs, and separators in a query or fragment do not
+	// navigate.
+	const climbs = (value: string) => {
+		let count = 0;
+		for (const segment of (
+			value.split(/[?#]/, 1)[0] ?? ""
+		).split(/[\\/]/))
+			if (/^(?:\.|%2e){2}$/i.test(segment)) count++;
+		return count;
+	};
 	const climb =
-		segments(reference) +
-		(base === undefined ? 0 : segments(base));
+		climbs(reference) + (base === undefined ? 0 : climbs(base));
 	// A reference reaches the endpoint from a document in the endpoint's own
 	// directory or any of its ancestors inside the scope, after climbing out of
 	// the segments below it; segment names do not matter once climbed. A

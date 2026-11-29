@@ -46,15 +46,19 @@ type Segment = {
 /** Converts supported Astro segments without broadening a compound parameter. */
 function gatewayPattern(pattern: string): string {
 	// Astro allows a repeated name such as `/[id]/copy/[id]`; OpenAPI needs each
-	// path parameter once, so a repeat gets a distinct Gateway name.
+	// path parameter once, so a repeat gets a distinct Gateway name. Astro also
+	// accepts names such as `$id`; the capture name does not change which
+	// segment matches, so it becomes a Gateway-safe identifier.
 	const names = new Set<string>();
 	return pattern
 		.split("/")
 		.map((segment) => {
-			const dynamic =
-				/^\[(\.\.\.)?([A-Za-z_][A-Za-z_0-9]*)\]$/.exec(segment);
+			const dynamic = /^\[(\.\.\.)?([^[\]{}/]+)\]$/.exec(
+				segment,
+			);
 			if (dynamic) {
-				let name = dynamic[2]!;
+				let name = dynamic[2]!.replace(/[^A-Za-z0-9_]/g, "_");
+				if (!/^[A-Za-z_]/.test(name)) name = `_${name}`;
 				while (names.has(name)) name += "_";
 				names.add(name);
 				return `{${name}${dynamic[1] ? "+" : ""}}`;

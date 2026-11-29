@@ -3423,3 +3423,118 @@ describe("full review 6103129286 regressions", () => {
 		]);
 	}, 5_000);
 });
+
+describe("full review 6103364945 regressions", () => {
+	const imageRoute = {
+		type: "endpoint",
+		origin: "internal",
+		pattern: "/_image",
+		isPrerendered: false,
+	} as IntegrationResolvedRoute;
+
+	it("gives an Astro parameter name such as $id a Gateway-safe capture name", () => {
+		const template = templateFor("/page", "/api/[$id]", 1, 0);
+		expect(
+			template.paths["/api/{_id}"]?.[
+				"x-yc-apigateway-any-method"
+			]?.parameters,
+		).toEqual([
+			{
+				name: "_id",
+				in: "path",
+				required: true,
+				schema: { type: "string" },
+			},
+		]);
+	});
+
+	it.each([
+		{
+			name: "an image request in an iframe srcdoc",
+			html: `<iframe srcdoc="&lt;img src='/_image?href=x'&gt;"></iframe>`,
+			required: true,
+		},
+		{
+			name: "a srcdoc reference resolved against the parent's CDN base",
+			html: `<base href="https://cdn.example/"><iframe srcdoc="&lt;img src='_image?href=x'&gt;"></iframe>`,
+			required: false,
+		},
+	])("reads $name", ({ html, required }) => {
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [imageRoute],
+				clientDocuments: [{ urls: ["/"], html }],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toEqual(required ? [imageRoute] : []);
+	});
+
+	it("leaves a recursive 404 scope URL to an on-demand route whose literal Astro escapes", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		const notFound = {
+			type: "page",
+			origin: "project",
+			pattern: "/[scope]/404",
+			isPrerendered: true,
+			patternRegex: /^\/([^/]+?)\/404\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		// Astro's regex for an injected `/a#b` route matches the escaped `%23`.
+		const injected = {
+			type: "page",
+			origin: "external",
+			pattern: "/a#b",
+			isPrerendered: false,
+			patternRegex: /^\/a%23b\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		const file = "a%23b/404/index.html";
+		const documents = clientDocuments({
+			base: "/docs",
+			clientDirectory,
+			clientFiles: [file],
+			clientHtml: new Map([[file, "<p>Missing</p>"]]),
+			pages: [{ pathname: "a%23b/404/" }],
+			resolvedRoutes: [notFound, injected],
+			emittedAssets: new Map([
+				// Astro reports the emitted file URL with its `%` escaped.
+				[
+					notFound.pattern,
+					[pathToFileURL(`/build/client/${file}`)],
+				],
+			]),
+			hasFunction: true,
+			trailingSlash: "ignore",
+			buildFormat: "directory",
+			recursive404: true,
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		// The scope's own URLs belong to the injected route, not the 404 page.
+		expect(documents[0]?.urls).toEqual([
+			"/docs/a%23b/404/",
+			"/docs/a%23b/404",
+		]);
+	});
+
+	it("bounds recursive 404 fallback depths by upward navigation only", () => {
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [imageRoute],
+				clientDocuments: [
+					{
+						urls: ["/docs/404/", "/docs/404"],
+						html: `<img src="${"./".repeat(30_000)}logo.png">`,
+						fallbackScope: "/docs",
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toEqual([]);
+	}, 5_000);
+});
