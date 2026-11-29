@@ -211,14 +211,50 @@ function validatePriorities(
 			group.push(route);
 			templated.set(route.artifactId, group);
 		}
-	const groups = [...templated.values()];
-	for (const [groupIndex, group] of groups.entries()) {
-		const others = [
-			...groups.slice(groupIndex + 1).flat(),
-			...fixed,
+	// Two paths that start with different literal segments never overlap, so
+	// each route is compared only with routes that share its leading literal or
+	// that start with a parameter or greedy segment, which can match any literal.
+	const anyLeading = Symbol(
+		"parameter or greedy leading segment",
+	);
+	const leading = (route: GatewayRoute) => {
+		const first = segments(route.path)[0];
+		return first?.kind === "literal" ? first.value : anyLeading;
+	};
+	const index = (items: readonly GatewayRoute[]) => {
+		const byLeading = new Map<string | symbol, GatewayRoute[]>();
+		for (const item of items) {
+			const key = leading(item);
+			const bucket = byLeading.get(key) ?? [];
+			bucket.push(item);
+			byLeading.set(key, bucket);
+		}
+		return byLeading;
+	};
+	const candidates = (
+		route: GatewayRoute,
+		byLeading: ReadonlyMap<string | symbol, GatewayRoute[]>,
+	): readonly GatewayRoute[] => {
+		const key = leading(route);
+		if (key === anyLeading)
+			return [...byLeading.values()].flat();
+		return [
+			...(byLeading.get(key) ?? []),
+			...(byLeading.get(anyLeading) ?? []),
 		];
+	};
+	const groups = [...templated.values()];
+	const indexedGroups = groups.map(index);
+	const indexedFixed = index(fixed);
+	for (const [groupIndex, group] of groups.entries()) {
+		const later = indexedGroups.slice(groupIndex + 1);
 		for (const a of group)
-			for (const b of others) {
+			for (const b of [
+				...later.flatMap((byLeading) =>
+					candidates(a, byLeading),
+				),
+				...candidates(a, indexedFixed),
+			]) {
 				if (a.artifactId === b.artifactId) continue;
 				if (!a.matchedByAstro || !b.matchedByAstro) continue;
 				const witness = overlappingPath(a.path, b.path);
@@ -542,18 +578,16 @@ export function generateApiGatewaySpecificationTemplate(
 	}
 	// The last route written at a path wins it. An Astro-matched route outranks a
 	// spelling Astro only redirects; otherwise Astro's priority decides.
+	// OpenAPI treats paths that differ only in parameter names as one path.
+	const pathShape = (path: string) =>
+		path.replace(/\{[^{}+]+(\+)?\}/g, "{$1}");
 	const routesByPath = new Map<string, GatewayRoute>();
 	for (const route of routes.sort(
 		(a, b) =>
 			Number(a.matchedByAstro) - Number(b.matchedByAstro) ||
 			b.priority - a.priority,
-	)) {
-		// OpenAPI treats paths that differ only in parameter names as one path.
-		routesByPath.set(
-			route.path.replace(/\{[^{}+]+(\+)?\}/g, "{$1}"),
-			route,
-		);
-	}
+	))
+		routesByPath.set(pathShape(route.path), route);
 	const selectedRoutes = [...routesByPath.values()];
 	validatePriorities(selectedRoutes, routePlan.base);
 	for (const route of selectedRoutes) {
@@ -599,9 +633,14 @@ export function generateApiGatewaySpecificationTemplate(
 						"${var.storage_service_account_id}",
 				},
 			};
-			template.paths[path] = {
-				"x-yc-apigateway-any-method": operation,
-			};
+			// A greedy route at the fallback's shape, such as an on-demand
+			// `/[...slug]` beside a root 404, answers every URL the fallback
+			// would, and OpenAPI allows only one path of that shape. Greedy
+			// spellings always reach Astro (`matchesTrailingSlash`).
+			if (!routesByPath.has(pathShape(path)))
+				template.paths[path] = {
+					"x-yc-apigateway-any-method": operation,
+				};
 			for (const alias of new Set([root || "/", `${root}/`])) {
 				if (
 					!fixedPaths.has(alias) &&
