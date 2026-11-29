@@ -4332,6 +4332,64 @@ describe("full review 6104213043 regressions", () => {
 		});
 	});
 
+	it("keeps a page whose parameter value starts with a combining mark when the build format is unknown", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		const page = {
+			type: "page",
+			origin: "project",
+			pattern: "/e[id]",
+			isPrerendered: true,
+			patternRegex: /^\/e([^/]+?)\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		const file = "e\u0301/index.html";
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory,
+			clientFiles: [file],
+			clientHtml: new Map(),
+			pages: [{ pathname: "e\u0301/" }],
+			resolvedRoutes: [page],
+			emittedAssets: new Map([
+				[page.pattern, [pathToFileURL(`/build/client/${file}`)]],
+			]),
+			hasFunction: false,
+			trailingSlash: "ignore",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(plan.routes[0]).toMatchObject({
+			paths: [{ objectKey: file }],
+		});
+	});
+
+	it("encodes a literal percent sign in a mixed on-demand segment", () => {
+		const page = {
+			type: "page",
+			origin: "project",
+			pattern: "/rate%AB[id]",
+			isPrerendered: false,
+			patternRegex: /^\/rate%AB([^/]+?)\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory: new URL("file:///build/client/"),
+			clientFiles: [],
+			clientHtml: new Map(),
+			pages: [],
+			resolvedRoutes: [page],
+			emittedAssets: new Map(),
+			hasFunction: true,
+			trailingSlash: "ignore",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(manifestRoutes(plan).onDemand).toMatchObject([
+			{ pattern: "/rate%25AB[id]" },
+		]);
+	});
+
 	it("bounds recursive 404 samples by the net climb when `a/..` pairs cancel", () => {
 		expect(
 			requiredOnDemandRoutes({

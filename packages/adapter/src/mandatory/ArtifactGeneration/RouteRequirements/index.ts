@@ -137,6 +137,16 @@ type PageEmitters = ReadonlyMap<
 >;
 
 /**
+ * Whether an Astro page regex accepts a page URL from Astro's page list. The
+ * regex holds NFC literals while the list keeps the file's spelling
+ * (`cafe\u0301`), and a parameter value can itself start with a combining
+ * mark (`/e[id]` with `\u0301`), so both the raw and the NFC spelling count.
+ */
+function matchesPageUrl(pattern: RegExp, url: string): boolean {
+	return pattern.test(url) || pattern.test(url.normalize());
+}
+
+/**
  * Whether Astro wrote `candidate` for the page at `url`, by the emitter
  * evidence. Under "preserve", an index source file writes `x/index.html` and
  * any other source file writes `x.html`, whatever the URL's slash spelling, so
@@ -153,11 +163,10 @@ function writesPageFile(
 	if (!emitters) return false;
 	// With an unknown format a candidate can be another page's output
 	// (`guide/index.html` for `/guide/index`), so only an emitter whose route
-	// matches the URL owns it. Astro's regex holds NFC literals while its page
-	// list keeps the file's spelling (`cafe\u0301`), so the URL is tested in NFC.
+	// matches the URL owns it (`matchesPageUrl`).
 	if (format === undefined)
 		return [...emitters].some(({ patternRegex }) =>
-			patternRegex.test(url.normalize()),
+			matchesPageUrl(patternRegex, url),
 		);
 	const pathname = url.replace(/^\/+|\/+$/g, "");
 	if (format !== "preserve" || !pathname) return true;
@@ -207,7 +216,7 @@ function pageFile(
 			: (existing.find((candidate) =>
 					[...(pageEmitters.get(candidate) ?? [])].some(
 						({ patternRegex }) =>
-							patternRegex.test(url.normalize()),
+							matchesPageUrl(patternRegex, url),
 					),
 				) ??
 				existing.find((candidate) =>
@@ -1403,7 +1412,7 @@ function publicFileRoute(
 		(route) =>
 			route.type === "page" &&
 			route.isPrerendered &&
-			route.patternRegex.test(url.normalize()),
+			matchesPageUrl(route.patternRegex, url),
 	);
 	const exact = matches.find(
 		(route) =>
@@ -1534,11 +1543,15 @@ export function reconcileRoutes(
 						route.pattern
 							.split("/")
 							.map((segment) =>
-								segment.includes("[")
-									? segment
-									: // Astro matches the literal after decoding the
-										// pathname, so a `%` in it is a literal `%`.
-										segment.normalize().replaceAll("%", "%25"),
+								// Astro matches literal text after decoding the
+								// pathname, so a `%` in it is a literal `%`; a
+								// `[param]` token keeps its spelling, also inside a
+								// mixed segment such as `rate%AB[id]`.
+								segment.replace(/\[[^\]]*\]|[^[]+/g, (part) =>
+									part.startsWith("[")
+										? part
+										: part.normalize().replaceAll("%", "%25"),
+								),
 							)
 							.join("/"),
 					),
