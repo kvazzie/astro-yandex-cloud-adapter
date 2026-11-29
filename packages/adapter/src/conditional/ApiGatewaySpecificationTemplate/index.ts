@@ -211,37 +211,64 @@ function validatePriorities(
 			group.push(route);
 			templated.set(route.artifactId, group);
 		}
-	// Two paths that start with different literal segments never overlap, so
-	// each route is compared only with routes that share its leading literal or
-	// that start with a parameter or greedy segment, which can match any literal.
-	const anyLeading = Symbol(
-		"parameter or greedy leading segment",
-	);
-	const leading = (route: GatewayRoute) => {
-		const first = segments(route.path)[0];
-		return first?.kind === "literal" ? first.value : anyLeading;
+	// Two paths whose leading literal segments disagree before either reaches a
+	// parameter or greedy segment never overlap. A tree of those literal
+	// prefixes yields, for each templated route, only the routes whose prefix
+	// is a prefix of its own or extends it; a shared base such as `/docs` then
+	// does not pair `/docs/pages/1` with `/docs/api/{id}`.
+	interface PrefixNode {
+		routes: GatewayRoute[];
+		children: Map<string, PrefixNode>;
+	}
+	const prefixNode = (): PrefixNode => ({
+		routes: [],
+		children: new Map(),
+	});
+	const literalPrefix = (route: GatewayRoute) => {
+		const prefix: string[] = [];
+		for (const segment of segments(route.path)) {
+			if (segment.kind !== "literal") break;
+			prefix.push(segment.value);
+		}
+		return prefix;
 	};
 	const index = (items: readonly GatewayRoute[]) => {
-		const byLeading = new Map<string | symbol, GatewayRoute[]>();
+		const root = prefixNode();
 		for (const item of items) {
-			const key = leading(item);
-			const bucket = byLeading.get(key) ?? [];
-			bucket.push(item);
-			byLeading.set(key, bucket);
+			let node = root;
+			for (const value of literalPrefix(item)) {
+				let child = node.children.get(value);
+				if (!child) {
+					child = prefixNode();
+					node.children.set(value, child);
+				}
+				node = child;
+			}
+			node.routes.push(item);
 		}
-		return byLeading;
+		return root;
 	};
 	const candidates = (
 		route: GatewayRoute,
-		byLeading: ReadonlyMap<string | symbol, GatewayRoute[]>,
-	): readonly GatewayRoute[] => {
-		const key = leading(route);
-		if (key === anyLeading)
-			return [...byLeading.values()].flat();
-		return [
-			...(byLeading.get(key) ?? []),
-			...(byLeading.get(anyLeading) ?? []),
-		];
+		root: PrefixNode,
+	): GatewayRoute[] => {
+		// Loops, not spreads: a bucket can exceed the argument limit.
+		const found: GatewayRoute[] = [];
+		let node: PrefixNode | undefined = root;
+		for (const value of literalPrefix(route)) {
+			for (const item of node.routes) found.push(item);
+			node = node.children.get(value);
+			if (!node) return found;
+		}
+		// Every route at or below the full prefix can meet the route's first
+		// parameter or greedy segment.
+		const pending = [node];
+		for (let next = pending.pop(); next; next = pending.pop()) {
+			for (const item of next.routes) found.push(item);
+			for (const child of next.children.values())
+				pending.push(child);
+		}
+		return found;
 	};
 	const groups = [...templated.values()];
 	const indexedGroups = groups.map(index);
@@ -250,9 +277,7 @@ function validatePriorities(
 		const later = indexedGroups.slice(groupIndex + 1);
 		for (const a of group)
 			for (const b of [
-				...later.flatMap((byLeading) =>
-					candidates(a, byLeading),
-				),
+				...later.flatMap((root) => candidates(a, root)),
 				...candidates(a, indexedFixed),
 			]) {
 				if (a.artifactId === b.artifactId) continue;
@@ -505,7 +530,15 @@ export function generateApiGatewaySpecificationTemplate(
 		}
 	}
 	for (const route of manifest.routes.onDemand) {
-		let pattern = gatewayPattern(route.pattern);
+		// The deployment base is literal even when it looks like a parameter
+		// (`/[region]`); only Astro's route below it is converted.
+		const base = manifest.base;
+		let pattern =
+			base !== "/" &&
+			(route.pattern === base ||
+				route.pattern.startsWith(`${base}/`))
+				? `${literalGatewayPath(base)}${gatewayPattern(route.pattern.slice(base.length))}`
+				: gatewayPattern(route.pattern);
 		if (recursive404) {
 			// Yandex compares greedy routes by textual length. Keep real endpoint/page
 			// routes above every 404 fallback; the bridge dispatches by the original URL.

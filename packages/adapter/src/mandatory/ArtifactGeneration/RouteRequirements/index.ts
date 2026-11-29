@@ -131,42 +131,74 @@ function pageFileCandidates(
 		: [fileName, indexName];
 }
 
+type PageEmitters = ReadonlyMap<
+	string,
+	ReadonlySet<IntegrationResolvedRoute>
+>;
+
+/**
+ * Whether Astro wrote `candidate` for the page at `url`, by the emitter
+ * evidence. Under "preserve", an index source file writes `x/index.html` and
+ * any other source file writes `x.html`, whatever the URL's slash spelling, so
+ * a non-index catch-all's `guide/index.html` belongs to `/guide/index/`, never
+ * to `/guide/`. The other formats leave one owner per candidate file.
+ */
+function writesPageFile(
+	url: string,
+	format: RouteEvidence["buildFormat"],
+	candidate: string,
+	pageEmitters: PageEmitters,
+): boolean {
+	const emitters = pageEmitters.get(candidate);
+	if (!emitters) return false;
+	const pathname = url.replace(/^\/+|\/+$/g, "");
+	if (format !== "preserve" || !pathname) return true;
+	return [...emitters].some(
+		// Astro marks only project routes from an index source file as index
+		// routes; injected routes never are.
+		({ entrypoint, origin }) =>
+			(origin === "project" &&
+				/(?:^|\/)index\.[^/.]+$/.test(entrypoint)) ===
+			(candidate === `${pathname}/index.html`),
+	);
+}
+
+/** Whether Astro reported writing a file for the page at `url`. */
+function reportsPageFile(
+	url: string,
+	format: RouteEvidence["buildFormat"],
+	pageEmitters: PageEmitters,
+): boolean {
+	return pageFileCandidates(url, format).some((candidate) =>
+		writesPageFile(url, format, candidate, pageEmitters),
+	);
+}
+
 /**
  * Prefers page-owned output; other files remain candidates only for diagnostics.
- * Under "file" or "directory", another page's file is never borrowed: for a
- * bodyless `/guide/` beside a written `/guide/index/`, Astro writes only
- * `guide/index.html`, and that file belongs to the child page.
+ * Another page's file is never borrowed: for a bodyless `/guide/` beside a
+ * written `/guide/index/`, Astro writes only `guide/index.html`, and that file
+ * belongs to the child page.
  */
 function pageFile(
 	url: string,
 	format: RouteEvidence["buildFormat"],
 	files: ReadonlySet<string>,
-	pageEmitters: ReadonlyMap<
-		string,
-		ReadonlySet<IntegrationResolvedRoute>
-	>,
+	pageEmitters: PageEmitters,
 ): string | undefined {
-	const pathname = url.replace(/^\/+|\/+$/g, "");
-	const indexName = `${pathname}/index.html`;
 	const existing = pageFileCandidates(url, format).filter(
 		(candidate) => files.has(candidate),
 	);
-	// Under "preserve", an index source file writes `x/index.html` and any other
-	// source file writes `x.html`, whatever the URL's slash spelling.
-	if (format === "preserve") {
-		const preserved = existing.find((candidate) =>
-			[...(pageEmitters.get(candidate) ?? [])].some(
-				// Astro marks only project routes from an index source file
-				// as index routes; injected routes never are.
-				({ entrypoint, origin }) =>
-					(origin === "project" &&
-						/(?:^|\/)index\.[^/.]+$/.test(entrypoint)) ===
-					(candidate === indexName),
-			),
+	if (format === "preserve")
+		return (
+			existing.find((candidate) =>
+				writesPageFile(url, format, candidate, pageEmitters),
+			) ??
+			// A file without emitter evidence reaches the missing-evidence
+			// diagnostic.
+			existing.find((candidate) => !pageEmitters.has(candidate))
 		);
-		if (preserved) return preserved;
-	}
-	// Under build.format "file", `/guide/` and `/guide/index/` can emit `guide.html`
+	// With an unknown format, `/guide/` and `/guide/index/` can emit `guide.html`
 	// and `guide/index.html`; the file whose page route matches the URL owns it.
 	return (
 		existing.find((candidate) =>
@@ -1157,9 +1189,7 @@ export function reconcileRoutes(
 			// Astro lists a page before rendering it and writes no file for a
 			// bodyless response; only a file it reports writing must exist.
 			if (
-				pageFileCandidates(url, evidence.buildFormat).some(
-					(candidate) => pageEmitters.has(candidate),
-				)
+				reportsPageFile(url, evidence.buildFormat, pageEmitters)
 			)
 				throw new Error(
 					`Could not match the Prerendered Route ${url} to a Client Artifact file.`,
