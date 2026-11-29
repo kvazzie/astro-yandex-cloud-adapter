@@ -4301,6 +4301,37 @@ describe("full review 6104213043 regressions", () => {
 		]);
 	});
 
+	it("matches a decomposed page path against Astro's NFC regex when the build format is unknown", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		const page = {
+			type: "page",
+			origin: "project",
+			pattern: "/cafe\u0301",
+			isPrerendered: true,
+			patternRegex: /^\/café\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		const file = "cafe\u0301/index.html";
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory,
+			clientFiles: [file],
+			clientHtml: new Map(),
+			pages: [{ pathname: "cafe\u0301/" }],
+			resolvedRoutes: [page],
+			emittedAssets: new Map([
+				[page.pattern, [pathToFileURL(`/build/client/${file}`)]],
+			]),
+			hasFunction: false,
+			trailingSlash: "ignore",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(plan.routes[0]).toMatchObject({
+			paths: [{ objectKey: file }],
+		});
+	});
+
 	it("bounds recursive 404 samples by the net climb when `a/..` pairs cancel", () => {
 		expect(
 			requiredOnDemandRoutes({

@@ -153,10 +153,11 @@ function writesPageFile(
 	if (!emitters) return false;
 	// With an unknown format a candidate can be another page's output
 	// (`guide/index.html` for `/guide/index`), so only an emitter whose route
-	// matches the URL owns it.
+	// matches the URL owns it. Astro's regex holds NFC literals while its page
+	// list keeps the file's spelling (`cafe\u0301`), so the URL is tested in NFC.
 	if (format === undefined)
 		return [...emitters].some(({ patternRegex }) =>
-			patternRegex.test(url),
+			patternRegex.test(url.normalize()),
 		);
 	const pathname = url.replace(/^\/+|\/+$/g, "");
 	if (format !== "preserve" || !pathname) return true;
@@ -205,7 +206,8 @@ function pageFile(
 				)
 			: (existing.find((candidate) =>
 					[...(pageEmitters.get(candidate) ?? [])].some(
-						({ patternRegex }) => patternRegex.test(url),
+						({ patternRegex }) =>
+							patternRegex.test(url.normalize()),
 					),
 				) ??
 				existing.find((candidate) =>
@@ -1401,7 +1403,7 @@ function publicFileRoute(
 		(route) =>
 			route.type === "page" &&
 			route.isPrerendered &&
-			route.patternRegex.test(url),
+			route.patternRegex.test(url.normalize()),
 	);
 	const exact = matches.find(
 		(route) =>
