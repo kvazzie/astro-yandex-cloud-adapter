@@ -4063,6 +4063,84 @@ describe("full review 6103991332 regressions", () => {
 		},
 	);
 
+	it("serves a non-ASCII base only in its canonical spelling, keeping matched 404 scope spellings on the function", () => {
+		const page = {
+			url: "/caf%C3%A9/help/data/404/",
+			objectKey: "caf%C3%A9/help/data/404/index.html",
+			artifactId: clientId,
+		};
+		const manifestFor = (base: string) =>
+			defineDeploymentManifest({
+				schemaVersion: 1,
+				adapter: { version: "0.1.0-beta.0" },
+				target: Targets.ObjectStorageCloudFunctionsTarget,
+				modifiers: { apiGateway: true, recursive404: true },
+				gatewayTemplate: { path: "api-gateway.yaml" },
+				base,
+				artifacts: {
+					client: { id: "client:primary", path: "client" },
+					functions: [
+						{
+							id: "function:shared",
+							path: "function",
+							runtime: "nodejs22",
+							entrypoint: "index.handler",
+						},
+					],
+				},
+				routes: {
+					prerendered: [{ kind: "page", ...page }],
+					onDemand: [
+						{
+							kind: "page",
+							pattern: "/caf%C3%A9/help/[name]",
+							artifactId: "function:shared",
+						},
+					],
+					notFound: [{ scope: "/caf%C3%A9/help/data", ...page }],
+				},
+			});
+		// The Manifest, validated before Gateway generation, rejects a raw base.
+		expect(() =>
+			encodeDeploymentManifest(manifestFor("/café")),
+		).toThrow(/base \/café must be a canonical URL path/);
+		const manifest = manifestFor("/caf%C3%A9");
+		encodeDeploymentManifest(manifest);
+		const template = generateApiGatewaySpecificationTemplate(
+			manifest,
+			{
+				base: "/caf%C3%A9",
+				trailingSlash: "always",
+				routes: [
+					{
+						kind: "prerendered",
+						routeKind: "page",
+						pattern: "/caf%C3%A9/help/[name]/404",
+						priority: 0,
+						patternRegex: "^\\/help\\/([^/]+?)\\/404\\/$",
+						paths: [page],
+					},
+					{
+						kind: "on-demand",
+						routeKind: "page",
+						pattern: "/caf%C3%A9/help/[name]",
+						priority: 1,
+						patternRegex: "^\\/help\\/([^/]+?)\\/$",
+						origin: "project",
+						artifactId: functionId,
+					},
+				],
+			},
+		);
+		// Astro matches `/help/data/` and redirects `/help/data` below the base.
+		expect(
+			template.paths["/caf%C3%A9/help/data"],
+		).toBeUndefined();
+		expect(
+			template.paths["/caf%C3%A9/help/data/"],
+		).toBeUndefined();
+	});
+
 	it("plans an on-demand route with a decomposed literal at the NFC spelling Astro matches", () => {
 		const page = {
 			type: "page",
