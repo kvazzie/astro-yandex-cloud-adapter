@@ -532,6 +532,10 @@ interface DocumentReferences {
 	requests: string[];
 }
 
+/** The `<script type>` values a browser runs: none, a JavaScript MIME type, or `module`. */
+const executableScriptType =
+	/^(?:|module|(?:text|application)\/(?:x-)?(?:java|ecma)script|text\/(?:jscript|livescript)|text\/javascript1\.[0-5])$/i;
+
 // Resource attributes, plus `data-src`, the common lazy-loading source.
 const urlAttribute = /^(?:src|href|poster|content|data-src)$/;
 const cssWhitespace = /[\t\n\f\r ]/;
@@ -945,7 +949,14 @@ function parseReferences(
 								.includes("allow-scripts"),
 					});
 			}
-			if (node.tagName === "script")
+			// A data block such as `type="text/plain"` never runs; Astro's island
+			// script is a module.
+			if (
+				node.tagName === "script" &&
+				executableScriptType.test(
+					attribute(node, "type")?.trim() ?? "",
+				)
+			)
 				for (const [, literal = ""] of textContent(
 					node,
 				).matchAll(/\bfetch\(\s*"((?:[^"\\]|\\.)*)"/g))
@@ -1239,7 +1250,7 @@ function servedUrls(
  */
 function requestsEndpoint(
 	documents: readonly ClientDocument[],
-	endpoint: string,
+	endpoints: readonly string[],
 	site: string | undefined,
 	appBase: string,
 	routePattern: RegExp | undefined,
@@ -1249,13 +1260,19 @@ function requestsEndpoint(
 		for (const references of documentReferences(document))
 			for (const reference of references.urls)
 				for (const base of documentBases(
-					servedUrls(
-						document,
-						reference,
-						references.bases,
-						origin,
-						endpoint,
-					),
+					[
+						...new Set(
+							endpoints.flatMap((endpoint) =>
+								servedUrls(
+									document,
+									reference,
+									references.bases,
+									origin,
+									endpoint,
+								),
+							),
+						),
+					],
 					references.bases,
 					origin,
 				)) {
@@ -1265,7 +1282,7 @@ function requestsEndpoint(
 					if (
 						resolved?.origin === origin &&
 						resolved.search !== "" &&
-						(resolved.pathname === endpoint ||
+						(endpoints.includes(resolved.pathname) ||
 							matchesRoute(
 								resolved.pathname,
 								appBase,
@@ -1320,26 +1337,6 @@ type RequirementEvidence = Pick<
 	| "imageEndpoint"
 > & { clientDocuments: readonly ClientDocument[] };
 
-/**
- * The pattern Astro 7.1.6 (`parseRoute`) registers for a configured route such
- * as `image.endpoint.route`: without leading or trailing slashes, and without a
- * route file extension (`/media/_image/` registers `/media/_image`). Requests
- * keep the configured spelling.
- */
-const routeFileExtension =
-	/\.(?:astro|md|mdx|markdown|mdown|mkdn|mkd|mdwn|js|ts)$/;
-function registeredRoutePattern(route: string): string {
-	const trimmed = route.replace(/^\/+|\/+$/g, "");
-	const parts = trimmed ? trimmed.split("/") : [];
-	const last = parts.at(-1);
-	if (last !== undefined && routeFileExtension.test(last)) {
-		const name = last.replace(routeFileExtension, "");
-		if (name === "index") parts.pop();
-		else parts[parts.length - 1] = name;
-	}
-	return `/${parts.join("/")}`;
-}
-
 function isActiveInternalRoute(
 	route: IntegrationResolvedRoute,
 	evidence: RequirementEvidence,
@@ -1358,13 +1355,21 @@ function isActiveInternalRoute(
 				evidence.site,
 			)
 		);
-	if (route.pattern === registeredRoutePattern(imageEndpoint))
+	// Astro 7.1.6 registers two internal endpoints, actions and the image
+	// endpoint, whose pattern `parseRoute` derives from `image.endpoint.route`
+	// with the configured page extensions (`/media/resize.ts` registers
+	// `/media/resize`); its internal `/404` and island routes are pages.
+	if (route.type === "endpoint")
 		return (
 			evidence.hasRuntimeImages ||
 			requestsEndpoint(
 				clientDocuments,
-				// Astro builds image URLs as `joinPaths(BASE_URL, endpoint.route)`.
-				withBase(evidence.base, imageEndpoint),
+				// Astro builds image URLs as `joinPaths(BASE_URL, endpoint.route)`;
+				// the registered path also answers, so both are sampled.
+				[
+					withBase(evidence.base, imageEndpoint),
+					withBase(evidence.base, route.pattern),
+				],
 				evidence.site,
 				evidence.base,
 				route.patternRegex,
