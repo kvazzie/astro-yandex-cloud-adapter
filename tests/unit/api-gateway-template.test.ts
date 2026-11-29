@@ -4435,32 +4435,47 @@ describe("full review 6104213043 regressions", () => {
 		});
 	});
 
-	it("encodes a literal percent sign in a mixed on-demand segment", () => {
-		const page = {
-			type: "page",
-			origin: "project",
+	it.each([
+		{
 			pattern: "/rate%AB[id]",
-			isPrerendered: false,
-			patternRegex: /^\/rate%AB([^/]+?)\/?$/,
-		} as unknown as IntegrationResolvedRoute;
-		const plan = reconcileRoutes({
-			base: "/",
-			clientDirectory: new URL("file:///build/client/"),
-			clientFiles: [],
-			clientHtml: new Map(),
-			pages: [],
-			resolvedRoutes: [page],
-			emittedAssets: new Map(),
-			hasFunction: true,
-			trailingSlash: "ignore",
-			hasServerIslands: false,
-			hasRuntimeImages: false,
-			imageEndpoint: "/_image",
-		});
-		expect(manifestRoutes(plan).onDemand).toMatchObject([
-			{ pattern: "/rate%25AB[id]" },
-		]);
-	});
+			regex: /^\/rate%AB([^/]+?)\/?$/,
+			planned: "/rate%25AB[id]",
+		},
+		// Astro reads `%5B` in a route file name as an escaped literal bracket.
+		{
+			pattern: "/rate%5B[id]",
+			regex: /^\/rate\[([^/]+?)\/?$/,
+			planned: "/rate%5B[id]",
+		},
+	])(
+		"encodes the literal text of the mixed on-demand segment $pattern",
+		({ pattern, regex, planned }) => {
+			const page = {
+				type: "page",
+				origin: "project",
+				pattern,
+				isPrerendered: false,
+				patternRegex: regex,
+			} as unknown as IntegrationResolvedRoute;
+			const plan = reconcileRoutes({
+				base: "/",
+				clientDirectory: new URL("file:///build/client/"),
+				clientFiles: [],
+				clientHtml: new Map(),
+				pages: [],
+				resolvedRoutes: [page],
+				emittedAssets: new Map(),
+				hasFunction: true,
+				trailingSlash: "ignore",
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			});
+			expect(manifestRoutes(plan).onDemand).toMatchObject([
+				{ pattern: planned },
+			]);
+		},
+	);
 
 	it("bounds recursive 404 samples by the net climb when `a/..` pairs cancel", () => {
 		expect(

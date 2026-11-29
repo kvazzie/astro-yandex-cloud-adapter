@@ -1551,13 +1551,16 @@ export function reconcileRoutes(
 							.split("/")
 							.map((segment) =>
 								// Astro matches literal text after decoding the
-								// pathname, so a `%` in it is a literal `%`; a
-								// `[param]` token keeps its spelling, also inside a
-								// mixed segment such as `rate%AB[id]`.
+								// pathname, so a `%` in it is a literal `%`, except
+								// Astro's own `%5B` and `%5D` escapes for literal
+								// brackets (`getPattern`); a `[param]` token keeps its
+								// spelling, also inside a mixed segment.
 								segment.replace(/\[[^\]]*\]|[^[]+/g, (part) =>
 									part.startsWith("[")
 										? part
-										: part.normalize().replaceAll("%", "%25"),
+										: part
+												.normalize()
+												.replace(/%(?!5B|5D)/g, "%25"),
 								),
 							)
 							.join("/"),
