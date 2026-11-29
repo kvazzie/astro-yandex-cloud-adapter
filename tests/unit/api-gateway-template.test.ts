@@ -3423,3 +3423,275 @@ describe("full review 6103129286 regressions", () => {
 		]);
 	}, 5_000);
 });
+
+describe("full review 6103364945 regressions", () => {
+	const imageRoute = {
+		type: "endpoint",
+		origin: "internal",
+		pattern: "/_image",
+		isPrerendered: false,
+	} as IntegrationResolvedRoute;
+
+	it("gives an Astro parameter name such as $id a Gateway-safe capture name", () => {
+		const template = templateFor("/page", "/api/[$id]", 1, 0);
+		expect(
+			template.paths["/api/{_id}"]?.[
+				"x-yc-apigateway-any-method"
+			]?.parameters,
+		).toEqual([
+			{
+				name: "_id",
+				in: "path",
+				required: true,
+				schema: { type: "string" },
+			},
+		]);
+	});
+
+	it.each([
+		{
+			name: "an image request in an iframe srcdoc",
+			html: `<iframe srcdoc="&lt;img src='/_image?href=x'&gt;"></iframe>`,
+			required: true,
+		},
+		{
+			name: "a srcdoc reference resolved against the parent's CDN base",
+			html: `<base href="https://cdn.example/"><iframe srcdoc="&lt;img src='_image?href=x'&gt;"></iframe>`,
+			required: false,
+		},
+	])("reads $name", ({ html, required }) => {
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [imageRoute],
+				clientDocuments: [{ urls: ["/"], html }],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toEqual(required ? [imageRoute] : []);
+	});
+
+	it("leaves a recursive 404 scope URL to an on-demand route whose literal Astro escapes", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		const notFound = {
+			type: "page",
+			origin: "project",
+			pattern: "/[scope]/404",
+			isPrerendered: true,
+			patternRegex: /^\/([^/]+?)\/404\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		// Astro's regex for an injected `/a#b` route matches the escaped `%23`.
+		const injected = {
+			type: "page",
+			origin: "external",
+			pattern: "/a#b",
+			isPrerendered: false,
+			patternRegex: /^\/a%23b\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		const file = "a%23b/404/index.html";
+		const documents = clientDocuments({
+			base: "/docs",
+			clientDirectory,
+			clientFiles: [file],
+			clientHtml: new Map([[file, "<p>Missing</p>"]]),
+			pages: [{ pathname: "a%23b/404/" }],
+			resolvedRoutes: [notFound, injected],
+			emittedAssets: new Map([
+				// Astro reports the emitted file URL with its `%` escaped.
+				[
+					notFound.pattern,
+					[pathToFileURL(`/build/client/${file}`)],
+				],
+			]),
+			hasFunction: true,
+			trailingSlash: "ignore",
+			buildFormat: "directory",
+			recursive404: true,
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		// The scope's own URLs belong to the injected route, not the 404 page.
+		expect(documents[0]?.urls).toEqual([
+			"/docs/a%23b/404/",
+			"/docs/a%23b/404",
+		]);
+	});
+
+	it("resolves a srcdoc document's own base against the parent's base", () => {
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [imageRoute],
+				clientDocuments: [
+					{
+						urls: ["/docs/nested/page"],
+						// The browser resolves `../` against `/assets/`, so the image is `/_image`.
+						html: `<base href="/assets/"><iframe srcdoc="&lt;base href='../'&gt;&lt;img src='_image?href=x'&gt;"></iframe>`,
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toEqual([imageRoute]);
+	});
+
+	it.each([
+		{
+			parent: ".",
+			child: "/",
+			src: "_image?href=x",
+			required: true,
+		},
+		{
+			parent: "https:assets/",
+			child: "icons/",
+			src: "../../../_image?href=x",
+			required: true,
+		},
+		{
+			parent: "/assets/",
+			child: "//cdn.example/images/",
+			src: "../_image?href=x",
+			required: false,
+		},
+		{
+			parent: "assets/",
+			child: "../api:v1/",
+			src: "../../_image?href=x",
+			required: true,
+		},
+	])(
+		"resolves srcdoc base $child after parent base $parent as a browser does",
+		({ parent, child, src, required }) => {
+			expect(
+				requiredOnDemandRoutes({
+					base: "/",
+					resolvedRoutes: [imageRoute],
+					clientDocuments: [
+						{
+							urls: ["/docs/page"],
+							html: `<base href="${parent}"><iframe srcdoc="&lt;base href='${child}'&gt;&lt;img src='${src}'&gt;"></iframe>`,
+						},
+					],
+					hasServerIslands: false,
+					hasRuntimeImages: false,
+					imageEndpoint: "/_image",
+				}),
+			).toEqual(required ? [imageRoute] : []);
+		},
+	);
+
+	it("counts a `..` hidden by tabs when bounding recursive 404 fallback depths", () => {
+		const route = {
+			...imageRoute,
+			pattern: "/docs/_image",
+		} as IntegrationResolvedRoute;
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [route],
+				clientDocuments: [
+					{
+						urls: ["/docs/404/", "/docs/404"],
+						html: `<img src="${".\t./".repeat(4)}_image?href=x">`,
+						fallbackScope: "/docs",
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/docs/_image",
+			}),
+		).toEqual([route]);
+	});
+
+	it("counts the climbs of same-scheme relative references and bases", () => {
+		const route = {
+			...imageRoute,
+			pattern: "/docs/_image",
+		} as IntegrationResolvedRoute;
+		// From `/docs/a/b/c/page`, the chain resolves to `/docs/_image`.
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [route],
+				clientDocuments: [
+					{
+						urls: ["/docs/404/", "/docs/404"],
+						html: `<base href="https:../"><iframe srcdoc="&lt;base href='https:../'&gt;&lt;img src='https:../_image?href=x'&gt;"></iframe>`,
+						fallbackScope: "/docs",
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/docs/_image",
+			}),
+		).toEqual([route]);
+	});
+
+	it("parses a srcdoc document with scripting enabled when only it has noscript", () => {
+		// With scripting enabled the noscript base is text, so the image is local.
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [imageRoute],
+				clientDocuments: [
+					{
+						urls: ["/"],
+						html: `<iframe srcdoc="&lt;noscript&gt;&lt;base href='https://cdn.example/'&gt;&lt;/noscript&gt;&lt;img src='_image?href=x'&gt;"></iframe>`,
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toEqual([imageRoute]);
+	});
+
+	it.each([
+		{ sandbox: "sandbox", required: true },
+		{ sandbox: 'sandbox="allow-scripts"', required: false },
+	])(
+		"parses a srcdoc with scripting disabled in a frame with $sandbox",
+		({ sandbox, required }) => {
+			// With the page's scripting enabled, its noscript CDN base is text; a
+			// sandbox without allow-scripts parses the frame's noscript as markup.
+			expect(
+				requiredOnDemandRoutes({
+					base: "/",
+					resolvedRoutes: [imageRoute],
+					clientDocuments: [
+						{
+							urls: ["/"],
+							html: `<noscript><base href="https://cdn.example/"></noscript><iframe ${sandbox} srcdoc="&lt;noscript&gt;&lt;img src='/_image?href=x'&gt;&lt;/noscript&gt;"></iframe>`,
+						},
+					],
+					hasServerIslands: false,
+					hasRuntimeImages: false,
+					imageEndpoint: "/_image",
+				}),
+			).toEqual(required ? [imageRoute] : []);
+		},
+	);
+
+	it("bounds recursive 404 fallback depths by upward navigation only", () => {
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [imageRoute],
+				clientDocuments: [
+					{
+						urls: ["/docs/404/", "/docs/404"],
+						html: `<img src="${"./".repeat(30_000)}logo.png">`,
+						fallbackScope: "/docs",
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toEqual([]);
+	}, 5_000);
+});

@@ -486,8 +486,12 @@ export function clientDocuments(
 
 /** What a browser reads from an emitted document: its base and the URLs it requests. */
 interface DocumentReferences {
-	/** The `href` of the first `<base>` element in the document tree. */
-	baseHref: string | undefined;
+	/**
+	 * The `href` of the first `<base>` element of each document from the page
+	 * down to this one: a srcdoc document's fallback base URL is its parent's
+	 * base, so the hrefs resolve in order, each against the one before.
+	 */
+	bases: readonly string[];
 	/** URL attribute values and CSS `url()` references, with character references decoded. */
 	urls: string[];
 	/** `<link href>` values and `fetch("…")` targets in scripts. */
@@ -762,12 +766,44 @@ function documentReferences(
 ): readonly DocumentReferences[] {
 	const cached = parsedDocuments.get(document);
 	if (cached?.html === document.html) return cached.references;
-	const references = /<noscript/i.test(document.html)
-		? [
-				parseReferences(document.html, false),
-				parseReferences(document.html, true),
-			]
-		: [parseReferences(document.html, false)];
+	// An iframe `srcdoc` is a document of its own that the browser loads too.
+	// Its fallback base URL is the parent's base, so its own `<base>` is
+	// resolved against that, and without one it takes the parent's. Scripting
+	// starts as one setting for the page, so a `<noscript>` in any document
+	// parses the whole tree both ways; a sandboxed frame without
+	// `allow-scripts` then runs its srcdoc with scripting disabled.
+	const parseTree = (scriptingEnabled: boolean) => {
+		const tree: DocumentReferences[] = [];
+		let noscript = false;
+		const pending: {
+			source: string;
+			inherited: readonly string[];
+			scriptingEnabled: boolean;
+		}[] = [
+			{ source: document.html, inherited: [], scriptingEnabled },
+		];
+		for (let next = pending.pop(); next; next = pending.pop()) {
+			noscript ||= /<noscript/i.test(next.source);
+			const { references: parsed, srcdocs } = parseReferences(
+				next.source,
+				next.scriptingEnabled,
+				next.inherited,
+			);
+			tree.push(parsed);
+			for (const { source, scriptsAllowed } of srcdocs)
+				pending.push({
+					source,
+					inherited: parsed.bases,
+					scriptingEnabled:
+						next.scriptingEnabled && scriptsAllowed,
+				});
+		}
+		return { tree, noscript };
+	};
+	const withoutScripting = parseTree(false);
+	const references = withoutScripting.noscript
+		? [...withoutScripting.tree, ...parseTree(true).tree]
+		: withoutScripting.tree;
 	parsedDocuments.set(document, {
 		html: document.html,
 		references,
@@ -783,12 +819,20 @@ function documentReferences(
 function parseReferences(
 	source: string,
 	scriptingEnabled: boolean,
-): DocumentReferences {
+	inheritedBases: readonly string[],
+): {
+	references: DocumentReferences;
+	/** Each iframe srcdoc, and whether its sandbox, if any, allows scripts. */
+	srcdocs: { source: string; scriptsAllowed: boolean }[];
+} {
 	const references: DocumentReferences = {
-		baseHref: undefined,
+		bases: inheritedBases,
 		urls: [],
 		requests: [],
 	};
+	let baseHref: string | undefined;
+	const srcdocs: { source: string; scriptsAllowed: boolean }[] =
+		[];
 	// Walks in tree order without recursion, so deep markup cannot exhaust the stack.
 	const pending = [
 		...parse(source, { scriptingEnabled }).childNodes,
@@ -830,7 +874,7 @@ function parseReferences(
 				({ name }) => name === "href",
 			)?.value;
 			if (node.tagName === "base" && href !== undefined)
-				references.baseHref ??= href;
+				baseHref ??= href;
 			// Astro preloads an island with `<link rel="preload" as="fetch">`.
 			if (
 				node.tagName === "link" &&
@@ -842,6 +886,20 @@ function parseReferences(
 				attribute(node, "as")?.toLowerCase() === "fetch"
 			)
 				references.requests.push(href);
+			if (node.tagName === "iframe") {
+				const srcdoc = attribute(node, "srcdoc");
+				const sandbox = attribute(node, "sandbox");
+				if (srcdoc !== undefined)
+					srcdocs.push({
+						source: srcdoc,
+						scriptsAllowed:
+							sandbox === undefined ||
+							sandbox
+								.toLowerCase()
+								.split(/[\t\n\f\r ]+/)
+								.includes("allow-scripts"),
+					});
+			}
 			if (node.tagName === "script")
 				for (const [, literal = ""] of textContent(
 					node,
@@ -862,7 +920,9 @@ function parseReferences(
 		)
 			pending.push(node.childNodes[index]!);
 	}
-	return references;
+	if (baseHref !== undefined)
+		references.bases = [...inheritedBases, baseHref];
+	return { references, srcdocs };
 }
 
 /**
@@ -872,33 +932,34 @@ function parseReferences(
  */
 function documentBases(
 	urls: readonly string[],
-	href: string | undefined,
+	hrefs: readonly string[],
 	origin: string,
 ): string[] {
 	return urls.map((url) => {
-		const document = `${origin}${url}`;
-		const base =
-			href !== undefined && URL.canParse(href, document)
-				? new URL(href, document)
+		// A browser ignores a data:, javascript: or unparsable base, keeping the
+		// base it had; each srcdoc document's base resolves against its parent's.
+		let base = `${origin}${url}`;
+		for (const href of hrefs) {
+			const next = URL.canParse(href, base)
+				? new URL(href, base)
 				: undefined;
-		return base &&
-			base.protocol !== "data:" &&
-			base.protocol !== "javascript:"
-			? base.href
-			: document;
+			if (
+				next &&
+				next.protocol !== "data:" &&
+				next.protocol !== "javascript:"
+			)
+				base = next.href;
+		}
+		return base;
 	});
 }
 
 /**
- * Whether Astro's route regex accepts a request pathname, matched as Astro
- * matches it: below `base` and decoded. Under "ignore" it accepts both slash
- * spellings of the endpoint.
- */
-/**
  * Astro routes indexed by the literal segments their pattern starts with, so a
  * concrete path is matched only against routes whose literal prefix it can
- * meet: `/docs/s1/` never reaches `/api/r1/[id]`. A case-insensitive pattern
- * keeps no prefix.
+ * meet: `/docs/s1/` never reaches `/api/r1/[id]`. Only segments that every
+ * spelling leaves unchanged are indexed, and a case-insensitive pattern keeps
+ * no prefix.
  */
 interface RouteIndexNode {
 	routes: IntegrationResolvedRoute[];
@@ -916,7 +977,10 @@ function routeIndex(
 		let node = root;
 		if (!route.patternRegex.flags.includes("i"))
 			for (const segment of route.pattern.split("/").slice(1)) {
-				if (segment.includes("[")) break;
+				// Astro escapes some literal characters in its regex (`#` as
+				// `%23`); a segment of other characters is left unindexed.
+				if (!/^[A-Za-z0-9._~!$&'()*+,;=:@-]*$/.test(segment))
+					break;
 				let child = node.children.get(segment);
 				if (!child) {
 					child = { routes: [], children: new Map() };
@@ -968,6 +1032,11 @@ function routeCandidates(
 	return found;
 }
 
+/**
+ * Whether Astro's route regex accepts a request pathname, matched as Astro
+ * matches it: below `base` and decoded. Under "ignore" it accepts both slash
+ * spellings of the endpoint.
+ */
 function matchesRoute(
 	pathname: string,
 	appBase: string,
@@ -1012,7 +1081,7 @@ function urlInput(value: string): string {
 function servedUrls(
 	document: ClientDocument,
 	reference: string,
-	baseHref: string | undefined,
+	hrefs: readonly string[],
 	origin: string,
 	endpoint?: string,
 ): readonly string[] {
@@ -1033,29 +1102,40 @@ function servedUrls(
 				new URL(origin).protocol || /^[\\/]/.test(scheme[2]!)
 		);
 	};
-	// A browser ignores a data:, javascript: or unparsable base and uses the
-	// document URL, so such a base neither fixes the depth nor climbs.
-	const base =
-		baseHref !== undefined &&
-		!/^(?:data|javascript):/i.test(urlInput(baseHref)) &&
-		URL.canParse(baseHref, origin)
-			? baseHref
-			: undefined;
-	if (
-		pathIndependent(reference) ||
-		(base !== undefined && pathIndependent(base))
-	)
+	// A browser ignores a data:, javascript: or unparsable base and keeps the
+	// one it had, so such a base neither fixes the depth nor climbs. Any base in
+	// the chain that does not depend on the page path fixes every later one.
+	const bases = hrefs.filter(
+		(href) =>
+			!/^(?:data|javascript):/i.test(urlInput(href)) &&
+			URL.canParse(href, origin),
+	);
+	if (pathIndependent(reference) || bases.some(pathIndependent))
 		return document.urls;
 	const scope =
 		document.fallbackScope === "/" ? "" : document.fallbackScope;
 	// The reference and a relative <base href> can each climb path segments.
-	// URL parsing treats a backslash as a path separator for HTTP(S) URLs, and
-	// separators in a query or fragment do not navigate.
-	const segments = (value: string) =>
-		(value.split(/[?#]/, 1)[0] ?? "").split(/[\\/]/).length;
+	// Only `..` segments (also spelled `%2e`) remove a segment from the path the
+	// reference resolves against; `./` and named segments never climb, so a long
+	// reference of them adds no depth. URL parsing treats a backslash as a path
+	// separator for HTTP(S) URLs, and separators in a query or fragment do not
+	// navigate.
+	const climbs = (value: string) => {
+		let count = 0;
+		// Tabs and newlines the URL parser drops can hide a `..` segment, and so
+		// can the document's own scheme, which keeps `https:../` relative (any
+		// other scheme was already treated as path-independent).
+		for (const segment of (
+			urlInput(value)
+				.replace(/^[A-Za-z][A-Za-z\d+.-]*:/, "")
+				.split(/[?#]/, 1)[0] ?? ""
+		).split(/[\\/]/))
+			if (/^(?:\.|%2e){2}$/i.test(segment)) count++;
+		return count;
+	};
 	const climb =
-		segments(reference) +
-		(base === undefined ? 0 : segments(base));
+		climbs(reference) +
+		bases.reduce((total, href) => total + climbs(href), 0);
 	// A reference reaches the endpoint from a document in the endpoint's own
 	// directory or any of its ancestors inside the scope, after climbing out of
 	// the segments below it; segment names do not matter once climbed. A
@@ -1102,11 +1182,11 @@ function requestsEndpoint(
 					servedUrls(
 						document,
 						reference,
-						references.baseHref,
+						references.bases,
 						origin,
 						endpoint,
 					),
-					references.baseHref,
+					references.bases,
 					origin,
 				)) {
 					const resolved = URL.canParse(reference, base)
@@ -1143,13 +1223,8 @@ function requestsServerIsland(
 		for (const references of documentReferences(document))
 			for (const target of references.requests)
 				for (const documentBase of documentBases(
-					servedUrls(
-						document,
-						target,
-						references.baseHref,
-						origin,
-					),
-					references.baseHref,
+					servedUrls(document, target, references.bases, origin),
+					references.bases,
 					origin,
 				)) {
 					const resolved = URL.canParse(target, documentBase)
