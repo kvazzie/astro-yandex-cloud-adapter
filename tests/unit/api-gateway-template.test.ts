@@ -4570,3 +4570,105 @@ describe("full review 6104213043 regressions", () => {
 		).not.toThrow();
 	});
 });
+
+describe("full review 6104684587 regressions", () => {
+	const imageRoute = {
+		type: "endpoint",
+		origin: "internal",
+		pattern: "/_image",
+		isPrerendered: false,
+	} as IntegrationResolvedRoute;
+	const islandRoute = {
+		type: "page",
+		origin: "internal",
+		pattern: "/_server-islands/[name]",
+		isPrerendered: false,
+	} as IntegrationResolvedRoute;
+
+	it.each([
+		{
+			html: '<script type="text/plain">fetch("/_server-islands/Card")</script>',
+			required: false,
+		},
+		{
+			html: '<script type="module">fetch("/_server-islands/Card")</script>',
+			required: true,
+		},
+	])(
+		"reads island requests only from executable scripts: $html",
+		({ html, required }) => {
+			expect(
+				requiredOnDemandRoutes({
+					base: "/",
+					resolvedRoutes: [islandRoute],
+					clientDocuments: [{ urls: ["/"], html }],
+					hasServerIslands: false,
+					hasRuntimeImages: false,
+					imageEndpoint: "/_image",
+				}),
+			).toEqual(required ? [islandRoute] : []);
+		},
+	);
+
+	it("samples the registered image path when scanning a recursive 404 document", () => {
+		// `/media/resize.ts` registers `/media/resize`, which also answers with a slash.
+		const route = {
+			...imageRoute,
+			pattern: "/media/resize",
+			patternRegex: /^\/media\/resize\/?$/,
+		} as IntegrationResolvedRoute;
+		expect(
+			requiredOnDemandRoutes({
+				base: "/docs",
+				resolvedRoutes: [route],
+				clientDocuments: [
+					{
+						urls: ["/docs/404/", "/docs/404"],
+						html: '<img src=".?href=x">',
+						fallbackScope: "/docs",
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/media/resize.ts",
+			}),
+		).toEqual([route]);
+	});
+
+	it("selects the image endpoint registered with an integration's page extension", () => {
+		// With `.foo` as a page extension, `/media/resize.foo` registers `/media/resize`.
+		const route = {
+			...imageRoute,
+			pattern: "/media/resize",
+		} as IntegrationResolvedRoute;
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [route],
+				clientDocuments: [],
+				hasServerIslands: false,
+				hasRuntimeImages: true,
+				imageEndpoint: "/media/resize.foo",
+			}),
+		).toEqual([route]);
+	});
+
+	it("keeps Astro's internal 404 page out of the image endpoint check", () => {
+		const notFound = {
+			type: "page",
+			origin: "internal",
+			pattern: "/404",
+			isPrerendered: false,
+		} as IntegrationResolvedRoute;
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [notFound],
+				clientDocuments: [],
+				hasServerIslands: false,
+				hasRuntimeImages: true,
+				imageEndpoint: "/_image",
+			}),
+		).toEqual([]);
+	});
+});
