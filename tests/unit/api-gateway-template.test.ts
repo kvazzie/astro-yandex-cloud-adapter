@@ -3519,6 +3519,48 @@ describe("full review 6103364945 regressions", () => {
 		]);
 	});
 
+	it("resolves a srcdoc document's own base against the parent's base", () => {
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [imageRoute],
+				clientDocuments: [
+					{
+						urls: ["/docs/nested/page"],
+						// The browser resolves `../` against `/assets/`, so the image is `/_image`.
+						html: `<base href="/assets/"><iframe srcdoc="&lt;base href='../'&gt;&lt;img src='_image?href=x'&gt;"></iframe>`,
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/_image",
+			}),
+		).toEqual([imageRoute]);
+	});
+
+	it("counts a `..` hidden by tabs when bounding recursive 404 fallback depths", () => {
+		const route = {
+			...imageRoute,
+			pattern: "/docs/_image",
+		} as IntegrationResolvedRoute;
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [route],
+				clientDocuments: [
+					{
+						urls: ["/docs/404/", "/docs/404"],
+						html: `<img src="${".\t./".repeat(4)}_image?href=x">`,
+						fallbackScope: "/docs",
+					},
+				],
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				imageEndpoint: "/docs/_image",
+			}),
+		).toEqual([route]);
+	});
+
 	it("bounds recursive 404 fallback depths by upward navigation only", () => {
 		expect(
 			requiredOnDemandRoutes({

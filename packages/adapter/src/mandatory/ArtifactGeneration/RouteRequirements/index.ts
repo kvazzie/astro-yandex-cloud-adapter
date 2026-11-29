@@ -767,8 +767,8 @@ function documentReferences(
 		? [false, true]
 		: [false]) {
 		// An iframe `srcdoc` is a document of its own that the browser loads too.
-		// Without a `<base>` of its own it takes the parent's base URL; a relative
-		// `<base>` of its own is resolved like the parent's, against the page URL.
+		// Its fallback base URL is the parent's base, so its own `<base>` is
+		// resolved against that, and without one it takes the parent's.
 		const pending: { source: string; inheritedBase?: string }[] =
 			[{ source: document.html }];
 		for (let next = pending.pop(); next; next = pending.pop()) {
@@ -776,7 +776,10 @@ function documentReferences(
 				next.source,
 				scriptingEnabled,
 			);
-			parsed.baseHref ??= next.inheritedBase;
+			parsed.baseHref =
+				parsed.baseHref === undefined
+					? next.inheritedBase
+					: nestedBase(parsed.baseHref, next.inheritedBase);
 			references.push(parsed);
 			for (const srcdoc of srcdocs)
 				pending.push({
@@ -890,6 +893,58 @@ function parseReferences(
 }
 
 /**
+ * A srcdoc document's `<base href>` resolved against the parent's base, as a
+ * browser resolves it, so one href carries the whole chain. A data: or
+ * javascript: base is ignored and the other applies. Against a relative parent
+ * base the result stays relative to the page URL: both are resolved below a
+ * sentinel directory deep enough that no `..` reaches its root, and the result
+ * is spelled relative to that directory again.
+ */
+function nestedBase(
+	child: string,
+	parent: string | undefined,
+): string {
+	const ignored = (value: string) =>
+		/^(?:data|javascript):/i.test(urlInput(value));
+	if (parent === undefined || ignored(parent)) return child;
+	if (ignored(child)) return parent;
+	if (URL.canParse(parent))
+		return URL.canParse(child, parent)
+			? new URL(child, parent).href
+			: parent;
+	if (URL.canParse(child)) return child;
+	const segmentCount = (value: string) =>
+		(urlInput(value).split(/[?#]/, 1)[0] ?? "").split(/[\\/]/)
+			.length;
+	const depth = segmentCount(parent) + segmentCount(child) + 1;
+	const directory = Array.from(
+		{ length: depth },
+		(_, index) => `s${index}`,
+	);
+	const pageName = "srcdoc-parent-page";
+	const page = `https://base.invalid/${directory.join("/")}/${pageName}`;
+	if (!URL.canParse(parent, page)) return child;
+	const parentUrl = new URL(parent, page);
+	if (!URL.canParse(child, parentUrl)) return parent;
+	const resolved = new URL(child, parentUrl);
+	const suffix = `${resolved.search}${resolved.hash}`;
+	// A root-relative parent fixes the path from the root.
+	const parentInput = urlInput(parent);
+	if (
+		/^[\\/]/.test(parentInput) &&
+		!/^[\\/]{2}/.test(parentInput)
+	)
+		return `${resolved.pathname}${suffix}`;
+	const parts = resolved.pathname.split("/").slice(1);
+	let kept = 0;
+	while (kept < depth && parts[kept] === directory[kept]) kept++;
+	const rest = parts.slice(kept).join("/");
+	if (kept === depth && rest === pageName) return suffix;
+	const relative = `${"../".repeat(depth - kept)}${rest}`;
+	return `${relative || "./"}${suffix}`;
+}
+
+/**
  * The URLs that relative references in a document resolve against: each public
  * document URL, or the first `<base href>` resolved against it, as in a browser.
  * The browser falls back to the document URL for a `data:` or `javascript:` base.
@@ -913,11 +968,6 @@ function documentBases(
 	});
 }
 
-/**
- * Whether Astro's route regex accepts a request pathname, matched as Astro
- * matches it: below `base` and decoded. Under "ignore" it accepts both slash
- * spellings of the endpoint.
- */
 /**
  * Astro routes indexed by the literal segments their pattern starts with, so a
  * concrete path is matched only against routes whose literal prefix it can
@@ -996,6 +1046,11 @@ function routeCandidates(
 	return found;
 }
 
+/**
+ * Whether Astro's route regex accepts a request pathname, matched as Astro
+ * matches it: below `base` and decoded. Under "ignore" it accepts both slash
+ * spellings of the endpoint.
+ */
 function matchesRoute(
 	pathname: string,
 	appBase: string,
@@ -1084,8 +1139,9 @@ function servedUrls(
 	// navigate.
 	const climbs = (value: string) => {
 		let count = 0;
+		// Tabs and newlines the URL parser drops can hide a `..` segment.
 		for (const segment of (
-			value.split(/[?#]/, 1)[0] ?? ""
+			urlInput(value).split(/[?#]/, 1)[0] ?? ""
 		).split(/[\\/]/))
 			if (/^(?:\.|%2e){2}$/i.test(segment)) count++;
 		return count;
