@@ -108,8 +108,11 @@ function objectKey(base: string, path: string): string {
 /**
  * The files Astro can write for the page at `url`, most likely first. Astro
  * 7.1.6 (`getOutFile`) writes exactly `x.html` under "file" and `x/index.html`
- * under "directory", except `404.html` and `500.html`; only "preserve", which
- * follows the source file, and an unknown format leave two candidates.
+ * under "directory", except `404.html` and `500.html` for the exact pathnames
+ * `/404` and `/500`. Its page list spells a generated `/500/` and `/500` alike
+ * (`500/`), so a status name keeps both candidates and the emitter evidence
+ * decides; neither file can belong to another page. "preserve", which follows
+ * the source file, and an unknown format also leave two candidates.
  */
 function pageFileCandidates(
 	url: string,
@@ -122,7 +125,7 @@ function pageFileCandidates(
 	const statusPage = pathname === "404" || pathname === "500";
 	if (format === "file") return [fileName];
 	if (format === "directory")
-		return [statusPage ? fileName : indexName];
+		return statusPage ? [fileName, indexName] : [indexName];
 	return url.endsWith("/")
 		? [indexName, fileName]
 		: [fileName, indexName];

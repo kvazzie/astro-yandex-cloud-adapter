@@ -2746,6 +2746,41 @@ describe("full review 6102512425 regressions", () => {
 		).toEqual([["/guide/index/", "guide/index.html"]]);
 	});
 
+	it("assigns a generated /500/ page its directory file under build.format directory", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		const slug = {
+			type: "page",
+			origin: "project",
+			pattern: "/[slug]",
+			isPrerendered: true,
+			patternRegex: /^\/([^/]+?)\/$/,
+		} as unknown as IntegrationResolvedRoute;
+		// Astro writes `/500/` as `500/index.html`; only the exact `/500` is `500.html`.
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory,
+			clientFiles: ["500/index.html"],
+			clientHtml: new Map(),
+			pages: [{ pathname: "500/" }],
+			resolvedRoutes: [slug],
+			emittedAssets: new Map([
+				[
+					slug.pattern,
+					[new URL("500/index.html", clientDirectory)],
+				],
+			]),
+			hasFunction: false,
+			trailingSlash: "always",
+			buildFormat: "directory",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(plan.routes[0]).toMatchObject({
+			paths: [{ url: "/500/", objectKey: "500/index.html" }],
+		});
+	});
+
 	it.each([
 		// An Astro 7.1.6 probe build writes the slug `rate%AB` as `api/rate%AB.txt`.
 		{ file: "api/rate%AB.txt", url: "/api/rate%25AB.txt" },
