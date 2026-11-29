@@ -1024,6 +1024,7 @@ describe("completed-build route requirements", () => {
 		pathname,
 		html,
 		base = "/",
+		site,
 		trailingSlash = "always",
 		recursive404 = false,
 	}: {
@@ -1033,6 +1034,7 @@ describe("completed-build route requirements", () => {
 		pathname?: string;
 		html: string;
 		base?: string;
+		site?: string;
 		trailingSlash?: RoutePlan["trailingSlash"];
 		recursive404?: boolean;
 	}) => {
@@ -1046,6 +1048,7 @@ describe("completed-build route requirements", () => {
 		} as unknown as IntegrationResolvedRoute;
 		return {
 			base,
+			site,
 			clientDirectory,
 			clientFiles: [file],
 			clientHtml: new Map([[file, html]]),
@@ -2297,4 +2300,101 @@ describe("completed-build route requirements", () => {
 			}),
 		).toBe(true);
 	}, 2_000);
+
+	it("treats an injected index-file route as non-index under build.format preserve", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		const injected = {
+			type: "page",
+			origin: "external",
+			pattern: "/[...slug]",
+			entrypoint: "node_modules/docs-theme/pages/index.astro",
+			isPrerendered: true,
+			patternRegex: /^.*$/,
+		} as unknown as IntegrationResolvedRoute;
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory,
+			clientFiles: ["guide.html", "guide/index.html"],
+			clientHtml: new Map(),
+			pages: [
+				{ pathname: "guide/" },
+				{ pathname: "guide/index/" },
+			],
+			resolvedRoutes: [injected],
+			emittedAssets: new Map([
+				[
+					injected.pattern,
+					[
+						new URL("guide.html", clientDirectory),
+						new URL("guide/index.html", clientDirectory),
+					],
+				],
+			]),
+			hasFunction: false,
+			trailingSlash: "always",
+			buildFormat: "preserve",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(
+			plan.routes.flatMap((route) =>
+				route.kind === "prerendered"
+					? route.paths.map(({ url, objectKey }) => [
+							url,
+							objectKey,
+						])
+					: [],
+			),
+		).toEqual([
+			["/guide/", "guide.html"],
+			["/guide/index/", "guide/index.html"],
+		]);
+	});
+
+	it.each([
+		{
+			name: "an escaped url function name",
+			html: "<style>body{background-image:u\\72l(/_image?href=x)}</style>",
+			required: true,
+		},
+		{
+			name: "a bad unquoted URL token",
+			html: '<div style="background:url(/_image?href=x extra)"></div>',
+			required: false,
+		},
+		{
+			name: "whitespace before the closing parenthesis",
+			html: '<div style="background:url( /_image?href=x )"></div>',
+			required: true,
+		},
+	])(
+		"reads CSS URL tokens as the CSS tokenizer does: $name",
+		({ html, required }) => {
+			expect(
+				requiredOnDemandRoutes({
+					base: "/",
+					resolvedRoutes: [imageRoute],
+					clientDocuments: [{ urls: ["/"], html }],
+					hasServerIslands: false,
+					hasRuntimeImages: false,
+					imageEndpoint: "/_image",
+				}),
+			).toEqual(required ? [imageRoute] : []);
+		},
+	);
+
+	it("validates a same-scheme relative base against the application's own origin", () => {
+		expect(
+			scanEvidence({
+				pattern: "/404",
+				file: "404/index.html",
+				pathname: "404/",
+				html: '<base href="http:%/../../../../"><img src="_image?href=x">',
+				base: "/docs",
+				site: "http://example.com/docs/",
+				recursive404: true,
+			}),
+		).toBe(true);
+	});
 });
