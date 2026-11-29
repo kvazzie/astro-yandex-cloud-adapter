@@ -453,11 +453,18 @@ export function clientDocuments(
 		]))
 			if (
 				!servedByRoutes.has(alias) &&
-				// The Gateway sends both slash spellings of an on-demand path to the
-				// function, including the one Astro only redirects.
+				// An on-demand route takes the alias where Astro matches it, or where
+				// Astro redirects it to its other slash spelling; Astro never redirects
+				// a path with a file extension, so the Gateway keeps that alias exact.
 				![
 					alias,
-					alias.endsWith("/") ? alias.slice(0, -1) : `${alias}/`,
+					...(hasFileExtension(alias)
+						? []
+						: [
+								alias.endsWith("/")
+									? alias.slice(0, -1)
+									: `${alias}/`,
+							]),
 				].some((spelling) =>
 					routeCandidates(
 						spelling,
@@ -858,7 +865,14 @@ function parseReferences(
 					references.urls.push(url);
 			else if (
 				(urlAttribute.test(name) &&
-					!(isBase && name === "href")) ||
+					!(isBase && name === "href") &&
+					// An iframe with `srcdoc` loads it instead of its `src`.
+					!(
+						name === "src" &&
+						node.tagName === "iframe" &&
+						node.namespaceURI === html.NS.HTML &&
+						attribute(node, "srcdoc") !== undefined
+					)) ||
 				// `<object data>` loads its resource; `data` elsewhere does not.
 				(name === "data" &&
 					node.tagName === "object" &&
@@ -1403,6 +1417,10 @@ export function reconcileRoutes(
 		hasFunction,
 	} = evidence;
 	const files = new Set(evidence.clientFiles);
+	// Astro's route order, indexed once: `indexOf` per route is quadratic.
+	const priorities = new Map(
+		resolvedRoutes.map((route, index) => [route, index]),
+	);
 	const prerenderedRoutes = new Map<
 		string,
 		Extract<PlannedRoute, { kind: "prerendered" }>
@@ -1429,7 +1447,7 @@ export function reconcileRoutes(
 				kind: "prerendered",
 				routeKind: route.type as "page" | "endpoint",
 				pattern: withBase(base, route.pattern),
-				priority: resolvedRoutes.indexOf(route),
+				priority: priorities.get(route) ?? -1,
 				patternRegex: route.patternRegex.source,
 				paths: [],
 			};
@@ -1497,9 +1515,23 @@ export function reconcileRoutes(
 				routeKind: route.type as "page" | "endpoint",
 				// Literal segments such as `café` take their canonical spelling;
 				// `[id]` and `[...rest]` tokens are not encoded by the URL parser.
-				pattern: canonicalUrlPath(withBase(base, route.pattern)),
+				// Astro normalizes literal segments to NFC in its regex, so `cafe\u0301`
+				// is matched as `café`; parameter tokens keep their spelling.
+				pattern: canonicalUrlPath(
+					withBase(
+						base,
+						route.pattern
+							.split("/")
+							.map((segment) =>
+								segment.includes("[")
+									? segment
+									: segment.normalize(),
+							)
+							.join("/"),
+					),
+				),
 				artifactId: functionId,
-				priority: resolvedRoutes.indexOf(route),
+				priority: priorities.get(route) ?? -1,
 				patternRegex: route.patternRegex.source,
 				origin: route.origin,
 			}))

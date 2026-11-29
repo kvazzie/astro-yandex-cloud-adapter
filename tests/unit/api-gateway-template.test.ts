@@ -3937,3 +3937,191 @@ describe("full review 6103760585 regressions", () => {
 		});
 	});
 });
+
+describe("full review 6103991332 regressions", () => {
+	const imageRoute = {
+		type: "endpoint",
+		origin: "internal",
+		pattern: "/_image",
+		isPrerendered: false,
+	} as IntegrationResolvedRoute;
+	const clientId = "client:primary" as Extract<
+		RoutePlan["routes"][number],
+		{ kind: "prerendered" }
+	>["paths"][number]["artifactId"];
+	const functionId = "function:shared" as Extract<
+		RoutePlan["routes"][number],
+		{ kind: "on-demand" }
+	>["artifactId"];
+
+	it("keeps an exact 404 scope alias with a file extension that Astro neither matches nor redirects", () => {
+		const pages = ["data.xml", "data"].map((name) => ({
+			url: `/help/${name}/404/`,
+			objectKey: `help/${name}/404/index.html`,
+			artifactId: clientId,
+		}));
+		const manifest = defineDeploymentManifest({
+			schemaVersion: 1,
+			adapter: { version: "0.1.0-beta.0" },
+			target: Targets.ObjectStorageCloudFunctionsTarget,
+			modifiers: { apiGateway: true, recursive404: true },
+			gatewayTemplate: { path: "api-gateway.yaml" },
+			base: "/",
+			artifacts: {
+				client: { id: "client:primary", path: "client" },
+				functions: [
+					{
+						id: "function:shared",
+						path: "function",
+						runtime: "nodejs22",
+						entrypoint: "index.handler",
+					},
+				],
+			},
+			routes: {
+				prerendered: pages.map((page) => ({
+					kind: "page",
+					...page,
+				})),
+				onDemand: [
+					{
+						kind: "page",
+						pattern: "/help/[name]",
+						artifactId: "function:shared",
+					},
+				],
+				notFound: pages.map((page) => ({
+					scope: page.url.replace(/\/404\/$/, ""),
+					...page,
+				})),
+			},
+		});
+		const template = generateApiGatewaySpecificationTemplate(
+			manifest,
+			{
+				base: "/",
+				trailingSlash: "always",
+				routes: [
+					{
+						kind: "prerendered",
+						routeKind: "page",
+						pattern: "/help/[name]/404",
+						priority: 0,
+						patternRegex: "^\\/help\\/([^/]+?)\\/404\\/$",
+						paths: pages,
+					},
+					{
+						kind: "on-demand",
+						routeKind: "page",
+						pattern: "/help/[name]",
+						priority: 1,
+						patternRegex: "^\\/help\\/([^/]+?)\\/$",
+						origin: "project",
+						artifactId: functionId,
+					},
+				],
+			},
+		);
+		// Astro matches only `/help/data.xml/` and does not redirect `/help/data.xml`.
+		expect(
+			template.paths["/help/data.xml"]?.[
+				"x-yc-apigateway-any-method"
+			]?.["x-yc-apigateway-integration"],
+		).toMatchObject({ object: "help/data.xml/404/index.html" });
+		expect(template.paths["/help/data.xml/"]).toBeUndefined();
+		// Astro redirects `/help/data` to `/help/data/`, which the page matches.
+		expect(template.paths["/help/data"]).toBeUndefined();
+		expect(template.paths["/help/data/"]).toBeUndefined();
+	});
+
+	it.each([
+		{
+			html: '<iframe src="/_image?href=x"></iframe>',
+			required: true,
+		},
+		{
+			html: '<iframe src="/_image?href=x" srcdoc="&lt;p&gt;Preview&lt;/p&gt;"></iframe>',
+			required: false,
+		},
+		{
+			html: '<iframe src="/_image?href=x" srcdoc=""></iframe>',
+			required: false,
+		},
+	])(
+		"reads an iframe's src only without srcdoc: $html",
+		({ html, required }) => {
+			expect(
+				requiredOnDemandRoutes({
+					base: "/",
+					resolvedRoutes: [imageRoute],
+					clientDocuments: [{ urls: ["/"], html }],
+					hasServerIslands: false,
+					hasRuntimeImages: false,
+					imageEndpoint: "/_image",
+				}),
+			).toEqual(required ? [imageRoute] : []);
+		},
+	);
+
+	it("plans an on-demand route with a decomposed literal at the NFC spelling Astro matches", () => {
+		const page = {
+			type: "page",
+			origin: "project",
+			pattern: "/café/[id]",
+			isPrerendered: false,
+			patternRegex: /^\/café\/([^/]+?)\/?$/,
+		} as unknown as IntegrationResolvedRoute;
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory: new URL("file:///build/client/"),
+			clientFiles: [],
+			clientHtml: new Map(),
+			pages: [],
+			resolvedRoutes: [page],
+			emittedAssets: new Map(),
+			hasFunction: true,
+			trailingSlash: "ignore",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(manifestRoutes(plan).onDemand).toMatchObject([
+			{ pattern: "/caf%C3%A9/[id]" },
+		]);
+	});
+
+	it("plans many on-demand routes without searching the route list per route", () => {
+		const count = 60_000;
+		const routes = Array.from(
+			{ length: count },
+			(_, index) =>
+				({
+					type: "endpoint",
+					origin: "project",
+					pattern: `/api/r${index}`,
+					isPrerendered: false,
+					patternRegex: new RegExp(`^\\/api\\/r${index}\\/?$`),
+				}) as unknown as IntegrationResolvedRoute,
+		);
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory: new URL("file:///build/client/"),
+			clientFiles: [],
+			clientHtml: new Map(),
+			pages: [],
+			resolvedRoutes: routes,
+			emittedAssets: new Map(),
+			hasFunction: true,
+			trailingSlash: "ignore",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(plan.routes).toHaveLength(count);
+		expect(
+			plan.routes.find(
+				(route) => route.pattern === "/api/r59999",
+			),
+		).toMatchObject({ priority: count - 1 });
+	}, 5_000);
+});
