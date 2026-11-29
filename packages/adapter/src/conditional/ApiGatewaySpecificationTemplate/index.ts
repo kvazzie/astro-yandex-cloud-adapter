@@ -586,12 +586,13 @@ export function generateApiGatewaySpecificationTemplate(
 				},
 			);
 		}
+		const planned = plannedRoute(route.pattern);
 		const policy = routeTrailingSlash(
 			route.kind,
 			route.pattern,
 			routePlan.trailingSlash,
+			planned.kind === "on-demand" ? planned.origin : undefined,
 		);
-		const planned = plannedRoute(route.pattern);
 		const astroPattern = new RegExp(planned.patternRegex);
 		const empty = emptyRestPattern(pattern);
 		const paths = new Set([pattern, ...(empty ? [empty] : [])]);
