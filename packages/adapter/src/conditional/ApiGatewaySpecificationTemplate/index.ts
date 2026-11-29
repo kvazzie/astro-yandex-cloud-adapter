@@ -191,6 +191,70 @@ function astroMatches(
 }
 
 /**
+ * Two paths whose leading literal segments disagree before either reaches a
+ * parameter or greedy segment never overlap. A tree of those literal prefixes
+ * yields, for a path, only the routes whose prefix is a prefix of its own or
+ * extends it; a shared base such as `/docs` then does not pair `/docs/pages/1`
+ * with `/docs/api/{id}`.
+ */
+interface PrefixNode {
+	routes: GatewayRoute[];
+	children: Map<string, PrefixNode>;
+}
+
+function literalPrefix(path: string): string[] {
+	const prefix: string[] = [];
+	for (const segment of segments(path)) {
+		if (segment.kind !== "literal") break;
+		prefix.push(segment.value);
+	}
+	return prefix;
+}
+
+function prefixIndex(
+	routes: readonly GatewayRoute[],
+): PrefixNode {
+	const root: PrefixNode = { routes: [], children: new Map() };
+	for (const route of routes) {
+		let node = root;
+		for (const value of literalPrefix(route.path)) {
+			let child = node.children.get(value);
+			if (!child) {
+				child = { routes: [], children: new Map() };
+				node.children.set(value, child);
+			}
+			node = child;
+		}
+		node.routes.push(route);
+	}
+	return root;
+}
+
+/** The indexed routes that can overlap `path`. */
+function overlapCandidates(
+	path: string,
+	root: PrefixNode,
+): GatewayRoute[] {
+	// Loops, not spreads: a bucket can exceed the argument limit.
+	const found: GatewayRoute[] = [];
+	let node: PrefixNode | undefined = root;
+	for (const value of literalPrefix(path)) {
+		for (const route of node.routes) found.push(route);
+		node = node.children.get(value);
+		if (!node) return found;
+	}
+	// Every route at or below the full prefix can meet the path's first
+	// parameter or greedy segment, or its end.
+	const pending = [node];
+	for (let next = pending.pop(); next; next = pending.pop()) {
+		for (const route of next.routes) found.push(route);
+		for (const child of next.children.values())
+			pending.push(child);
+	}
+	return found;
+}
+
+/**
  * Requires every overlap between different Serving Artifacts to keep Astro's
  * winner. Their order matters only for a URL Astro can match with both routes.
  */
@@ -211,74 +275,17 @@ function validatePriorities(
 			group.push(route);
 			templated.set(route.artifactId, group);
 		}
-	// Two paths whose leading literal segments disagree before either reaches a
-	// parameter or greedy segment never overlap. A tree of those literal
-	// prefixes yields, for each templated route, only the routes whose prefix
-	// is a prefix of its own or extends it; a shared base such as `/docs` then
-	// does not pair `/docs/pages/1` with `/docs/api/{id}`.
-	interface PrefixNode {
-		routes: GatewayRoute[];
-		children: Map<string, PrefixNode>;
-	}
-	const prefixNode = (): PrefixNode => ({
-		routes: [],
-		children: new Map(),
-	});
-	const literalPrefix = (route: GatewayRoute) => {
-		const prefix: string[] = [];
-		for (const segment of segments(route.path)) {
-			if (segment.kind !== "literal") break;
-			prefix.push(segment.value);
-		}
-		return prefix;
-	};
-	const index = (items: readonly GatewayRoute[]) => {
-		const root = prefixNode();
-		for (const item of items) {
-			let node = root;
-			for (const value of literalPrefix(item)) {
-				let child = node.children.get(value);
-				if (!child) {
-					child = prefixNode();
-					node.children.set(value, child);
-				}
-				node = child;
-			}
-			node.routes.push(item);
-		}
-		return root;
-	};
-	const candidates = (
-		route: GatewayRoute,
-		root: PrefixNode,
-	): GatewayRoute[] => {
-		// Loops, not spreads: a bucket can exceed the argument limit.
-		const found: GatewayRoute[] = [];
-		let node: PrefixNode | undefined = root;
-		for (const value of literalPrefix(route)) {
-			for (const item of node.routes) found.push(item);
-			node = node.children.get(value);
-			if (!node) return found;
-		}
-		// Every route at or below the full prefix can meet the route's first
-		// parameter or greedy segment.
-		const pending = [node];
-		for (let next = pending.pop(); next; next = pending.pop()) {
-			for (const item of next.routes) found.push(item);
-			for (const child of next.children.values())
-				pending.push(child);
-		}
-		return found;
-	};
 	const groups = [...templated.values()];
-	const indexedGroups = groups.map(index);
-	const indexedFixed = index(fixed);
+	const indexedGroups = groups.map(prefixIndex);
+	const indexedFixed = prefixIndex(fixed);
 	for (const [groupIndex, group] of groups.entries()) {
 		const later = indexedGroups.slice(groupIndex + 1);
 		for (const a of group)
 			for (const b of [
-				...later.flatMap((root) => candidates(a, root)),
-				...candidates(a, indexedFixed),
+				...later.flatMap((root) =>
+					overlapCandidates(a.path, root),
+				),
+				...overlapCandidates(a.path, indexedFixed),
 			]) {
 				if (a.artifactId === b.artifactId) continue;
 				if (!a.matchedByAstro || !b.matchedByAstro) continue;
@@ -636,8 +643,8 @@ export function generateApiGatewaySpecificationTemplate(
 				.filter(({ path }) => !path.includes("{"))
 				.map(({ path }) => path),
 		);
-		const templatedRoutes = routes.filter(({ path }) =>
-			path.includes("{"),
+		const templatedRoutes = prefixIndex(
+			routes.filter(({ path }) => path.includes("{")),
 		);
 		for (const scope of manifest.routes.notFound) {
 			const name = fallbackName(scope.objectKey);
@@ -677,8 +684,8 @@ export function generateApiGatewaySpecificationTemplate(
 			for (const alias of new Set([root || "/", `${root}/`])) {
 				if (
 					!fixedPaths.has(alias) &&
-					!templatedRoutes.some((route) =>
-						overlappingPath(alias, route.path),
+					!overlapCandidates(alias, templatedRoutes).some(
+						(route) => overlappingPath(alias, route.path),
 					)
 				) {
 					const exactOperation = { ...operation };

@@ -244,13 +244,27 @@ function pageUrl(pathname: string): string {
 // Without `site`, a reserved origin stands in for the application's origin.
 const unknownOrigin = "https://application.invalid";
 
+/** Percent-encodes spaces and C0 controls, which the URL parser strips or drops. */
+function encodeControls(path: string): string {
+	let encoded = "";
+	for (const character of path)
+		encoded +=
+			character <= " "
+				? `%${character.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`
+				: character;
+	return encoded;
+}
+
 /**
  * Spells a page path whose only escapes are `%23` and `%3F` as its canonical
- * URL path, as the Manifest requires; a bare `%` is encoded.
+ * URL path, as the Manifest requires; a bare `%` is encoded. Spaces and C0
+ * controls are encoded before parsing, because the URL parser strips them at
+ * the ends of its input (`api/report ` would lose its space) and removes tabs
+ * and newlines anywhere.
  */
 function canonicalUrlPath(path: string): string {
 	return new URL(
-		path
+		encodeControls(path)
 			.replace(/%(?![0-9A-Fa-f]{2})/g, "%25")
 			.replaceAll("\\", "%5C")
 			.replaceAll("?", "%3F")
