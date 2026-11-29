@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import type { DeploymentManifestV1 } from "../../mandatory/DeploymentManifest/Schema.ts";
 import {
+	hasFileExtension,
 	routeTrailingSlash,
 	type RoutePlan,
 } from "../../mandatory/ArtifactGeneration/RouteRequirements";
@@ -706,10 +707,20 @@ export function generateApiGatewaySpecificationTemplate(
 					"x-yc-apigateway-any-method": operation,
 				};
 			for (const alias of new Set([root || "/", `${root}/`])) {
+				// An on-demand route takes the alias only where Astro matches it or
+				// redirects it to its other slash spelling; Astro never redirects a
+				// path with a file extension (`/help/data.xml` under "always").
+				const other = alias.endsWith("/")
+					? alias.slice(0, -1)
+					: `${alias}/`;
 				if (
 					!fixedPaths.has(alias) &&
 					!overlapCandidates(alias, templatedRoutes).some(
-						(route) => overlappingPath(alias, route.path),
+						(route) =>
+							overlappingPath(alias, route.path) !== undefined &&
+							(astroMatches(route, alias, routePlan.base) ||
+								(!hasFileExtension(alias) &&
+									astroMatches(route, other, routePlan.base))),
 					)
 				) {
 					const exactOperation = { ...operation };
