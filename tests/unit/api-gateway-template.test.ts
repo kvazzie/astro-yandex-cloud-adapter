@@ -2879,3 +2879,184 @@ describe("full review 6102512425 regressions", () => {
 		).toEqual([route]);
 	});
 });
+
+describe("full review 6102706278 regressions", () => {
+	const clientId = "client:primary" as Extract<
+		RoutePlan["routes"][number],
+		{ kind: "prerendered" }
+	>["paths"][number]["artifactId"];
+	const functionId = "function:shared" as Extract<
+		RoutePlan["routes"][number],
+		{ kind: "on-demand" }
+	>["artifactId"];
+	const gatewayManifest = (
+		base: string,
+		prerendered: { url: string; objectKey: string }[],
+		onDemand: string[],
+	) =>
+		defineDeploymentManifest({
+			schemaVersion: 1,
+			adapter: { version: "0.1.0-beta.0" },
+			target: Targets.ObjectStorageCloudFunctionsTarget,
+			modifiers: { apiGateway: true },
+			gatewayTemplate: { path: "api-gateway.yaml" },
+			base,
+			artifacts: {
+				client: { id: "client:primary", path: "client" },
+				functions: [
+					{
+						id: "function:shared",
+						path: "function",
+						runtime: "nodejs22",
+						entrypoint: "index.handler",
+					},
+				],
+			},
+			routes: {
+				prerendered: prerendered.map((page) => ({
+					kind: "page",
+					...page,
+					artifactId: "client:primary",
+				})),
+				onDemand: onDemand.map((pattern) => ({
+					kind: "endpoint",
+					pattern,
+					artifactId: "function:shared",
+				})),
+				notFound: [],
+			},
+		});
+	const onDemandRoute = (pattern: string, priority: number) => ({
+		kind: "on-demand" as const,
+		routeKind: "endpoint" as const,
+		pattern,
+		priority,
+		patternRegex: "^.*$",
+		origin: "project" as const,
+		artifactId: functionId,
+	});
+
+	it("reaches the size guard without comparing routes below a shared base whose literal prefixes differ", () => {
+		const count = 3_000;
+		const pages = Array.from({ length: count }, (_, index) => ({
+			url: `/docs/pages/${index}`,
+			objectKey: `docs/pages/${index}/index.html`,
+			artifactId: clientId,
+		}));
+		const patterns = Array.from(
+			{ length: count },
+			(_, index) => `/docs/api/r${index}/[id]`,
+		);
+		expect(() =>
+			generateApiGatewaySpecificationTemplate(
+				gatewayManifest("/docs", pages, patterns),
+				{
+					base: "/docs",
+					trailingSlash: "ignore",
+					routes: [
+						{
+							kind: "prerendered",
+							routeKind: "page",
+							pattern: "/docs/pages/[id]",
+							priority: count,
+							patternRegex: "^.*$",
+							paths: pages,
+						},
+						...patterns.map(onDemandRoute),
+					],
+				},
+			),
+		).toThrow(/exceeding the 3.5 MB limit/);
+	}, 5_000);
+
+	it("keeps a bracketed deployment base literal in Gateway paths", () => {
+		const manifest = gatewayManifest(
+			"/[region]",
+			[],
+			["/[region]/status/[id]"],
+		);
+		encodeDeploymentManifest(manifest);
+		const template = generateApiGatewaySpecificationTemplate(
+			manifest,
+			{
+				base: "/[region]",
+				trailingSlash: "never",
+				routes: [onDemandRoute("/[region]/status/[id]", 0)],
+			},
+		);
+		expect(Object.keys(template.paths)).toContain(
+			"/[region]/status/{id}",
+		);
+		expect(
+			Object.keys(template.paths).filter((path) =>
+				path.startsWith("/{region}"),
+			),
+		).toEqual([]);
+	});
+
+	it.each([
+		{ name: "skips an unwritten parent", reported: false },
+		{
+			name: "reports a written parent missing from the output",
+			reported: true,
+		},
+	])(
+		"does not give a parent page a non-index catch-all's child file under build.format preserve: $name",
+		({ reported }) => {
+			const clientDirectory = new URL("file:///build/client/");
+			const slug = {
+				type: "page",
+				origin: "project",
+				pattern: "/[...slug]",
+				entrypoint: "src/pages/[...slug].astro",
+				isPrerendered: true,
+				patternRegex: /^.*$/,
+			} as unknown as IntegrationResolvedRoute;
+			const plan = () =>
+				reconcileRoutes({
+					base: "/",
+					clientDirectory,
+					clientFiles: ["guide/index.html"],
+					clientHtml: new Map(),
+					pages: [
+						{ pathname: "guide/" },
+						{ pathname: "guide/index/" },
+					],
+					resolvedRoutes: [slug],
+					emittedAssets: new Map([
+						[
+							slug.pattern,
+							[
+								...(reported
+									? [new URL("guide.html", clientDirectory)]
+									: []),
+								new URL("guide/index.html", clientDirectory),
+							],
+						],
+					]),
+					hasFunction: false,
+					trailingSlash: "always",
+					buildFormat: "preserve",
+					hasServerIslands: false,
+					hasRuntimeImages: false,
+					imageEndpoint: "/_image",
+				});
+			if (reported) {
+				expect(plan).toThrow(
+					/Could not match the Prerendered Route \/guide\//,
+				);
+				return;
+			}
+			expect(
+				plan().routes.flatMap((route) =>
+					route.kind === "prerendered"
+						? route.paths.map(({ url, objectKey }) => [
+								url,
+								objectKey,
+							])
+						: [],
+				),
+			).toEqual([["/guide/index/", "guide/index.html"]]);
+		},
+	);
+});
