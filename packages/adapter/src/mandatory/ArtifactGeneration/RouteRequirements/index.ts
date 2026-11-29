@@ -389,10 +389,14 @@ export function clientDocuments(
 		);
 		if (!file) continue;
 		const publicUrl = publicPageUrl(evidence, url);
-		const emitters = [...(pageEmitters.get(file) ?? [])];
+		const owner = pageOwner(
+			[...(pageEmitters.get(file) ?? [])],
+			evidence.resolvedRoutes,
+			url,
+		);
 		const notFound =
-			emitters.length === 1 &&
-			isNotFoundPage(evidence, emitters[0]!.pattern, publicUrl);
+			owner !== undefined &&
+			isNotFoundPage(evidence, owner.pattern, publicUrl);
 		if (notFound && evidence.recursive404 === true)
 			fallbackScopes.set(file, notFoundScope(publicUrl));
 		add(
@@ -853,8 +857,12 @@ function parseReferences(
 				for (const url of srcsetUrls(value))
 					references.urls.push(url);
 			else if (
-				urlAttribute.test(name) &&
-				!(isBase && name === "href")
+				(urlAttribute.test(name) &&
+					!(isBase && name === "href")) ||
+				// `<object data>` loads its resource; `data` elsewhere does not.
+				(name === "data" &&
+					node.tagName === "object" &&
+					node.namespaceURI === html.NS.HTML)
 			)
 				references.urls.push(value);
 			if (name === "style")
@@ -1120,22 +1128,41 @@ function servedUrls(
 	// reference of them adds no depth. URL parsing treats a backslash as a path
 	// separator for HTTP(S) URLs, and separators in a query or fragment do not
 	// navigate.
-	const climbs = (value: string) => {
-		let count = 0;
-		// Tabs and newlines the URL parser drops can hide a `..` segment, and so
-		// can the document's own scheme, which keeps `https:../` relative (any
-		// other scheme was already treated as path-independent).
-		for (const segment of (
+	// Tabs and newlines the URL parser drops can hide a `..` segment, and so
+	// can the document's own scheme, which keeps `https:../` relative (any
+	// other scheme was already treated as path-independent).
+	const pathSegments = (value: string) =>
+		(
 			urlInput(value)
 				.replace(/^[A-Za-z][A-Za-z\d+.-]*:/, "")
 				.split(/[?#]/, 1)[0] ?? ""
-		).split(/[\\/]/))
-			if (/^(?:\.|%2e){2}$/i.test(segment)) count++;
-		return count;
-	};
-	const climb =
-		climbs(reference) +
-		bases.reduce((total, href) => total + climbs(href), 0);
+		).split(/[\\/]/);
+	const isUp = (segment: string) =>
+		/^(?:\.|%2e){2}$/i.test(segment);
+	const chain = [...bases, reference];
+	// Every `..`, which bounds the deepest sample.
+	let climb = 0;
+	for (const value of chain)
+		for (const segment of pathSegments(value))
+			if (isUp(segment)) climb++;
+	// The levels the chain climbs above the page's directory, after a `..`
+	// cancels a named segment before it (`a/../`), which bounds the shallowest.
+	let netClimb = 0;
+	let named = 0;
+	for (const value of chain) {
+		const segments = pathSegments(value);
+		for (const [index, segment] of segments.entries()) {
+			if (isUp(segment)) {
+				if (named > 0) named--;
+				else netClimb++;
+			} else if (
+				index < segments.length - 1 &&
+				!/^(?:\.|%2e)$/i.test(segment)
+			)
+				// A final named segment is a file name, never a directory to climb.
+				named++;
+		}
+	}
 	// A reference reaches the endpoint from a document in the endpoint's own
 	// directory or any of its ancestors inside the scope, after climbing out of
 	// the segments below it; segment names do not matter once climbed. A
@@ -1151,10 +1178,21 @@ function servedUrls(
 				directories.add(path);
 		}
 	}
+	// From a document `depth` segments below a directory, the chain lands at or
+	// above that directory only when `depth` is within the directory's own
+	// depth of its net climb; a landing below it stays inside the sampled `_`
+	// segments, which name no endpoint. Only those depths are sampled, so a
+	// reference with 30,000 `../` adds a few paths, not 30,000.
 	const urls = new Set(document.urls);
-	for (const directory of directories)
-		for (let depth = 0; depth < climb + 2; depth++)
+	for (const directory of directories) {
+		const directoryDepth = directory.split("/").length - 1;
+		for (
+			let depth = Math.max(0, netClimb - directoryDepth - 1);
+			depth < climb + 2;
+			depth++
+		)
 			urls.add(`${directory}/${"_/".repeat(depth)}_`);
+	}
 	return [...urls];
 }
 
@@ -1250,6 +1288,26 @@ type RequirementEvidence = Pick<
 	| "imageEndpoint"
 > & { clientDocuments: readonly ClientDocument[] };
 
+/**
+ * The pattern Astro 7.1.6 (`parseRoute`) registers for a configured route such
+ * as `image.endpoint.route`: without leading or trailing slashes, and without a
+ * route file extension (`/media/_image/` registers `/media/_image`). Requests
+ * keep the configured spelling.
+ */
+const routeFileExtension =
+	/\.(?:astro|md|mdx|markdown|mdown|mkdn|mkd|mdwn|js|ts)$/;
+function registeredRoutePattern(route: string): string {
+	const trimmed = route.replace(/^\/+|\/+$/g, "");
+	const parts = trimmed ? trimmed.split("/") : [];
+	const last = parts.at(-1);
+	if (last !== undefined && routeFileExtension.test(last)) {
+		const name = last.replace(routeFileExtension, "");
+		if (name === "index") parts.pop();
+		else parts[parts.length - 1] = name;
+	}
+	return `/${parts.join("/")}`;
+}
+
 function isActiveInternalRoute(
 	route: IntegrationResolvedRoute,
 	evidence: RequirementEvidence,
@@ -1266,7 +1324,7 @@ function isActiveInternalRoute(
 				evidence.site,
 			)
 		);
-	if (route.pattern === imageEndpoint)
+	if (route.pattern === registeredRoutePattern(imageEndpoint))
 		return (
 			evidence.hasRuntimeImages ||
 			requestsEndpoint(
@@ -1290,6 +1348,45 @@ export function requiredOnDemandRoutes(
 			(route.type === "page" || route.type === "endpoint") &&
 			!route.isPrerendered &&
 			isActiveInternalRoute(route, evidence),
+	);
+}
+
+/**
+ * The page route that owns a page's file: its one emitter, or, for a file no
+ * page reported writing, the route whose pattern matches the URL. Such a file
+ * is a public file at the page's output path (`public/empty/index.html` beside
+ * a bodyless `/empty/`), which the static host serves there, as the merge-base
+ * planner identified it. Conflicting emitters own nothing.
+ */
+function pageOwner(
+	emitters: readonly IntegrationResolvedRoute[],
+	routes: readonly IntegrationResolvedRoute[],
+	url: string,
+): IntegrationResolvedRoute | undefined {
+	if (emitters.length === 1) return emitters[0];
+	return emitters.length === 0
+		? publicFileRoute(routes, url)
+		: undefined;
+}
+
+/** The prerendered page route that owns a URL by its pattern alone. */
+function publicFileRoute(
+	routes: readonly IntegrationResolvedRoute[],
+	url: string,
+): IntegrationResolvedRoute | undefined {
+	const matches = routes.filter(
+		(route) =>
+			route.type === "page" &&
+			route.isPrerendered &&
+			route.patternRegex.test(url),
+	);
+	const exact = matches.find(
+		(route) =>
+			route.pattern.replace(/\/$/, "") ===
+			url.replace(/\/$/, ""),
+	);
+	return (
+		exact ?? (matches.length === 1 ? matches[0] : undefined)
 	);
 }
 
@@ -1367,8 +1464,7 @@ export function reconcileRoutes(
 			continue;
 		}
 		const emitters = [...(pageEmitters.get(file) ?? [])];
-		const route =
-			emitters.length === 1 ? emitters[0] : undefined;
+		const route = pageOwner(emitters, resolvedRoutes, url);
 		if (!route)
 			throw new Error(
 				emitters.length === 0
@@ -1481,8 +1577,14 @@ export function routeTrailingSlash(
 	routeKind: "page" | "endpoint",
 	pattern: string,
 	trailingSlash: RoutePlan["trailingSlash"],
+	origin?: string,
 ): RoutePlan["trailingSlash"] {
-	return routeKind === "endpoint" && hasFileExtension(pattern)
+	// Astro 7.1.6 builds its internal routes (the image endpoint and server
+	// islands) with `getPattern(…, config.trailingSlash)`, without the
+	// file-extension rule, so `/media/resize.png` takes the configured policy.
+	return origin !== "internal" &&
+		routeKind === "endpoint" &&
+		hasFileExtension(pattern)
 		? "never"
 		: trailingSlash;
 }
