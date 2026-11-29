@@ -137,6 +137,16 @@ type PageEmitters = ReadonlyMap<
 >;
 
 /**
+ * Whether an Astro page regex accepts a page URL from Astro's page list. The
+ * regex holds NFC literals while the list keeps the file's spelling
+ * (`cafe\u0301`), and a parameter value can itself start with a combining
+ * mark (`/e[id]` with `\u0301`), so both the raw and the NFC spelling count.
+ */
+function matchesPageUrl(pattern: RegExp, url: string): boolean {
+	return pattern.test(url) || pattern.test(url.normalize());
+}
+
+/**
  * Whether Astro wrote `candidate` for the page at `url`, by the emitter
  * evidence. Under "preserve", an index source file writes `x/index.html` and
  * any other source file writes `x.html`, whatever the URL's slash spelling, so
@@ -151,6 +161,13 @@ function writesPageFile(
 ): boolean {
 	const emitters = pageEmitters.get(candidate);
 	if (!emitters) return false;
+	// With an unknown format a candidate can be another page's output
+	// (`guide/index.html` for `/guide/index`), so only an emitter whose route
+	// matches the URL owns it (`matchesPageUrl`).
+	if (format === undefined)
+		return [...emitters].some(({ patternRegex }) =>
+			matchesPageUrl(patternRegex, url),
+		);
 	const pathname = url.replace(/^\/+|\/+$/g, "");
 	if (format !== "preserve" || !pathname) return true;
 	return [...emitters].some(
@@ -189,25 +206,31 @@ function pageFile(
 	const existing = pageFileCandidates(url, format).filter(
 		(candidate) => files.has(candidate),
 	);
-	if (format === "preserve")
-		return (
-			existing.find((candidate) =>
-				writesPageFile(url, format, candidate, pageEmitters),
-			) ??
-			// A file without emitter evidence reaches the missing-evidence
-			// diagnostic.
-			existing.find((candidate) => !pageEmitters.has(candidate))
-		);
 	// With an unknown format, `/guide/` and `/guide/index/` can emit `guide.html`
 	// and `guide/index.html`; the file whose page route matches the URL owns it.
-	return (
-		existing.find((candidate) =>
-			[...(pageEmitters.get(candidate) ?? [])].some(
-				({ patternRegex }) => patternRegex.test(url),
-			),
-		) ??
-		existing.find((candidate) => pageEmitters.has(candidate)) ??
-		existing[0]
+	const owned =
+		format === "preserve"
+			? existing.find((candidate) =>
+					writesPageFile(url, format, candidate, pageEmitters),
+				)
+			: (existing.find((candidate) =>
+					[...(pageEmitters.get(candidate) ?? [])].some(
+						({ patternRegex }) =>
+							matchesPageUrl(patternRegex, url),
+					),
+				) ??
+				existing.find((candidate) =>
+					writesPageFile(url, format, candidate, pageEmitters),
+				));
+	if (owned) return owned;
+	// A file Astro reported for this page but missing from the Client Artifact
+	// is not replaced by a public file at the other candidate path; the caller
+	// reports it. Without a reported file, a public file at a candidate path is
+	// what the static host serves.
+	if (reportsPageFile(url, format, pageEmitters))
+		return undefined;
+	return existing.find(
+		(candidate) => !pageEmitters.has(candidate),
 	);
 }
 
@@ -1154,13 +1177,8 @@ function servedUrls(
 	const isUp = (segment: string) =>
 		/^(?:\.|%2e){2}$/i.test(segment);
 	const chain = [...bases, reference];
-	// Every `..`, which bounds the deepest sample.
-	let climb = 0;
-	for (const value of chain)
-		for (const segment of pathSegments(value))
-			if (isUp(segment)) climb++;
 	// The levels the chain climbs above the page's directory, after a `..`
-	// cancels a named segment before it (`a/../`), which bounds the shallowest.
+	// cancels a named segment before it (`a/../`), which bounds the samples.
 	let netClimb = 0;
 	let named = 0;
 	for (const value of chain) {
@@ -1202,7 +1220,7 @@ function servedUrls(
 		const directoryDepth = directory.split("/").length - 1;
 		for (
 			let depth = Math.max(0, netClimb - directoryDepth - 1);
-			depth < climb + 2;
+			depth < netClimb + 2;
 			depth++
 		)
 			urls.add(`${directory}/${"_/".repeat(depth)}_`);
@@ -1328,8 +1346,10 @@ function isActiveInternalRoute(
 ): boolean {
 	const { clientDocuments, imageEndpoint } = evidence;
 	if (route.origin !== "internal") return true;
-	if (route.pattern.startsWith("/_actions/")) return true;
-	if (route.pattern.startsWith("/_server-islands/"))
+	// Astro 7.1.6 registers these exact patterns; a configured image endpoint
+	// such as `/_server-islands/media/resize` is a different route.
+	if (route.pattern === "/_actions/[...path]") return true;
+	if (route.pattern === "/_server-islands/[name]")
 		return (
 			evidence.hasServerIslands ||
 			requestsServerIsland(
@@ -1388,12 +1408,19 @@ function publicFileRoute(
 	routes: readonly IntegrationResolvedRoute[],
 	url: string,
 ): IntegrationResolvedRoute | undefined {
-	const matches = routes.filter(
-		(route) =>
-			route.type === "page" &&
-			route.isPrerendered &&
-			route.patternRegex.test(url),
+	const pages = routes.filter(
+		(route) => route.type === "page" && route.isPrerendered,
 	);
+	// A route that accepts the URL as Astro spelled it outranks one that only
+	// accepts its NFC spelling: `e\u0301/` from `/e[id]` is not the page `/é`.
+	const raw = pages.filter((route) =>
+		route.patternRegex.test(url),
+	);
+	const matches = raw.length
+		? raw
+		: pages.filter((route) =>
+				matchesPageUrl(route.patternRegex, url),
+			);
 	const exact = matches.find(
 		(route) =>
 			route.pattern.replace(/\/$/, "") ===
@@ -1523,9 +1550,18 @@ export function reconcileRoutes(
 						route.pattern
 							.split("/")
 							.map((segment) =>
-								segment.includes("[")
-									? segment
-									: segment.normalize(),
+								// Astro matches literal text after decoding the
+								// pathname, so a `%` in it is a literal `%`, except
+								// Astro's own `%5B` and `%5D` escapes for literal
+								// brackets (`getPattern`); a `[param]` token keeps its
+								// spelling, also inside a mixed segment.
+								segment.replace(/\[[^\]]*\]|[^[]+/g, (part) =>
+									part.startsWith("[")
+										? part
+										: part
+												.normalize()
+												.replace(/%(?!5B|5D)/g, "%25"),
+								),
 							)
 							.join("/"),
 					),
