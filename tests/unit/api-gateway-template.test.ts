@@ -4841,3 +4841,234 @@ describe("full review 6107900565 regressions", () => {
 		},
 	);
 });
+
+describe("full review 6108469633 regressions", () => {
+	const imageRoute = {
+		type: "endpoint",
+		origin: "internal",
+		pattern: "/_image",
+		isPrerendered: false,
+	} as IntegrationResolvedRoute;
+	const islandRoute = {
+		type: "page",
+		origin: "internal",
+		pattern: "/_server-islands/[name]",
+		isPrerendered: false,
+	} as IntegrationResolvedRoute;
+	const clientId = "client:primary" as Extract<
+		RoutePlan["routes"][number],
+		{ kind: "prerendered" }
+	>["paths"][number]["artifactId"];
+	const functionId = "function:shared" as Extract<
+		RoutePlan["routes"][number],
+		{ kind: "on-demand" }
+	>["artifactId"];
+	const generate = (
+		count: number,
+		pageUrl: (index: number) => string,
+		pattern: (index: number) => string,
+		storedPriority: number,
+	) => {
+		const pages = Array.from({ length: count }, (_, index) => ({
+			url: pageUrl(index),
+			objectKey: `${pageUrl(index).slice(1)}/index.html`,
+			artifactId: clientId,
+		}));
+		const patterns = Array.from({ length: count }, (_, index) =>
+			pattern(index),
+		);
+		const manifest = defineDeploymentManifest({
+			schemaVersion: 1,
+			adapter: { version: "0.1.0-beta.0" },
+			target: Targets.ObjectStorageCloudFunctionsTarget,
+			modifiers: { apiGateway: true },
+			gatewayTemplate: { path: "api-gateway.yaml" },
+			base: "/",
+			artifacts: {
+				client: { id: "client:primary", path: "client" },
+				functions: [
+					{
+						id: "function:shared",
+						path: "function",
+						runtime: "nodejs22",
+						entrypoint: "index.handler",
+					},
+				],
+			},
+			routes: {
+				prerendered: pages.map((page) => ({
+					kind: "page",
+					...page,
+				})),
+				onDemand: patterns.map((value) => ({
+					kind: "endpoint",
+					pattern: value,
+					artifactId: "function:shared",
+				})),
+				notFound: [],
+			},
+		});
+		return generateApiGatewaySpecificationTemplate(manifest, {
+			base: "/",
+			trailingSlash: "ignore",
+			routes: [
+				{
+					kind: "prerendered",
+					routeKind: "page",
+					pattern: "/posts/[id]/[part]",
+					priority: storedPriority,
+					patternRegex: "^.*$",
+					paths: pages,
+				},
+				...patterns.map((value, index) => ({
+					kind: "on-demand" as const,
+					routeKind: "endpoint" as const,
+					pattern: value,
+					priority: count + index,
+					patternRegex: "^.*$",
+					origin: "project" as const,
+					artifactId: functionId,
+				})),
+			],
+		});
+	};
+
+	it("does not compare routes whose literals differ after a parameter", () => {
+		const count = 4_000;
+		const run = () => {
+			try {
+				generate(
+					count,
+					(index) => `/posts/p${index}/summary`,
+					(index) => `/posts/[id]/section${index}`,
+					0,
+				);
+			} catch (error) {
+				if (!/exceeding the 3.5 MB limit/.test(String(error)))
+					throw error;
+			}
+		};
+		expect(run).not.toThrow();
+	}, 5_000);
+
+	it("still finds an overlap whose literals match after a parameter", () => {
+		// Astro ranks the on-demand route first, which the Gateway cannot keep.
+		const manifestRun = () => {
+			const pages = [
+				{
+					url: "/posts/p0/section0",
+					objectKey: "posts/p0/section0/index.html",
+					artifactId: clientId,
+				},
+			];
+			const manifest = defineDeploymentManifest({
+				schemaVersion: 1,
+				adapter: { version: "0.1.0-beta.0" },
+				target: Targets.ObjectStorageCloudFunctionsTarget,
+				modifiers: { apiGateway: true },
+				gatewayTemplate: { path: "api-gateway.yaml" },
+				base: "/",
+				artifacts: {
+					client: { id: "client:primary", path: "client" },
+					functions: [
+						{
+							id: "function:shared",
+							path: "function",
+							runtime: "nodejs22",
+							entrypoint: "index.handler",
+						},
+					],
+				},
+				routes: {
+					prerendered: pages.map((page) => ({
+						kind: "page",
+						...page,
+					})),
+					onDemand: [
+						{
+							kind: "endpoint",
+							pattern: "/posts/[id]/section0",
+							artifactId: "function:shared",
+						},
+					],
+					notFound: [],
+				},
+			});
+			generateApiGatewaySpecificationTemplate(manifest, {
+				base: "/",
+				trailingSlash: "ignore",
+				routes: [
+					{
+						kind: "prerendered",
+						routeKind: "page",
+						pattern: "/posts/[id]/[part]",
+						priority: 1,
+						patternRegex: "^.*$",
+						paths: pages,
+					},
+					{
+						kind: "on-demand",
+						routeKind: "endpoint",
+						pattern: "/posts/[id]/section0",
+						priority: 0,
+						patternRegex: "^.*$",
+						origin: "project",
+						artifactId: functionId,
+					},
+				],
+			});
+		};
+		expect(manifestRun).toThrow(
+			/cannot preserve Astro route priority/,
+		);
+	});
+
+	it.each([
+		{
+			html: '<svg><rect mask="url(/_image?href=%2Fmask.png&amp;w=320)"/></svg>',
+			required: true,
+		},
+		{
+			html: '<div mask="url(/_image?href=x)"></div>',
+			required: false,
+		},
+	])(
+		"reads an SVG mask URL as an image request: $html",
+		({ html, required }) => {
+			expect(
+				requiredOnDemandRoutes({
+					base: "/",
+					resolvedRoutes: [imageRoute],
+					clientDocuments: [{ urls: ["/"], html }],
+					hasServerIslands: false,
+					hasRuntimeImages: false,
+					imageEndpoint: "/_image",
+				}),
+			).toEqual(required ? [imageRoute] : []);
+		},
+	);
+
+	it.each([
+		{ href: "/_server-islands/media/Card", required: false },
+		{ href: "/_server-islands/Card", required: true },
+	])(
+		"matches island preloads against the registered route: $href",
+		({ href, required }) => {
+			expect(
+				requiredOnDemandRoutes({
+					base: "/",
+					resolvedRoutes: [islandRoute],
+					clientDocuments: [
+						{
+							urls: ["/"],
+							html: `<link rel="preload" as="fetch" href="${href}">`,
+						},
+					],
+					hasServerIslands: false,
+					hasRuntimeImages: false,
+					imageEndpoint: "/_image",
+				}),
+			).toEqual(required ? [islandRoute] : []);
+		},
+	);
+});
