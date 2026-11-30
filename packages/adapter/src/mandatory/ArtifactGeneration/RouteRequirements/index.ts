@@ -16,8 +16,6 @@ import type {
 	PrerenderedRouteRequirement,
 } from "../../DeploymentManifest/Schema.ts";
 
-export * as Errors from "./Errors.ts";
-
 type ArtifactId<K extends "client" | "function"> = string &
 	Brand.Brand<K>;
 const clientId = "client:primary" as ArtifactId<"client">;
@@ -1465,6 +1463,11 @@ function publicFileRoute(
 	);
 }
 
+function compareCodeUnits(a: string, b: string): number {
+	if (a < b) return -1;
+	return a > b ? 1 : 0;
+}
+
 /** Reconciles Astro patterns with actual emitted Client Artifact files. */
 export function reconcileRoutes(
 	evidence: RouteEvidence,
@@ -1607,12 +1610,12 @@ export function reconcileRoutes(
 			}))
 		: [];
 	for (const route of prerenderedRoutes.values())
-		route.paths.sort((a, b) => a.url.localeCompare(b.url));
+		route.paths.sort((a, b) => compareCodeUnits(a.url, b.url));
 	return {
 		base,
 		trailingSlash: evidence.trailingSlash,
 		routes: [...prerenderedRoutes.values(), ...onDemand].sort(
-			(a, b) => a.pattern.localeCompare(b.pattern),
+			(a, b) => compareCodeUnits(a.pattern, b.pattern),
 		),
 	};
 }
@@ -1660,9 +1663,11 @@ export function manifestRoutes(
 			});
 		}
 	}
-	prerendered.sort((a, b) => a.url.localeCompare(b.url));
-	onDemand.sort((a, b) => a.pattern.localeCompare(b.pattern));
-	notFound.sort((a, b) => a.scope.localeCompare(b.scope));
+	prerendered.sort((a, b) => compareCodeUnits(a.url, b.url));
+	onDemand.sort((a, b) =>
+		compareCodeUnits(a.pattern, b.pattern),
+	);
+	notFound.sort((a, b) => compareCodeUnits(a.scope, b.scope));
 	return { prerendered, onDemand, notFound };
 }
 
