@@ -1121,6 +1121,94 @@ describe("completed-build route requirements", () => {
 		).toBe(true);
 	});
 
+	it("orders the route plan and Manifest by code units", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		const sections = ["a", "Z"];
+		const pages = sections.map((section) => `${section}/`);
+		const statusPages = sections.map(
+			(section) => `${section}/404/`,
+		);
+		const file = (pathname: string) => `${pathname}index.html`;
+		const asset = (pathname: string) =>
+			new URL(file(pathname), clientDirectory);
+		const resolvedRoutes = [
+			{
+				pattern: "/[slug]",
+				isPrerendered: true,
+				patternRegex: /^\/(a|Z)\/$/,
+			},
+			...sections.flatMap((section) =>
+				["404", "live"].map((name) => ({
+					pattern: `/${section}/${name}`,
+					isPrerendered: name === "404",
+					patternRegex: new RegExp(`^/${section}/${name}/$`),
+				})),
+			),
+		].map(
+			(route) =>
+				({
+					...route,
+					type: "page",
+					origin: "project",
+				}) as IntegrationResolvedRoute,
+		);
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory,
+			clientFiles: [...pages, ...statusPages].map(file),
+			clientHtml: new Map(),
+			pages: [...pages, ...statusPages].map((pathname) => ({
+				pathname,
+			})),
+			resolvedRoutes,
+			emittedAssets: new Map([
+				["/[slug]", pages.map(asset)],
+				["/a/404", [asset("a/404/")]],
+				["/Z/404", [asset("Z/404/")]],
+			]),
+			hasFunction: true,
+			trailingSlash: "always",
+			buildFormat: "directory",
+			recursive404: true,
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		const slug = plan.routes.find(
+			(route) => route.pattern === "/[slug]",
+		);
+		expect(
+			slug?.kind === "prerendered" &&
+				slug.paths.map(({ url }) => url),
+		).toEqual(["/Z/", "/a/"]);
+		expect(plan.routes.map(({ pattern }) => pattern)).toEqual([
+			"/Z/404",
+			"/Z/live",
+			"/[slug]",
+			"/a/404",
+			"/a/live",
+		]);
+
+		// Give the projection a different input order to exercise its own sorts.
+		const routes = manifestRoutes(
+			{ ...plan, routes: [...plan.routes].reverse() },
+			true,
+		);
+		expect(routes.prerendered.map(({ url }) => url)).toEqual([
+			"/Z/",
+			"/Z/404/",
+			"/a/",
+			"/a/404/",
+		]);
+		expect(
+			routes.onDemand.map(({ pattern }) => pattern),
+		).toEqual(["/Z/live", "/a/live"]);
+		expect(routes.notFound.map(({ scope }) => scope)).toEqual([
+			"/Z",
+			"/a",
+		]);
+	});
+
 	it("appends every path of a large prerendered route to the Manifest projection", () => {
 		const count = 500_000;
 		const plan: RoutePlan = {

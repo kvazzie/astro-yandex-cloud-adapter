@@ -13,7 +13,6 @@ export default {
         "package.json",
         "packages/adapter/package.json",
         "packages/adapter/src/conditional/ApiGatewaySpecificationTemplate/index.ts",
-        "packages/adapter/src/mandatory/ArtifactGeneration/RouteRequirements/Errors.ts",
         "packages/adapter/src/mandatory/ArtifactGeneration/RouteRequirements/index.ts",
         "packages/adapter/src/mandatory/DeploymentManifest/Schema.ts",
         "packages/adapter/src/mandatory/DeploymentManifest/index.ts",
