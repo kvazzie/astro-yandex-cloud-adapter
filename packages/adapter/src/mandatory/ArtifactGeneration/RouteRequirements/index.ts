@@ -57,6 +57,11 @@ export interface ClientDocument {
 	html: string;
 	/** For a recursive 404 page, the scope below which it answers every missing URL. */
 	fallbackScope?: string;
+	/** Exact 404 URLs that each conditional route would replace if enabled. */
+	conditionalAliases?: ReadonlyMap<
+		IntegrationResolvedRoute,
+		ReadonlySet<string>
+	>;
 }
 
 interface RouteEvidence {
@@ -264,6 +269,7 @@ function pageUrl(pathname: string): string {
 
 // Without `site`, a reserved origin stands in for the application's origin.
 const unknownOrigin = "https://application.invalid";
+const unknownHttpOrigin = "http://application.invalid";
 
 /** Percent-encodes spaces and C0 controls, which the URL parser strips or drops. */
 function encodeControls(path: string): string {
@@ -464,56 +470,129 @@ export function clientDocuments(
 			(route) =>
 				(route.type === "page" || route.type === "endpoint") &&
 				!route.isPrerendered &&
-				route.origin !== "internal",
+				route.patternRegex !== undefined,
 		),
 	);
+	const internalAliases = new Map<
+		IntegrationResolvedRoute,
+		Set<string>
+	>();
 	for (const [file, scope] of fallbackScopes)
 		for (const alias of new Set([
 			scope,
 			scope === "/" ? "/" : `${scope}/`,
-		]))
-			if (
-				!servedByRoutes.has(alias) &&
-				// An on-demand route takes the alias where Astro matches it, or where
-				// Astro redirects it to its other slash spelling; Astro never redirects
-				// a path with a file extension, so the Gateway keeps that alias exact.
-				![
-					alias,
-					...(hasFileExtension(alias)
-						? []
-						: [
-								alias.endsWith("/")
-									? alias.slice(0, -1)
-									: `${alias}/`,
-							]),
-				].some((spelling) =>
-					routeCandidates(
+		])) {
+			if (servedByRoutes.has(alias)) continue;
+			// Astro also reserves the other slash spelling when it can redirect.
+			const spellings = [alias];
+			if (!hasFileExtension(alias))
+				spellings.push(
+					alias.endsWith("/") ? alias.slice(0, -1) : `${alias}/`,
+				);
+			const owners = spellings.flatMap((spelling) =>
+				routeCandidates(
+					spelling,
+					evidence.base,
+					onDemand,
+				).filter((route) =>
+					matchesRoute(
 						spelling,
 						evidence.base,
-						onDemand,
-					).some((route) =>
-						matchesRoute(
-							spelling,
-							evidence.base,
-							route.patternRegex,
-						),
+						route.patternRegex,
 					),
-				)
-			)
-				urls.get(file)?.push(alias);
-	return [...evidence.clientHtml].map(([file, html]) => {
-		const fallbackScope = fallbackScopes.get(file);
-		return {
-			urls: urls.get(file) ?? [
-				withBase(
-					evidence.base,
-					file.split("/").map(encodeURIComponent).join("/"),
 				),
-			],
-			html,
-			...(fallbackScope === undefined ? {} : { fallbackScope }),
-		};
-	});
+			);
+			if (owners.some((route) => route.origin !== "internal"))
+				continue;
+			urls.get(file)?.push(alias);
+			for (const owner of owners) {
+				const aliases =
+					internalAliases.get(owner) ?? new Set<string>();
+				aliases.add(alias);
+				internalAliases.set(owner, aliases);
+			}
+		}
+	let documents = [...evidence.clientHtml].map<ClientDocument>(
+		([file, html]) => {
+			const fallbackScope = fallbackScopes.get(file);
+			return {
+				urls: urls.get(file) ?? [
+					withBase(
+						evidence.base,
+						file.split("/").map(encodeURIComponent).join("/"),
+					),
+				],
+				html,
+				...(fallbackScope === undefined
+					? {}
+					: { fallbackScope }),
+			};
+		},
+	);
+	// A conditional route can take a 404 alias only if its runtime requirement
+	// survives taking the alias away, including any routes already given aliases.
+	const active: IntegrationResolvedRoute[] = [];
+	for (const [route, aliases] of internalAliases) {
+		const visible = documents.map((document) =>
+			document.urls.some((url) => aliases.has(url))
+				? {
+						...document,
+						urls: document.urls.filter(
+							(url) => !aliases.has(url),
+						),
+					}
+				: document,
+		);
+		const available = { ...evidence, clientDocuments: visible };
+		if (
+			[...active, route].every((owner) =>
+				isActiveInternalRoute(owner, available),
+			)
+		) {
+			active.push(route);
+			documents = visible;
+		}
+	}
+	if (!internalAliases.size) return documents;
+	const aliases = new Set<string>();
+	for (const urls of internalAliases.values())
+		for (const url of urls) aliases.add(url);
+	return documents.map((document) =>
+		document.urls.some((url) => aliases.has(url))
+			? { ...document, conditionalAliases: internalAliases }
+			: document,
+	);
+}
+
+interface BasePolicy {
+	sources: readonly string[];
+	engine?: "standard" | "chromium";
+}
+
+function baseUriSources(content: string): string[] | undefined {
+	for (const directive of content.split(";")) {
+		const [name, ...sources] = directive
+			.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "")
+			.split(htmlWhitespace);
+		// The first valid declaration in a policy wins.
+		if (
+			name?.toLowerCase() === "base-uri" &&
+			/^[\t\n\f\r\x20-\x7e]*$/.test(directive)
+		)
+			return sources;
+	}
+	return undefined;
+}
+
+interface DocumentBase {
+	href: string;
+	policies: readonly BasePolicy[];
+}
+
+interface InlineDocument {
+	source: string;
+	policies: readonly BasePolicy[];
+	scriptsAllowed: boolean;
 }
 
 /** What a browser reads from an emitted document: its base and the URLs it requests. */
@@ -523,7 +602,7 @@ interface DocumentReferences {
 	 * down to this one: a srcdoc document's fallback base URL is its parent's
 	 * base, so the hrefs resolve in order, each against the one before.
 	 */
-	bases: readonly string[];
+	bases: readonly DocumentBase[];
 	/** URL attribute values and CSS `url()` references, with character references decoded. */
 	urls: string[];
 	/** `<link href>` values and `fetch("…")` targets in scripts. */
@@ -541,6 +620,20 @@ const svgUrlAttribute =
 // Resource attributes, plus `data-src`, the common lazy-loading source.
 const urlAttribute = /^(?:src|href|poster|content|data-src)$/;
 const cssWhitespace = /[\t\n\f\r ]/;
+const htmlWhitespace = /[\t\n\f\r ]+/;
+const fetchedLinkRelations = new Set([
+	"apple-touch-icon",
+	"apple-touch-icon-precomposed",
+	"compression-dictionary",
+	"icon",
+	"manifest",
+	"mask-icon",
+	"modulepreload",
+	"pingback",
+	"prefetch",
+	"preload",
+	"stylesheet",
+]);
 
 /**
  * The URLs that CSS `url()` functions request, read as the CSS tokenizer reads
@@ -817,10 +910,16 @@ function documentReferences(
 		let noscript = false;
 		const pending: {
 			source: string;
-			inherited: readonly string[];
+			inherited: readonly DocumentBase[];
+			policies: readonly BasePolicy[];
 			scriptingEnabled: boolean;
 		}[] = [
-			{ source: document.html, inherited: [], scriptingEnabled },
+			{
+				source: document.html,
+				inherited: [],
+				policies: [],
+				scriptingEnabled,
+			},
 		];
 		for (let next = pending.pop(); next; next = pending.pop()) {
 			noscript ||= /<noscript/i.test(next.source);
@@ -828,12 +927,14 @@ function documentReferences(
 				next.source,
 				next.scriptingEnabled,
 				next.inherited,
+				next.policies,
 			);
 			tree.push(parsed);
-			for (const { source, scriptsAllowed } of srcdocs)
+			for (const { source, scriptsAllowed, policies } of srcdocs)
 				pending.push({
 					source,
 					inherited: parsed.bases,
+					policies,
 					scriptingEnabled:
 						next.scriptingEnabled && scriptsAllowed,
 				});
@@ -861,20 +962,27 @@ function documentReferences(
 function parseReferences(
 	source: string,
 	scriptingEnabled: boolean,
-	inheritedBases: readonly string[],
+	inheritedBases: readonly DocumentBase[],
+	inheritedPolicies: readonly BasePolicy[],
 ): {
 	references: DocumentReferences;
 	/** Each iframe srcdoc, and whether its sandbox, if any, allows scripts. */
-	srcdocs: { source: string; scriptsAllowed: boolean }[];
+	srcdocs: InlineDocument[];
 } {
 	const references: DocumentReferences = {
 		bases: inheritedBases,
 		urls: [],
 		requests: [],
 	};
-	let baseHref: string | undefined;
-	const srcdocs: { source: string; scriptsAllowed: boolean }[] =
-		[];
+	let base: DocumentBase | undefined;
+	const basePolicies = [...inheritedPolicies];
+	let policySnapshot = inheritedPolicies;
+	const currentPolicies = () => {
+		if (policySnapshot.length !== basePolicies.length)
+			policySnapshot = [...basePolicies];
+		return policySnapshot;
+	};
+	const srcdocs: InlineDocument[] = [];
 	// Walks in tree order without recursion, so deep markup cannot exhaust the stack.
 	const pending = [
 		...parse(source, { scriptingEnabled }).childNodes,
@@ -884,6 +992,14 @@ function parseReferences(
 		const isBase =
 			node.tagName === "base" &&
 			node.namespaceURI === html.NS.HTML;
+		const isLink =
+			node.tagName === "link" &&
+			node.namespaceURI === html.NS.HTML;
+		const linkRelations = isLink
+			? (attribute(node, "rel") ?? "")
+					.toLowerCase()
+					.split(htmlWhitespace)
+			: [];
 		for (const { name, value } of node.attrs) {
 			// A base URL only resolves other references; it is not itself a request.
 			if (
@@ -896,7 +1012,14 @@ function parseReferences(
 					references.urls.push(url);
 			else if (
 				(urlAttribute.test(name) &&
-					!(isBase && name === "href") &&
+					!(
+						name === "href" &&
+						(isBase ||
+							(linkRelations.includes("canonical") &&
+								!linkRelations.some((relation) =>
+									fetchedLinkRelations.has(relation),
+								)))
+					) &&
 					// An iframe with `srcdoc` loads it instead of its `src`.
 					!(
 						name === "src" &&
@@ -931,16 +1054,38 @@ function parseReferences(
 			const href = node.attrs.find(
 				({ name }) => name === "href",
 			)?.value;
-			if (node.tagName === "base" && href !== undefined)
-				baseHref ??= href;
+			if (
+				node.tagName === "meta" &&
+				node.parentNode &&
+				"tagName" in node.parentNode &&
+				node.parentNode.tagName === "head" &&
+				attribute(node, "http-equiv")?.toLowerCase() ===
+					"content-security-policy"
+			) {
+				const content = attribute(node, "content") ?? "";
+				const sources = baseUriSources(content);
+				if (content.includes(",")) {
+					// HTML specifies one meta policy. Chromium also accepts a list.
+					// Record the two interpretations without mixing their policies.
+					if (sources)
+						basePolicies.push({ sources, engine: "standard" });
+					for (const entry of content.split(",")) {
+						const listSources = baseUriSources(entry);
+						if (listSources)
+							basePolicies.push({
+								sources: listSources,
+								engine: "chromium",
+							});
+					}
+				} else if (sources) basePolicies.push({ sources });
+			}
+			if (isBase && href !== undefined)
+				base ??= { href, policies: currentPolicies() };
 			// Astro preloads an island with `<link rel="preload" as="fetch">`.
 			if (
-				node.tagName === "link" &&
+				isLink &&
 				href !== undefined &&
-				attribute(node, "rel")
-					?.toLowerCase()
-					.split(/[\t\n\f\r ]+/)
-					.includes("preload") &&
+				linkRelations.includes("preload") &&
 				attribute(node, "as")?.toLowerCase() === "fetch"
 			)
 				references.requests.push(href);
@@ -950,6 +1095,8 @@ function parseReferences(
 				if (srcdoc !== undefined)
 					srcdocs.push({
 						source: srcdoc,
+						// A srcdoc inherits the policies in force when it is created.
+						policies: currentPolicies(),
 						scriptsAllowed:
 							sandbox === undefined ||
 							sandbox
@@ -989,9 +1136,273 @@ function parseReferences(
 		)
 			pending.push(node.childNodes[index]!);
 	}
-	if (baseHref !== undefined)
-		references.bases = [...inheritedBases, baseHref];
+	if (
+		base &&
+		!base.policies.some(
+			({ sources, engine }) =>
+				engine === undefined &&
+				sources.every(
+					(source) => source.toLowerCase() === "'none'",
+				),
+		)
+	)
+		references.bases = [...inheritedBases, base];
 	return { references, srcdocs };
+}
+
+const cspHostSource =
+	/^(?:([a-z][a-z\d+.-]*:)\/\/)?(\*|(?:\*\.)?[a-z\d.-]+)(?::(\*|\d+))?(\/[^?#]*)?$/i;
+
+function parseCspHostSource(
+	source: string,
+	chromium: boolean,
+): RegExpExecArray | null {
+	const exact = cspHostSource.exec(source);
+	if (exact || !chromium) return exact;
+	// Chromium drops query and fragment text only after it has parsed a host
+	// source with a path.
+	const hostWithPath = cspHostSource.exec(
+		source.split(/[?#]/, 1)[0]!,
+	);
+	return hostWithPath?.[4] ? hostWithPath : null;
+}
+
+// Decode each segment without turning a percent-encoded slash into a separator.
+const decodeCspSegment = (value: string) =>
+	value.replace(/%([\da-f]{2})/gi, (_, hex: string) =>
+		String.fromCharCode(Number.parseInt(hex, 16)),
+	);
+
+function matchesBaseSource(
+	source: string,
+	url: URL,
+	origin: URL,
+	ignorePath = false,
+	chromium = false,
+): boolean {
+	const keyword = source.toLowerCase();
+	if (keyword === "*")
+		return (
+			/^https?:$/.test(url.protocol) ||
+			url.protocol === origin.protocol
+		);
+	if (keyword === "'self'") {
+		if (url.protocol === "blob:") return false;
+		return (
+			url.origin === origin.origin ||
+			(url.hostname === origin.hostname &&
+				url.port === origin.port &&
+				(url.protocol === "https:" ||
+					url.protocol === "wss:" ||
+					(origin.protocol === "http:" &&
+						url.protocol === "ws:")))
+		);
+	}
+	const matchesScheme = (scheme: string) =>
+		scheme === url.protocol ||
+		(scheme === "http:" && url.protocol === "https:") ||
+		(scheme === "ws:" &&
+			(url.protocol === "wss:" ||
+				(!chromium && /^https?:$/.test(url.protocol)))) ||
+		(!chromium &&
+			scheme === "wss:" &&
+			url.protocol === "https:");
+	if (/^[a-z][a-z\d+.-]*:$/.test(keyword))
+		return matchesScheme(keyword);
+	const hostSource = parseCspHostSource(source, chromium);
+	if (!hostSource) return false;
+	const [, scheme, host, port, path] = hostSource;
+	const hostname = host!.toLowerCase();
+	const sourceScheme = scheme?.toLowerCase() ?? origin.protocol;
+	if (!matchesScheme(sourceScheme) || !url.hostname)
+		return false;
+	if (
+		hostname !== "*" &&
+		(hostname.startsWith("*.")
+			? !url.hostname.endsWith(hostname.slice(1))
+			: url.hostname !== hostname)
+	)
+		return false;
+	const defaultPort = /^(?:https|wss):$/.test(url.protocol)
+		? 443
+		: /^(?:http|ws):$/.test(url.protocol)
+			? 80
+			: url.protocol === "ftp:"
+				? 21
+				: undefined;
+	const actualPort = url.port ? Number(url.port) : defaultPort;
+	// Chromium also permits an HTTP default port to upgrade with the scheme.
+	const upgradedPort =
+		chromium &&
+		((sourceScheme === "http:" && url.protocol === "https:") ||
+			(sourceScheme === "ws:" && url.protocol === "wss:")) &&
+		actualPort === 443 &&
+		(Number(port) === 80 ||
+			(sourceScheme === "http:" && Number(port) === 443));
+	if (
+		chromium &&
+		sourceScheme !== url.protocol &&
+		port !== undefined &&
+		port !== "*" &&
+		!upgradedPort
+	)
+		return false;
+	if (
+		port === undefined
+			? url.port !== ""
+			: port !== "*" &&
+				Number(port) !== actualPort &&
+				!upgradedPort
+	)
+		return false;
+	if (ignorePath || !path || path === "/") return true;
+	if (chromium) {
+		const actual = decodeCspSegment(url.pathname);
+		const expected = decodeCspSegment(path);
+		return expected.endsWith("/")
+			? actual.startsWith(expected)
+			: actual === expected;
+	}
+	const actual = url.pathname.split("/");
+	const expected = path.split("/");
+	const prefix = path.endsWith("/");
+	if (prefix) expected.pop();
+	return (
+		(prefix
+			? actual.length >= expected.length + 1
+			: actual.length === expected.length) &&
+		expected.every(
+			(part, index) =>
+				decodeCspSegment(part) ===
+				decodeCspSegment(actual[index]!),
+		)
+	);
+}
+
+/** A synthetic 404 path can leave the policy's path match indeterminate. */
+function basePolicyDecision(
+	policy: BasePolicy,
+	url: URL,
+	origin: URL,
+	fixedSegments: number | undefined,
+	chromium: boolean,
+): boolean | undefined {
+	let possible = false;
+	for (const source of policy.sources) {
+		const sourcePath = parseCspHostSource(source, chromium)?.[4];
+		if (
+			fixedSegments !== undefined &&
+			sourcePath &&
+			sourcePath !== "/" &&
+			matchesBaseSource(source, url, origin, true, chromium)
+		) {
+			const expectedPath = chromium
+				? decodeCspSegment(sourcePath)
+				: sourcePath;
+			const expected = expectedPath.slice(1).split("/");
+			const isPrefix = expectedPath.endsWith("/");
+			if (isPrefix) expected.pop();
+			const fixedPath = url.pathname
+				.split("/")
+				.slice(1, fixedSegments + 1);
+			const fixed = chromium
+				? fixedPath.flatMap((part) =>
+						decodeCspSegment(part).split("/"),
+					)
+				: fixedPath;
+			if (
+				expected.some(
+					(part, index) =>
+						index < fixed.length &&
+						(chromium
+							? part !== fixed[index]
+							: decodeCspSegment(part) !==
+								decodeCspSegment(fixed[index]!)),
+				)
+			)
+				continue;
+			if (isPrefix && expected.length <= fixed.length)
+				return true;
+			possible = true;
+		} else if (
+			matchesBaseSource(source, url, origin, false, chromium)
+		)
+			return true;
+	}
+	return possible ? undefined : false;
+}
+
+const cspOriginSamples = new WeakMap<
+	readonly DocumentBase[],
+	readonly (URL | undefined)[]
+>();
+
+/** A fixed deployment origin must be used for every policy in a base chain. */
+function policyOrigins(
+	hrefs: readonly DocumentBase[],
+	placeholder: URL,
+): readonly (URL | undefined)[] {
+	const cached = cspOriginSamples.get(hrefs);
+	if (cached) return cached;
+	const hosts = new Set([placeholder.hostname]);
+	const wildcardSuffixes = new Set<string>();
+	const ports = new Set(["", "80", "443"]);
+	for (const { href, policies } of hrefs) {
+		// A literal base can match 'self' when the deployment uses its origin.
+		if (URL.canParse(href, placeholder)) {
+			const base = new URL(href, placeholder);
+			if (base.hostname) hosts.add(base.hostname);
+			ports.add(base.port);
+		}
+		for (const { sources } of policies)
+			for (const source of sources) {
+				const host = parseCspHostSource(source, true);
+				if (!host) continue;
+				const hostname = host[2]!.toLowerCase();
+				if (hostname.startsWith("*."))
+					wildcardSuffixes.add(hostname.slice(1));
+				else if (hostname !== "*") hosts.add(hostname);
+				if (host[3] && host[3] !== "*")
+					ports.add(String(Number(host[3])));
+			}
+	}
+	// One new label represents the hosts matching a suffix without matching
+	// narrower suffixes or a separately listed host.
+	let label = "csp";
+	while (
+		[...hosts, ...wildcardSuffixes].some((host) =>
+			host.split(".").includes(label),
+		)
+	)
+		label += "-x";
+	for (const suffix of wildcardSuffixes)
+		hosts.add(`${label}${suffix}`);
+	let unlistedPort = 49152;
+	while (
+		unlistedPort <= 65535 &&
+		ports.has(String(unlistedPort))
+	)
+		unlistedPort++;
+	if (unlistedPort <= 65535) ports.add(String(unlistedPort));
+	// A large allowlist can imply a quadratic number of origin combinations.
+	// The undefined sample keeps indeterminate evidence without allocating them.
+	if (hosts.size * ports.size * 2 > maxBaseCandidates) {
+		const samples = [placeholder, undefined];
+		cspOriginSamples.set(hrefs, samples);
+		return samples;
+	}
+	const origins = new Map<string, URL>();
+	for (const hostname of hosts)
+		for (const port of ports)
+			for (const scheme of ["http", "https"]) {
+				const value = `${scheme}://${hostname}${port ? `:${port}` : ""}`;
+				if (!URL.canParse(value)) continue;
+				const url = new URL(value);
+				origins.set(url.origin, url);
+			}
+	const result = [...origins.values()];
+	cspOriginSamples.set(hrefs, result);
+	return result;
 }
 
 /**
@@ -999,28 +1410,203 @@ function parseReferences(
  * document URL, or the first `<base href>` resolved against it, as in a browser.
  * The browser falls back to the document URL for a `data:` or `javascript:` base.
  */
-function documentBases(
-	urls: readonly string[],
-	hrefs: readonly string[],
+function* documentBases(
+	urls: readonly (string | undefined)[],
+	hrefs: readonly DocumentBase[],
 	origin: string,
-): string[] {
-	return urls.map((url) => {
-		// A browser ignores a data:, javascript: or unparsable base, keeping the
-		// base it had; each srcdoc document's base resolves against its parent's.
-		let base = `${origin}${url}`;
-		for (const href of hrefs) {
+	document: ClientDocument,
+	originKnown: boolean,
+): Iterable<string | undefined> {
+	if (!hrefs.length) {
+		for (const url of urls) {
+			yield url === undefined ? undefined : `${origin}${url}`;
+			if (url !== undefined && !originKnown)
+				yield `${unknownHttpOrigin}${url}`;
+		}
+		return;
+	}
+	const appOrigin = new URL(origin);
+	const direct =
+		document.fallbackScope === undefined
+			? undefined
+			: new Set(document.urls);
+	const policies = hrefs.flatMap(({ policies }) => policies);
+	const origins = originKnown
+		? [appOrigin]
+		: policies.length
+			? policyOrigins(hrefs, appOrigin)
+			: [appOrigin, new URL(unknownHttpOrigin)];
+	const hasEncodedSlash =
+		hrefs.some(({ href }) => /%2f/i.test(href)) ||
+		urls.some((url) => url !== undefined && /%2f/i.test(url));
+	const browserModes = policies.some(
+		({ sources, engine }) =>
+			engine !== undefined ||
+			sources.some((source) => {
+				if (/^wss?:$/i.test(source)) return true;
+				const host = parseCspHostSource(source, true);
+				if (!host) return false;
+				const scheme = host[1]?.toLowerCase();
+				return (
+					scheme === "http:" ||
+					scheme === "ws:" ||
+					scheme === "wss:" ||
+					/[?#]/.test(source) ||
+					(Boolean(host[4]) &&
+						(hasEncodedSlash || /%2f/i.test(host[4]!))) ||
+					(scheme === undefined &&
+						(!originKnown || appOrigin.protocol === "http:"))
+				);
+			}),
+	)
+		? [false, true]
+		: [false];
+	for (const url of urls) {
+		if (url === undefined) {
+			yield undefined;
+			continue;
+		}
+		const results = new Set<string | undefined>();
+		for (const policyOrigin of origins) {
+			if (!policyOrigin) {
+				results.add(undefined);
+				continue;
+			}
+			const resolutionOrigin = originKnown
+				? appOrigin
+				: new URL(appOrigin);
+			if (!originKnown)
+				resolutionOrigin.protocol = policyOrigin.protocol;
+			for (const chromium of browserModes)
+				for (const resolved of resolveDocumentBases(
+					url,
+					hrefs,
+					resolutionOrigin,
+					policyOrigin,
+					direct !== undefined && !direct.has(url)
+						? document.fallbackScope === "/"
+							? 0
+							: document.fallbackScope!.split("/").length - 1
+						: undefined,
+					chromium,
+				))
+					results.add(resolved);
+		}
+		yield* results;
+	}
+}
+
+/** Counts the segments shared by every pathname represented by a 404 sample. */
+function resolvedPathPrefix(
+	base: string,
+	href: string,
+	next: URL,
+	fixedSegments: number | undefined,
+): number | undefined {
+	if (fixedSegments === undefined) return undefined;
+	const alternate = new URL(base);
+	if (pathIndependent(href, alternate.protocol))
+		return undefined;
+	const parts = alternate.pathname.split("/");
+	for (
+		let index = fixedSegments + 1;
+		index < parts.length;
+		index++
+	)
+		if (parts[index])
+			parts[index] = parts[index] === "~" ? "~other~" : "~";
+	alternate.pathname = parts.join("/");
+	const other = new URL(href, alternate);
+	if (next.pathname === other.pathname) return undefined;
+	const actual = next.pathname.slice(1).split("/");
+	const varied = other.pathname.slice(1).split("/");
+	let count = 0;
+	while (
+		count < actual.length &&
+		actual[count] === varied[count]
+	)
+		count++;
+	return count;
+}
+
+// Bound unresolved base-chain exploration on hypothetical 404 URLs.
+const maxBaseCandidates = 256;
+
+function resolveDocumentBases(
+	url: string,
+	hrefs: readonly DocumentBase[],
+	appOrigin: URL,
+	policyOrigin: URL,
+	fixedSegments: number | undefined,
+	chromium: boolean,
+): Iterable<string | undefined> {
+	let bases = new Map([
+		[`${appOrigin.origin}${url}`, fixedSegments],
+	]);
+	for (const { href, policies } of hrefs) {
+		const updated = new Map<string, number | undefined>();
+		const keep = (base: string, fixed: number | undefined) => {
+			const existing = updated.get(base);
+			updated.set(
+				base,
+				existing === undefined
+					? fixed
+					: Math.min(existing, fixed ?? existing),
+			);
+		};
+		for (const [base, fixed] of bases) {
 			const next = URL.canParse(href, base)
 				? new URL(href, base)
 				: undefined;
+			// The browser retains the fallback for unusable base URLs.
 			if (
-				next &&
-				next.protocol !== "data:" &&
-				next.protocol !== "javascript:"
-			)
-				base = next.href;
+				!next ||
+				next.protocol === "data:" ||
+				next.protocol === "javascript:"
+			) {
+				keep(base, fixed);
+				continue;
+			}
+			const nextFixed = resolvedPathPrefix(
+				base,
+				href,
+				next,
+				fixed,
+			);
+			let allowed = true;
+			let blocked = false;
+			let policyTarget = next;
+			if (
+				next.origin === appOrigin.origin &&
+				policyOrigin.origin !== appOrigin.origin
+			) {
+				policyTarget = new URL(policyOrigin);
+				policyTarget.pathname = next.pathname;
+			}
+			for (const policy of policies) {
+				if (
+					policy.engine &&
+					(policy.engine === "chromium") !== chromium
+				)
+					continue;
+				const result = basePolicyDecision(
+					policy,
+					policyTarget,
+					policyOrigin,
+					nextFixed,
+					chromium,
+				);
+				allowed &&= result !== false;
+				blocked ||= result !== true;
+			}
+			// Preserve both branches while a policy decision is indeterminate.
+			if (allowed) keep(next.href, nextFixed);
+			if (blocked) keep(base, fixed);
+			if (updated.size > maxBaseCandidates) return [undefined];
 		}
-		return base;
-	});
+		bases = updated;
+	}
+	return bases.keys();
 }
 
 /**
@@ -1141,6 +1727,24 @@ function urlInput(value: string): string {
 	return value.slice(start, end).replace(/[\t\n\r]/g, "");
 }
 
+// Root-relative URLs and absolute URLs with an authority or another scheme
+// do not depend on the document path. Same-scheme `https:x` is still relative.
+function pathIndependent(
+	value: string,
+	protocol: string,
+): boolean {
+	const trimmed = urlInput(value);
+	if (/^[\\/]/.test(trimmed)) return true;
+	const scheme = /^([A-Za-z][A-Za-z\d+.-]*):(.*)$/s.exec(
+		trimmed,
+	);
+	return (
+		scheme !== null &&
+		(`${scheme[1]!.toLowerCase()}:` !== protocol ||
+			/^[\\/]/.test(scheme[2]!))
+	);
+}
+
 /**
  * The URLs a document answers when resolving `reference`. A recursive 404 page
  * also answers every missing URL below its scope, so a relative reference can
@@ -1150,37 +1754,36 @@ function urlInput(value: string): string {
 function servedUrls(
 	document: ClientDocument,
 	reference: string,
-	hrefs: readonly string[],
+	hrefs: readonly DocumentBase[],
 	origin: string,
 	endpoint?: string,
-): readonly string[] {
+): readonly (string | undefined)[] {
 	if (document.fallbackScope === undefined) return document.urls;
-	// A root-relative URL, or an absolute one with an authority or another
-	// scheme, resolves the same from every depth. A same-scheme `https:x`
-	// stays relative to the document path.
-	const pathIndependent = (value: string) => {
-		const trimmed = urlInput(value);
-		if (/^[\\/]/.test(trimmed)) return true;
-		const scheme = /^([A-Za-z][A-Za-z\d+.-]*):(.*)$/s.exec(
-			trimmed,
-		);
-		if (!scheme) return false;
-		// Only the document's own scheme makes `scheme:path` relative.
-		return (
-			`${scheme[1]!.toLowerCase()}:` !==
-				new URL(origin).protocol || /^[\\/]/.test(scheme[2]!)
-		);
-	};
+	const { protocol } = new URL(origin);
+	const samplesHttp = origin === unknownOrigin;
+	const independent = (value: string) =>
+		pathIndependent(value, protocol) &&
+		(!samplesHttp || pathIndependent(value, "http:"));
 	// A browser ignores a data:, javascript: or unparsable base and keeps the
 	// one it had, so such a base neither fixes the depth nor climbs. Any base in
 	// the chain that does not depend on the page path fixes every later one.
-	const bases = hrefs.filter(
-		(href) =>
+	const validBases = hrefs.filter(
+		({ href }) =>
 			!/^(?:data|javascript):/i.test(urlInput(href)) &&
-			URL.canParse(href, origin),
+			(URL.canParse(href, origin) ||
+				(samplesHttp && URL.canParse(href, unknownHttpOrigin))),
 	);
-	if (pathIndependent(reference) || bases.some(pathIndependent))
+	const unrestricted = validBases.filter(
+		({ policies }) => policies.length === 0,
+	);
+	if (
+		independent(reference) ||
+		unrestricted.some(({ href }) => independent(href))
+	)
 		return document.urls;
+	const relative = validBases.filter(
+		({ href }) => !independent(href),
+	);
 	const scope =
 		document.fallbackScope === "/" ? "" : document.fallbackScope;
 	// The reference and a relative <base href> can each climb path segments.
@@ -1200,25 +1803,50 @@ function servedUrls(
 		).split(/[\\/]/);
 	const isUp = (segment: string) =>
 		/^(?:\.|%2e){2}$/i.test(segment);
-	const chain = [...bases, reference];
-	// The levels the chain climbs above the page's directory, after a `..`
-	// cancels a named segment before it (`a/../`), which bounds the samples.
-	let netClimb = 0;
-	let named = 0;
-	for (const value of chain) {
+	// Each relative URL removes some directory segments and then adds others.
+	const pathEffect = (value: string) => {
+		let climb = 0;
+		let named = 0;
 		const segments = pathSegments(value);
 		for (const [index, segment] of segments.entries()) {
 			if (isUp(segment)) {
 				if (named > 0) named--;
-				else netClimb++;
+				else climb++;
 			} else if (
 				index < segments.length - 1 &&
 				!/^(?:\.|%2e)$/i.test(segment)
 			)
-				// A final named segment is a file name, never a directory to climb.
+				// A final named segment is a file name, not a new directory.
 				named++;
 		}
+		return { climb, named };
+	};
+	// Collapse base chains with the same effect on the document path. A base
+	// subject to CSP can be skipped independently of the other base elements.
+	let states = new Map([["0:0", { climb: 0, named: 0 }]]);
+	for (const { href, policies } of relative) {
+		const effect = pathEffect(href);
+		const next = policies.length
+			? new Map(states)
+			: new Map<string, typeof effect>();
+		for (const state of states.values()) {
+			const climb =
+				state.climb + Math.max(0, effect.climb - state.named);
+			const named =
+				effect.named + Math.max(0, state.named - effect.climb);
+			next.set(`${climb}:${named}`, { climb, named });
+			if (next.size > maxBaseCandidates)
+				return [...document.urls, undefined];
+		}
+		states = next;
 	}
+	const final = pathEffect(reference);
+	const climbs = new Set(
+		[...states.values()].map(
+			({ climb, named }) =>
+				climb + Math.max(0, final.climb - named),
+		),
+	);
 	// A reference reaches the endpoint from a document in the endpoint's own
 	// directory or any of its ancestors inside the scope, after climbing out of
 	// the segments below it; segment names do not matter once climbed. A
@@ -1240,16 +1868,65 @@ function servedUrls(
 	// segments, which name no endpoint. Only those depths are sampled, so a
 	// reference with 30,000 `../` adds a few paths, not 30,000.
 	const urls = new Set(document.urls);
+	// Account for path characters before materializing large depth samples.
+	let sampledCharacters = 0;
 	for (const directory of directories) {
 		const directoryDepth = directory.split("/").length - 1;
-		for (
-			let depth = Math.max(0, netClimb - directoryDepth - 1);
-			depth < netClimb + 2;
-			depth++
-		)
-			urls.add(`${directory}/${"_/".repeat(depth)}_`);
+		for (const netClimb of climbs)
+			for (
+				let depth = Math.max(0, netClimb - directoryDepth - 1);
+				depth < netClimb + 2;
+				depth++
+			) {
+				sampledCharacters += directory.length + 2 * depth + 2;
+				if (sampledCharacters > 1024 * 1024)
+					return [...document.urls, undefined];
+				urls.add(`${directory}/${"_/".repeat(depth)}_`);
+			}
 	}
 	return [...urls];
+}
+
+function referenceBaseUrls(
+	document: ClientDocument,
+	hrefs: readonly DocumentBase[],
+	origin: string,
+	originKnown: boolean,
+) {
+	if (document.fallbackScope === undefined) {
+		let bases: (string | undefined)[] | undefined;
+		return () =>
+			(bases ??= [
+				...documentBases(
+					document.urls,
+					hrefs,
+					origin,
+					document,
+					originKnown,
+				),
+			]);
+	}
+	// The path and climb of each reference determine the recursive 404 samples.
+	return (reference: string, endpoints: readonly string[]) =>
+		documentBases(
+			[
+				...new Set(
+					endpoints.flatMap((endpoint) =>
+						servedUrls(
+							document,
+							reference,
+							hrefs,
+							origin,
+							endpoint,
+						),
+					),
+				),
+			],
+			hrefs,
+			origin,
+			document,
+			originKnown,
+		);
 }
 
 /**
@@ -1259,6 +1936,8 @@ function servedUrls(
  * browser resolves it, and a request has a query. Without `site`, the
  * application's origin is unknown, so every absolute or protocol-relative URL
  * counts as another origin: an absolute same-origin request needs `site`.
+ * This also applies to absolute base URLs. CSP samples do not identify the
+ * application's actual deployment host.
  * Astro's `<Image>` and `getImage()` emit root-relative endpoint URLs.
  */
 function requestsEndpoint(
@@ -1270,30 +1949,32 @@ function requestsEndpoint(
 ): boolean {
 	const origin = site ? new URL(site).origin : unknownOrigin;
 	for (const document of documents) {
-		for (const references of documentReferences(document))
+		for (const references of documentReferences(document)) {
+			const basesFor = referenceBaseUrls(
+				document,
+				references.bases,
+				origin,
+				Boolean(site),
+			);
 			for (const reference of references.urls)
-				for (const base of documentBases(
-					[
-						...new Set(
-							endpoints.flatMap((endpoint) =>
-								servedUrls(
-									document,
-									reference,
-									references.bases,
-									origin,
-									endpoint,
-								),
-							),
-						),
-					],
-					references.bases,
-					origin,
-				)) {
-					const resolved = URL.canParse(reference, base)
-						? new URL(reference, base)
+				for (const base of basesFor(reference, endpoints)) {
+					const fallbackBase = base ?? origin;
+					const resolved = URL.canParse(reference, fallbackBase)
+						? new URL(reference, fallbackBase)
 						: undefined;
 					if (
-						resolved?.origin === origin &&
+						base === undefined &&
+						resolved &&
+						!pathIndependent(reference, resolved.protocol) &&
+						(resolved.search !== "" ||
+							/^[#?]|^$/.test(urlInput(reference)))
+					)
+						return true;
+					if (
+						resolved &&
+						(resolved.origin === origin ||
+							(!site &&
+								resolved.origin === unknownHttpOrigin)) &&
 						resolved.search !== "" &&
 						(endpoints.includes(resolved.pathname) ||
 							matchesRoute(
@@ -1304,6 +1985,7 @@ function requestsEndpoint(
 					)
 						return true;
 				}
+		}
 	}
 	return false;
 }
@@ -1323,32 +2005,38 @@ function requestsServerIsland(
 		routePattern ?? /^\/_server-islands\/([^/]+?)\/?$/;
 	const origin = site ? new URL(site).origin : unknownOrigin;
 	const prefix = withBase(base, "/_server-islands/");
+	const endpoints = [withBase(base, "/_server-islands")];
 	for (const document of documents) {
-		for (const references of documentReferences(document))
+		for (const references of documentReferences(document)) {
+			const basesFor = referenceBaseUrls(
+				document,
+				references.bases,
+				origin,
+				Boolean(site),
+			);
 			for (const target of references.requests)
-				for (const documentBase of documentBases(
-					// A recursive 404 document can also be served inside the island
-					// directory, where `../Card` reaches an island.
-					servedUrls(
-						document,
-						target,
-						references.bases,
-						origin,
-						withBase(base, "/_server-islands"),
-					),
-					references.bases,
-					origin,
-				)) {
-					const resolved = URL.canParse(target, documentBase)
-						? new URL(target, documentBase)
+				for (const documentBase of basesFor(target, endpoints)) {
+					const fallbackBase = documentBase ?? origin;
+					const resolved = URL.canParse(target, fallbackBase)
+						? new URL(target, fallbackBase)
 						: undefined;
 					if (
-						resolved?.origin === origin &&
+						documentBase === undefined &&
+						resolved &&
+						!pathIndependent(target, resolved.protocol)
+					)
+						return true;
+					if (
+						resolved &&
+						(resolved.origin === origin ||
+							(!site &&
+								resolved.origin === unknownHttpOrigin)) &&
 						resolved.pathname.startsWith(prefix) &&
 						matchesRoute(resolved.pathname, base, pattern)
 					)
 						return true;
 				}
+		}
 	}
 	return false;
 }
@@ -1367,11 +2055,27 @@ function isActiveInternalRoute(
 	route: IntegrationResolvedRoute,
 	evidence: RequirementEvidence,
 ): boolean {
-	const { clientDocuments, imageEndpoint } = evidence;
+	const { imageEndpoint } = evidence;
 	if (route.origin !== "internal") return true;
 	// Astro 7.1.6 registers these exact patterns; a configured image endpoint
 	// such as `/_server-islands/media/resize` is a different route.
 	if (route.pattern === "/_actions/[...path]") return true;
+	// A 404 alias can still serve its document when the route is inactive,
+	// but its HTML is not evidence for the endpoint that would take that URL.
+	const clientDocuments = evidence.clientDocuments.map(
+		(document) => {
+			const aliases = document.conditionalAliases?.get(route);
+			return aliases &&
+				document.urls.some((url) => aliases.has(url))
+				? {
+						...document,
+						urls: document.urls.filter(
+							(url) => !aliases.has(url),
+						),
+					}
+				: document;
+		},
+	);
 	if (route.pattern === "/_server-islands/[name]")
 		return (
 			evidence.hasServerIslands ||
