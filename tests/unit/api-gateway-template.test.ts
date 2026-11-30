@@ -475,6 +475,145 @@ describe("completed-build route requirements", () => {
 			required: false,
 		},
 		{
+			html: '<link rel="canonical" href="/_image?href=x">',
+			required: false,
+		},
+		{
+			html: '<link rel="canonical PRELOAD" as="image" href="/_image?href=x">',
+			required: true,
+		},
+		{
+			html: '<link rel="compression-dictionary" href="/_image?href=x">',
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri https://app.example">
+				<base href="/"><img src="_image?href=x">`,
+			url: "/docs/page/",
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri *">
+				<base href="/docs/"><img src="_image?href=x">`,
+			required: false,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri https://cdn.example; img-src *, base-uri 'none'">
+				<base href="https://cdn.example/"><img src="/_image?href=x">`,
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri 'self'">
+				<base href="http:/"><img src="_image?href=x">`,
+			url: "/docs/page/",
+			required: true,
+		},
+		{
+			html: '<img src="http:_image?href=x">',
+			url: "/index.html",
+			required: true,
+		},
+		{
+			html: '<base href="http:/"><img src="_image?href=x">',
+			url: "/docs/page/",
+			required: true,
+		},
+		{
+			html: '<img src="http:_image?href=x">',
+			url: "/index.html",
+			site: "https://app.example/",
+			required: false,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri ws:">
+				<base href="https://cdn.example/"><img src="/_image?href=x">`,
+			site: "https://app.example/",
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri https://app.example/a/b/">
+				<base href="/a%2Fb/"><img src="../_image?href=x">`,
+			url: "/docs/page/",
+			site: "https://app.example/",
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri http://cdn.example:8443">
+				<base href="https://cdn.example:8443/"><img src="/_image?href=x">`,
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri https://cdn.example:8443">
+				<base href="https://cdn.example:8443/"><img src="/_image?href=x">`,
+			required: false,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri https://bücher.example">
+				<base href="/"><img src="_image?href=x">`,
+			url: "/docs/page/",
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri">
+				<base href="/"><img src="_image?href=x">`,
+			url: "/docs/page/",
+			required: false,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri 'self'">
+				<base href="https://app.example/"><img src="_image?href=x">`,
+			url: "/docs/page/",
+			required: false,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri 'self'">
+				<base href="https://app.example/"><img src="_image?href=x">`,
+			url: "/docs/page/",
+			site: "https://app.example/",
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri http://app.example:80">
+				<base href="/"><img src="_image?href=x">`,
+			url: "/docs/page/",
+			site: "https://app.example/",
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri http://app.example:81">
+				<base href="/"><img src="_image?href=x">`,
+			url: "/docs/page/",
+			site: "https://app.example/",
+			required: false,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri 'none'">
+				<base href="https://cdn.example/"><img src="/_image?href=x">`,
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri 'self'">
+				<base href="https://cdn.example/"><img src="/_image?href=x">`,
+			site: "https://app.example/",
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri https://cdn.example">
+				<base href="https://cdn.example/"><img src="/_image?href=x">`,
+			required: false,
+		},
+		{
+			html: `<base href="https://cdn.example/">
+				<meta http-equiv="Content-Security-Policy" content="base-uri 'none'">
+				<img src="/_image?href=x">`,
+			required: false,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri 'none'">
+				<iframe srcdoc='<base href="https://cdn.example/"><img src="/_image?href=xx">'></iframe>`,
+			required: true,
+		},
+		{
 			html: '<img src="//cdn.example/_image?w=320">',
 			required: false,
 		},
@@ -1074,6 +1213,140 @@ describe("completed-build route requirements", () => {
 			clientDocuments: clientDocuments(evidence),
 		}).includes(imageRoute);
 	};
+
+	it.each([false, true])(
+		"requires independent evidence for an image route replacing 404 aliases (%s)",
+		(independentEvidence) => {
+			const evidence = scanInput({
+				pattern: "/resize/404",
+				file: "resize/404/index.html",
+				pathname: "resize/404/",
+				html:
+					'<img src="?href=%2Flogo.png&w=120&q=80&f=webp">' +
+					(independentEvidence
+						? '<img src="/resize?href=%2Flogo.png&w=120&q=80&f=webp">'
+						: ""),
+				recursive404: true,
+				trailingSlash: "ignore",
+			});
+			const plan = reconcileRoutes({
+				...evidence,
+				imageEndpoint: "/resize",
+				resolvedRoutes: [
+					evidence.resolvedRoutes[0]!,
+					{
+						...imageRoute,
+						pattern: "/resize",
+						patternRegex: /^\/resize\/?$/,
+					},
+				],
+			});
+			const routes = manifestRoutes(plan, true);
+			const manifest = defineDeploymentManifest({
+				schemaVersion: 1,
+				adapter: { version: "0.1.0-beta.0" },
+				target: Targets.ObjectStorageCloudFunctionsTarget,
+				modifiers: { apiGateway: true, recursive404: true },
+				gatewayTemplate: { path: "api-gateway.yaml" },
+				base: "/",
+				artifacts: {
+					client: { id: "client:primary", path: "client" },
+					functions: [
+						{
+							id: "function:shared",
+							path: "function",
+							runtime: "nodejs22",
+							entrypoint: "index.handler",
+						},
+					],
+				},
+				routes,
+			});
+			const { paths } = generateApiGatewaySpecificationTemplate(
+				manifest,
+				plan,
+			);
+			for (const alias of ["/resize", "/resize/"])
+				expect(
+					paths[alias]?.["x-yc-apigateway-any-method"]?.[
+						"x-yc-apigateway-integration"
+					],
+				).toMatchObject(
+					independentEvidence
+						? { type: "cloud_functions" }
+						: {
+								type: "object_storage",
+								object: "resize/404/index.html",
+							},
+				);
+			expect(routes.onDemand).toHaveLength(
+				independentEvidence ? 1 : 0,
+			);
+		},
+	);
+
+	it("recognizes the path portion of a Chromium CSP source with a query", () => {
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				site: "https://app.example/",
+				resolvedRoutes: [
+					{
+						...imageRoute,
+						pattern: "/assets/_image",
+						patternRegex: /^\/assets\/_image$/,
+					},
+				],
+				imageEndpoint: "/assets/_image",
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				clientDocuments: [
+					{
+						urls: ["/docs/page/"],
+						html: `<meta http-equiv="Content-Security-Policy"
+				content="base-uri https://app.example/assets/?v=1"><base href="/assets/"><img src="_image?href=x">`,
+					},
+				],
+			}),
+		).toHaveLength(1);
+	});
+
+	it.each([true, false])(
+		"scans an island-shaped 404 alias only when the island route is inactive (%s)",
+		(hasServerIslands) => {
+			const scope = "/_server-islands/Card";
+			const evidence = scanInput({
+				pattern: `${scope}/404`,
+				file: `${scope.slice(1)}/404/index.html`,
+				pathname: `${scope.slice(1)}/404/`,
+				html: '<img src="../_image?href=x">',
+				recursive404: true,
+			});
+			const island = {
+				type: "page",
+				origin: "internal",
+				isPrerendered: false,
+				pattern: "/_server-islands/[name]",
+				patternRegex: /^\/_server-islands\/[^/]+\/?$/,
+			} as IntegrationResolvedRoute;
+			const plan = reconcileRoutes({
+				...evidence,
+				hasServerIslands,
+				resolvedRoutes: [
+					evidence.resolvedRoutes[0]!,
+					{ ...imageRoute, patternRegex: /^\/_image\/?$/ },
+					island,
+				],
+			});
+			expect(
+				plan.routes
+					.filter(({ kind }) => kind === "on-demand")
+					.map(({ pattern }) => pattern),
+			).toEqual([
+				hasServerIslands ? island.pattern : imageRoute.pattern,
+			]);
+		},
+	);
 
 	it.each([
 		{
@@ -1883,6 +2156,140 @@ describe("completed-build route requirements", () => {
 				recursive404: true,
 			}),
 		).toBe(true);
+	});
+
+	const requiresImageAt = (
+		html: string,
+		urls: string[],
+		fallbackScope?: string,
+	) =>
+		requiredOnDemandRoutes({
+			base: "/docs",
+			site: "https://app.example/",
+			resolvedRoutes: [
+				{ ...imageRoute, patternRegex: /^\/_image$/ },
+			],
+			imageEndpoint: "/_image",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			clientDocuments: [
+				{
+					html,
+					urls,
+					...(fallbackScope === undefined
+						? {}
+						: { fallbackScope }),
+				},
+			],
+		}).length > 0;
+
+	it("keeps evidence on recursive 404 paths that a path-specific CSP excludes", () => {
+		const html = `<meta http-equiv="Content-Security-Policy"
+				content="base-uri https://app.example/docs/_/assets/ https://app.example/docs/_image/assets/ https://app.example/docs/404/assets/">
+			<base href="assets/"><img src="../_image?href=x">`;
+		expect(requiresImageAt(html, ["/docs/404/"])).toBe(false);
+		expect(requiresImageAt(html, ["/docs/help/missing"])).toBe(
+			true,
+		);
+		expect(requiresImageAt(html, ["/docs/404/"], "/docs")).toBe(
+			true,
+		);
+	});
+
+	it("samples the climb remaining after CSP rejects one base in a srcdoc chain", () => {
+		const html = `<meta http-equiv="Content-Security-Policy" content="base-uri 'self'">
+			<base href="${"../".repeat(6)}">
+			<iframe srcdoc='<meta http-equiv="Content-Security-Policy" content="base-uri https://cdn.example">
+				<base href="${"../".repeat(8)}"><img src="_image?href=x">'></iframe>`;
+		expect(requiresImageAt(html, ["/docs/404/"])).toBe(false);
+		expect(
+			requiresImageAt(html, ["/docs/a/b/c/d/e/f/missing"]),
+		).toBe(true);
+		expect(requiresImageAt(html, ["/docs/404/"], "/docs")).toBe(
+			true,
+		);
+	});
+
+	it("keeps a base that CSP permits on every descendant of a recursive 404 scope", () => {
+		const html = `<meta http-equiv="Content-Security-Policy" content="base-uri https://app.example/docs/">
+			<base href="assets/"><img src="_image?href=x">`;
+		expect(requiresImageAt(html, ["/docs/404/"], "/docs")).toBe(
+			false,
+		);
+	});
+
+	it("bounds unresolved CSP branches without losing image evidence", () => {
+		let html = '<img src="../_image?href=x">';
+		for (let index = 0; index < 16; index++)
+			html = `<base href="d${index}/"><iframe srcdoc="${html.replaceAll("&", "&amp;").replaceAll('"', "&quot;")}"></iframe>`;
+		html =
+			'<meta http-equiv="Content-Security-Policy" content="base-uri https://app.example/docs/_/">' +
+			html;
+		expect(requiresImageAt(html, ["/docs/404"])).toBe(false);
+		expect(requiresImageAt(html, ["/docs/404"], "/docs")).toBe(
+			true,
+		);
+	}, 3_000);
+
+	it("keeps recursive 404 evidence when many CSP bases imply distinct depths", () => {
+		let html = '<img src="../_image?href=x">';
+		for (let index = 0; index < 10; index++)
+			html = `<base href="${"../".repeat(2 ** index)}"><iframe srcdoc="${html.replaceAll("&", "&amp;").replaceAll('"', "&quot;")}"></iframe>`;
+		html =
+			'<meta http-equiv="Content-Security-Policy" content="base-uri \'self\'">' +
+			html;
+		expect(requiresImageAt(html, ["/docs/404"])).toBe(false);
+		expect(requiresImageAt(html, ["/docs/404"], "/docs")).toBe(
+			true,
+		);
+	}, 3_000);
+
+	it("bounds unknown CSP origins while checking the configured site exactly", () => {
+		const sources = Array.from(
+			{ length: 24 },
+			(_, index) => `https://a${index}.example:${8000 + index}`,
+		);
+		const html = `<meta http-equiv="Content-Security-Policy" content="base-uri ${sources.join(" ")}">
+			<meta http-equiv="Content-Security-Policy" content="base-uri https://second.example">
+			<base href="/"><img src="_image?href=x">`;
+		const evidence = {
+			base: "/",
+			resolvedRoutes: [
+				{ ...imageRoute, patternRegex: /^\/_image$/ },
+			],
+			imageEndpoint: "/_image",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			clientDocuments: [{ html, urls: ["/docs/page/"] }],
+		};
+		expect(requiredOnDemandRoutes(evidence)).toHaveLength(1);
+		expect(
+			requiredOnDemandRoutes({
+				...evidence,
+				site: "https://second.example/",
+			}),
+		).toEqual([]);
+	});
+
+	it("uses one deployment origin for inherited CSP decisions", () => {
+		const html = `<meta http-equiv="Content-Security-Policy" content="base-uri https://app.example">
+			<base href="/first/"><iframe srcdoc='<base href="second/"><img src="_image?href=x">'></iframe>`;
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				resolvedRoutes: [
+					{
+						...imageRoute,
+						pattern: "/first/_image",
+						patternRegex: /^\/first\/_image$/,
+					},
+				],
+				imageEndpoint: "/first/_image",
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				clientDocuments: [{ html, urls: ["/"] }],
+			}),
+		).toEqual([]);
 	});
 
 	it("leaves out a 404 scope URL that a prerendered page serves", () => {
