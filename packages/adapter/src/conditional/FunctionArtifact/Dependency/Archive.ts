@@ -227,10 +227,15 @@ async function verifyTracedFilesArePacked(
 		const path = relative(directory, file);
 		if (!inside(file)) {
 			// The archive cannot supply a file the package loads from outside itself.
+			if (!(parents.get(file) ?? []).some(inside)) continue;
+			const real = await realpath(file).catch(() => file);
 			if (
-				!file.split(sep).includes("node_modules") &&
-				!packageDirectories.some((root) => within(root, file)) &&
-				(parents.get(file) ?? []).some(inside)
+				!packageDirectories.some(
+					(root) =>
+						root === real ||
+						within(root, file) ||
+						within(root, real),
+				)
 			)
 				throw new Error(
 					`The local runtime package at ${directory} loads ${file}, which is outside the package and absent from its npm archive. Move the file into the package or depend on its own package.`,

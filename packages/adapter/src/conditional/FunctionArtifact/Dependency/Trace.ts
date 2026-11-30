@@ -244,18 +244,38 @@ async function installedBindings(
 ): Promise<string[]> {
   const parts = target.split(sep);
   const index = parts.lastIndexOf("node_modules");
-  if (index === -1) return [];
   const scoped = parts[index + 1]?.startsWith("@");
-  const root = parts.slice(0, index + (scoped ? 3 : 2)).join(sep);
+  const root =
+    index === -1 ? undefined : parts.slice(0, index + (scoped ? 3 : 2)).join(sep);
   for (const directory of createRequire(parent).resolve.paths("x") ?? []) {
     const names = await installedNames(directory);
     const matches: string[] = [];
-    for (const name of names)
-      if ((await realpath(join(directory, name)).catch(() => "")) === root)
+    let best = 0;
+    for (const name of names) {
+      const canonical = await realpath(join(directory, name)).catch(() => "");
+      // A workspace link can canonicalize outside node_modules. The nearest
+      // installed package containing that file is the binding to deliver.
+      if (root === undefined) {
+        if (
+          !canonical ||
+          !target.startsWith(canonical + sep) ||
+          canonical.length < best
+        )
+          continue;
+        if (canonical.length > best) {
+          best = canonical.length;
+          matches.length = 0;
+        }
         matches.push(name);
+      } else if (canonical === root) {
+        matches.push(name);
+      }
+    }
     if (matches.length) return matches;
   }
-  return [parts.slice(index + 1, index + (scoped ? 3 : 2)).join("/")];
+  return index === -1
+    ? []
+    : [parts.slice(index + 1, index + (scoped ? 3 : 2)).join("/")];
 }
 
 async function installedNames(directory: string): Promise<string[]> {

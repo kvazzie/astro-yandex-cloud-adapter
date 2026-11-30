@@ -1,6 +1,12 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { basename, dirname, join, posix } from "node:path";
+import {
+	basename,
+	dirname,
+	isAbsolute,
+	join,
+	posix,
+} from "node:path";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 
@@ -363,16 +369,11 @@ async function selectRegistryVersion(
 			appRoot,
 			SELECTION_FIELDS,
 		).then(selectionRows);
-	let viewFailure: Error | undefined;
 	// npm view name@* fails when the configured tag does not exist; the stable
 	// versions read below still give npm's selection.
 	let versions = await read(requirement).catch(
 		(cause: unknown) => {
 			if (requirement !== "*") throw cause;
-			viewFailure =
-				cause instanceof Error
-					? cause
-					: new Error(String(cause));
 			return [];
 		},
 	);
@@ -389,21 +390,19 @@ async function selectRegistryVersion(
 			head && semver.prerelease(head)
 				? `>=0.0.0-0 || ${head}`
 				: ">=0.0.0",
-		).catch(() => undefined);
-		if (stable) {
-			// Tags and manifests come from this read alone, never merged with the first.
-			const tagged = stable.find(
-				(entry) => entry["dist-tags"],
-			)?.["dist-tags"]?.[tag];
-			if (
-				tagged !== undefined &&
-				!stable.some((entry) => entry.version === tagged)
-			)
-				throw new Error(
-					`The npm registry changed while the "install" dependency strategy resolved ${packageName}@*. Run the build again.`,
-				);
-			versions = stable;
-		} else if (viewFailure) throw viewFailure;
+		);
+		// Tags and manifests come from this read alone, never merged with the first.
+		const tagged = stable.find((entry) => entry["dist-tags"])?.[
+			"dist-tags"
+		]?.[tag];
+		if (
+			tagged !== undefined &&
+			!stable.some((entry) => entry.version === tagged)
+		)
+			throw new Error(
+				`The npm registry changed while the "install" dependency strategy resolved ${packageName}@*. Run the build again.`,
+			);
+		versions = stable;
 	}
 	return npmSelection(packageName, requirement, versions, tag);
 }
@@ -422,13 +421,30 @@ function selectionRows(value: unknown): PublishedVersion[] {
 /** Reads npm's configured default tag, which npm install prefers for ranges. */
 async function configuredTag(appRoot?: URL): Promise<string> {
 	try {
+		// Disabling workspace dispatch also disables discovery of its project
+		// prefix. Discover that prefix as npm view does before reading its config.
+		const prefix = (
+			await runNpm(["prefix"], appRoot)
+		).stdout.trim();
+		if (!isAbsolute(prefix))
+			throw new Error("Invalid npm project prefix");
 		const { stdout } = await runNpm(
-			["config", "get", "tag"],
+			[
+				"config",
+				"get",
+				"tag",
+				"--prefix",
+				prefix,
+				"--workspaces=false",
+				"--include-workspace-root",
+			],
 			appRoot,
 		);
 		return stdout.trim() || "latest";
 	} catch {
-		return "latest";
+		throw new Error(
+			'The "install" dependency strategy cannot read the configured npm tag. Check npm configuration and try again.',
+		);
 	}
 }
 

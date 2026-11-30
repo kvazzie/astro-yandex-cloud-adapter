@@ -6,6 +6,7 @@ import {
 	join,
 	relative,
 	isAbsolute,
+	resolve,
 } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -20,6 +21,7 @@ import {
 	isRegistryAlias,
 	normalizeBundleDependencies,
 	parseRegistryRequirement,
+	satisfiesRequirement,
 } from "./Registry.ts";
 
 export interface InstalledSource {
@@ -189,7 +191,9 @@ export async function readInstalledBindingPath(
 export async function readInstallationManagers(
 	appManifestPath: string,
 ): Promise<
-	(installedLocation: string) => "npm" | "pnpm" | undefined
+	(
+		installedLocation: string,
+	) => { directory: string; manager: "npm" | "pnpm" } | undefined
 > {
 	const inherited = new Map<string, "npm" | "pnpm">();
 	for (const modules of createRequire(
@@ -224,9 +228,92 @@ export async function readInstallationManagers(
 				!path.startsWith("..\\") &&
 				!isAbsolute(path)
 			)
-				return manager;
+				return { directory: modules, manager };
 		}
 		return undefined;
+	};
+}
+
+/** Reads the installed pnpm tree's ownership evidence for optional local edges. */
+export async function readPnpmLocalBindings(modules: string) {
+	const metadata = parseYaml(
+		await readFile(join(modules, ".modules.yaml"), "utf8"),
+	) as {
+		nodeLinker?: string;
+		virtualStoreDir?: string;
+		hoistedLocations?: Record<string, string[]>;
+	} | null;
+	const virtualStore = resolve(
+		modules,
+		metadata?.virtualStoreDir ?? ".pnpm",
+	);
+	if (
+		metadata?.nodeLinker === "hoisted" &&
+		metadata.hoistedLocations
+	) {
+		const locators = new Map(
+			Object.entries(metadata.hoistedLocations).flatMap(
+				([locator, locations]) =>
+					locations.map(
+						(location) =>
+							[
+								resolve(dirname(modules), location),
+								locator,
+							] as const,
+					),
+			),
+		);
+		const { snapshots } = parseYaml(
+			await readFile(join(virtualStore, "lock.yaml"), "utf8"),
+		) as {
+			snapshots?: Record<
+				string,
+				{ optionalDependencies?: Record<string, string> }
+			>;
+		};
+		return (
+			owner: string,
+			slot: string,
+			child: InstalledSource,
+		) => {
+			const parent = locators.get(owner);
+			const installed = locators.get(child.location);
+			const reference =
+				parent &&
+				snapshots?.[parent]?.optionalDependencies?.[slot];
+			return Boolean(
+				reference &&
+				installed &&
+				parseRuntimeRequirement(slot, reference).local &&
+				(installed === `${slot}@${reference}` ||
+					installed ===
+						`${child.registryName ?? slot}@${reference}`),
+			);
+		};
+	}
+	const storeModules = (directory: string) => {
+		const parent = dirname(directory);
+		return basename(parent).startsWith("@")
+			? dirname(parent)
+			: parent;
+	};
+	return (
+		owner: string,
+		slot: string,
+		child: InstalledSource,
+	) => {
+		// A private symlink under the owner's virtual store entry records the
+		// installed edge. The shared hoisted folder cannot prove that ownership.
+		const ownerModules = storeModules(owner);
+		const childModules = storeModules(child.directory);
+		return (
+			dirname(dirname(ownerModules)) === virtualStore &&
+			child.location === join(ownerModules, slot) &&
+			dirname(dirname(childModules)) === virtualStore &&
+			/@(?:file\+|git\+|https?\+)/.test(
+				basename(dirname(childModules)),
+			)
+		);
 	};
 }
 
@@ -239,9 +326,17 @@ async function findInstalledManifest(
 		`${name}/package.json`,
 	) ?? []) {
 		const location = join(modules, name);
-		const manifest = await readManifest(
-			join(location, "package.json"),
-		);
+		let manifest: PackageJson | undefined;
+		try {
+			manifest = await readManifest(
+				join(location, "package.json"),
+			);
+		} catch (cause) {
+			// Provenance visits unused packages too. A runtime lookup reports this
+			// binding's error if it actually needs it.
+			if (!requireManifest) return undefined;
+			throw cause;
+		}
 		if (manifest)
 			return {
 				location,
@@ -291,8 +386,8 @@ export async function readInstalledProvenance(
 ): Promise<ReadonlyMap<string, BindingProvenance>> {
 	const applicationDirectory = fileURLToPath(applicationRoot);
 	const bindings = new Map<string, BindingProvenance>();
-	// A local edge that reaches an ancestor's slot may be an omitted optional edge;
-	// the slot owner's registry edge then supplied that installation.
+	// A local edge that reaches an ancestor's slot may be absent. Registry
+	// edges can supply that slot through hoisting as well as by owning it.
 	const registryOwned = new Set<string>();
 	const inheritedLocal = new Set<string>();
 	const visited = new Set<string>();
@@ -408,7 +503,15 @@ export async function readInstalledProvenance(
 					join(directory, "node_modules", name);
 				if (local && !owned) inheritedLocal.add(selected);
 				else if (local) provenance.local = true;
-				else if (owned) registryOwned.add(selected);
+				else if (
+					owned ||
+					(typeof installed.manifest.version === "string" &&
+						satisfiesRequirement(name, requirement, {
+							name: installed.manifest.name,
+							version: installed.manifest.version,
+						}))
+				)
+					registryOwned.add(selected);
 				if (root)
 					provenance.rootRequirements[name] = requirement;
 				bindings.set(selected, provenance);
@@ -568,7 +671,7 @@ export function parseRuntimeRequirement(
 		!isRegistryAlias(value) &&
 		(value.startsWith(".") ||
 			/[\\/:]/.test(value) ||
-			/\.(?:tgz|tar\.gz)$/i.test(value))
+			/\.(?:tgz|tar|tar\.gz)$/i.test(value))
 	)
 		return { name, local: true };
 	return {

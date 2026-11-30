@@ -19,6 +19,7 @@ import {
 	readInstalledSource,
 	readInstalledProvenance,
 	readInstallationManagers,
+	readPnpmLocalBindings,
 	inspectInstalledSource,
 	readInstalledBindingPath,
 	resolvePnpmCatalogs,
@@ -34,6 +35,7 @@ import {
 } from "./Metadata.ts";
 import {
 	isRegistryTag,
+	isRegistryAlias,
 	readRegistryTarball,
 	hasInstallLifecycleScripts,
 	normalizePackageBin,
@@ -86,8 +88,28 @@ export async function resolvePinnedRuntimeDependencies(
 	);
 	const overrideDirectory =
 		overrideOwner?.directory ?? appDirectory;
-	const installationManager =
+	const installedAt =
 		await readInstallationManagers(appManifestPath);
+	const installationManager = (location: string) =>
+		installedAt(location)?.manager;
+	const pnpmBindings = new Map<
+		string,
+		ReturnType<typeof readPnpmLocalBindings>
+	>();
+	const hasPnpmLocalBinding = async (
+		owner: string | undefined,
+		slot: string,
+		child: InstalledSource,
+	): Promise<boolean> => {
+		const installation = installedAt(child.location);
+		if (!owner || installation?.manager !== "pnpm") return false;
+		let lookup = pnpmBindings.get(installation.directory);
+		if (!lookup) {
+			lookup = readPnpmLocalBindings(installation.directory);
+			pnpmBindings.set(installation.directory, lookup);
+		}
+		return (await lookup)(owner, slot, child);
+	};
 	// Prefer the nearest installation's metadata over the manifest's package manager hint.
 	const developmentFirst = (location: string) =>
 		installationManager(location) !== "pnpm";
@@ -120,6 +142,16 @@ export async function resolvePinnedRuntimeDependencies(
 	const activeLockEntry = (location: string) =>
 		lock && installationManager(location) !== "pnpm"
 			? lock.packages?.[lockKey(lock, location)]
+			: undefined;
+	const findActiveLockedChild = (
+		directory: string,
+		name: string,
+	) =>
+		lock &&
+		installationManager(
+			join(directory, "node_modules", name),
+		) !== "pnpm"
+			? findLockedPackage(lock, directory, name)
 			: undefined;
 	const provenance = await readInstalledProvenance(
 		appRoot,
@@ -389,12 +421,8 @@ export async function resolvePinnedRuntimeDependencies(
 						source.overrides ?? overrides
 					).forDependency(name, range);
 					let locked =
-						!source.directory && source.lockLocation && lock
-							? findLockedPackage(
-									lock,
-									source.lockLocation,
-									name,
-								)
+						!source.directory && source.lockLocation
+							? findActiveLockedChild(source.lockLocation, name)
 							: undefined;
 					const bundleMember =
 						!peer && metadata.bundleDependencies?.includes(name);
@@ -444,9 +472,11 @@ export async function resolvePinnedRuntimeDependencies(
 						!inBundle &&
 						installed !== undefined &&
 						(await inPublishedShrinkwrap(installed.directory));
+					const edgeSpec =
+						inBundle || shrinkwrapped ? range : override.spec;
 					const requirement = parseRuntimeRequirement(
 						name,
-						inBundle || shrinkwrapped ? range : override.spec,
+						edgeSpec,
 					);
 					const compatible = (candidate: {
 						version: string;
@@ -459,10 +489,16 @@ export async function resolvePinnedRuntimeDependencies(
 								candidate.version,
 								requirement.requirement,
 							)) &&
-						(requirement.name === name ||
+						((!isRegistryAlias(edgeSpec) &&
+							requirement.name === name) ||
 							(candidate.registryName ?? name) ===
 								requirement.name);
-					if (installed && source.directory && !inBundle)
+					if (
+						installed &&
+						source.directory &&
+						!inBundle &&
+						!requirement.local
+					)
 						installed = await findInstalledPackage(
 							childBase,
 							name,
@@ -471,25 +507,56 @@ export async function resolvePinnedRuntimeDependencies(
 						);
 
 					if (!inBundle && requirement.local) {
+						const specBase = override.useOverrideBase
+							? overrideDirectory
+							: (source.directory ??
+								localDependencyBase(lock, source, packageName));
+						if (optional) {
+							const candidate =
+								installed ??
+								(await inspectInstalledSource(
+									childBase,
+									name,
+									edgeSpec,
+									provenance,
+									appRoot,
+								));
+							if (!candidate?.version) continue;
+							const installedSource = {
+								...candidate,
+								version: candidate.version,
+							};
+							if (
+								!(await matchesOptionalLocalRequest(
+									activeLockEntry(candidate.location)
+										? lock
+										: undefined,
+									specBase,
+									name,
+									edgeSpec,
+									installedSource,
+								)) &&
+								!(await hasPnpmLocalBinding(
+									source.directory,
+									name,
+									installedSource,
+								))
+							)
+								continue;
+						}
 						const selected = await findInstalledPackage(
 							childBase,
 							name,
-							override.spec,
+							edgeSpec,
 						);
 						if (
 							!source.directory &&
 							selected &&
 							!(await ownsLockOnlyLocalChild(
 								lock,
-								override.useOverrideBase
-									? overrideDirectory
-									: localDependencyBase(
-											lock,
-											source,
-											packageName,
-										),
+								specBase,
 								name,
-								override.spec,
+								edgeSpec,
 								selected,
 							))
 						)
@@ -545,15 +612,12 @@ export async function resolvePinnedRuntimeDependencies(
 							(source.directory && !optional)
 						)
 							throw unresolved(name, packageName, range, peer);
-						locked = lock
-							? findLockedPackage(
-									lock,
-									source.directory ??
-										source.lockLocation ??
-										appDirectory,
-									name,
-								)
-							: undefined;
+						locked = findActiveLockedChild(
+							source.directory ??
+								source.lockLocation ??
+								appDirectory,
+							name,
+						);
 						if (
 							locked &&
 							!compatible({
@@ -1322,6 +1386,37 @@ async function ownsLockOnlyLocalChild(
 	return (
 		!/^(file|link|workspace):/.test(requirement) &&
 		entry.resolved === requirement
+	);
+}
+
+/** An optional local request can be absent even if Node finds a hoisted package in its slot. */
+async function matchesOptionalLocalRequest(
+	lock: LocalLock | undefined,
+	specBase: string | undefined,
+	name: string,
+	spec: string,
+	installed: InstalledSource,
+): Promise<boolean> {
+	if (lock)
+		return ownsLockOnlyLocalChild(
+			lock,
+			specBase,
+			name,
+			spec,
+			installed,
+		);
+	const request =
+		specBase && localRequestPath(name, spec, specBase);
+	if (request && request.type === "directory")
+		return (
+			(await existingRealPath(request.path)) ===
+			installed.directory
+		);
+	// A nested installation belongs to the package declaring the edge. Without
+	// a lock or matching local path, an ancestor's slot is not ownership evidence.
+	return (
+		specBase !== undefined &&
+		installed.location === join(specBase, "node_modules", name)
 	);
 }
 

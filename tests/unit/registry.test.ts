@@ -42,7 +42,9 @@ function metadata(value: unknown, tag = "latest") {
 		Promise.resolve({
 			stdout: args.includes("config")
 				? `${tag}\n`
-				: JSON.stringify(value),
+				: args.includes("prefix")
+					? process.cwd() + "\n"
+					: JSON.stringify(value),
 			stderr: "",
 		}),
 	);
@@ -56,6 +58,8 @@ function views(
 	command.mockImplementation((_file: string, args: string[]) => {
 		if (args.includes("config"))
 			return Promise.resolve({ stdout: `${tag}\n`, stderr: "" });
+		if (args.includes("prefix"))
+			return Promise.resolve({ stdout: process.cwd() + "\n" });
 		const spec = args[args.indexOf("--") + 1]!;
 		const request = spec.slice(spec.lastIndexOf("@") + 1);
 		const exact = Object.values(byRequest)
@@ -327,6 +331,91 @@ describe("install registry metadata", () => {
 		});
 	});
 
+	it("does not choose a deprecated wildcard tag if the other candidates cannot be read", async () => {
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args.includes("config"))
+					return Promise.resolve({ stdout: "latest\n" });
+				if (args.includes("prefix"))
+					return Promise.resolve({
+						stdout: process.cwd() + "\n",
+					});
+				if (args.includes("child@>=0.0.0"))
+					return Promise.reject(
+						new Error("private npm diagnostics"),
+					);
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version: "2.0.0",
+						deprecated: "use 1.0.0",
+						"dist-tags": { latest: "2.0.0" },
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).rejects.toThrow(
+			'cannot resolve the runtime package "child@>=0.0.0" from the configured npm registry',
+		);
+		expect(
+			command.mock.calls.some(
+				([, args]) =>
+					Array.isArray(args) && args.includes("child@2.0.0"),
+			),
+		).toBe(false);
+	});
+
+	it("reads the configured tag in a workspace member without npm workspace dispatch", async () => {
+		const workspace = pathToFileURL("/workspace/packages/app/");
+		const workspaceRoot = "/workspace";
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "prefix")
+					return Promise.resolve({
+						stdout: workspaceRoot + "\n",
+					});
+				if (args.includes("config"))
+					return args.includes("--workspaces=false") &&
+						args.includes("--include-workspace-root")
+						? Promise.resolve({
+								stdout: args.includes(workspaceRoot)
+									? "next\n"
+									: "latest\n",
+							})
+						: Promise.reject(new Error("ENOWORKSPACES"));
+				const rows = [
+					{
+						version: "1.0.0",
+						"dist-tags": { latest: "1.0.0", next: "1.1.0" },
+					},
+					{ version: "1.1.0" },
+				];
+				const specifier = args[args.indexOf("--") + 1];
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						specifier === "child@^1"
+							? rows
+							: rows.find(
+									({ version }) =>
+										`child@${version}` === specifier,
+								),
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "^1", workspace),
+		).resolves.toMatchObject({
+			version: "1.1.0",
+		});
+		expect(command).toHaveBeenCalledWith(
+			expect.any(String),
+			expect.arrayContaining(["config", "get", "tag"]),
+			expect.objectContaining({ cwd: workspace }),
+		);
+	});
+
 	it("keeps npm's configured tag when selecting *", async () => {
 		const tags = { latest: "1.0.0", next: "2.0.0-beta.1" };
 		views(
@@ -412,6 +501,10 @@ describe("install registry metadata", () => {
 					return Promise.resolve({
 						stdout: "next\n",
 						stderr: "",
+					});
+				if (args.includes("prefix"))
+					return Promise.resolve({
+						stdout: process.cwd() + "\n",
 					});
 				// npm view child@* fails when the configured tag is missing.
 				if (args.includes("child@*"))
