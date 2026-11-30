@@ -498,6 +498,31 @@ describe("completed-build route requirements", () => {
 			required: false,
 		},
 		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri https://bücher.example">
+				<base href="/"><img src="_image?href=x">`,
+			url: "/docs/page/",
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri">
+				<base href="/"><img src="_image?href=x">`,
+			url: "/docs/page/",
+			required: false,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri 'self'">
+				<base href="https://app.example/"><img src="_image?href=x">`,
+			url: "/docs/page/",
+			required: false,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri 'self'">
+				<base href="https://app.example/"><img src="_image?href=x">`,
+			url: "/docs/page/",
+			site: "https://app.example/",
+			required: true,
+		},
+		{
 			html: `<meta http-equiv="Content-Security-Policy" content="base-uri http://app.example:80">
 				<base href="/"><img src="_image?href=x">`,
 			url: "/docs/page/",
@@ -2037,6 +2062,26 @@ describe("completed-build route requirements", () => {
 			true,
 		);
 	});
+
+	it("keeps a base that CSP permits on every descendant of a recursive 404 scope", () => {
+		const html = `<meta http-equiv="Content-Security-Policy" content="base-uri https://app.example/docs/">
+			<base href="assets/"><img src="_image?href=x">`;
+		expect(requiresImageAt(html, ["/docs/404/"], "/docs")).toBe(
+			false,
+		);
+	});
+
+	it("bounds unresolved CSP branches without losing image evidence", () => {
+		let html = '<img src="../_image?href=x">';
+		for (let index = 0; index < 16; index++)
+			html = `<base href="d${index}/"><iframe srcdoc="${html.replaceAll("&", "&amp;").replaceAll('"', "&quot;")}"></iframe>`;
+		html =
+			'<meta http-equiv="Content-Security-Policy" content="base-uri https://app.example/docs/_/">' +
+			html;
+		expect(requiresImageAt(html, ["/docs/404/"], "/docs")).toBe(
+			true,
+		);
+	}, 3_000);
 
 	it("uses one deployment origin for inherited CSP decisions", () => {
 		const html = `<meta http-equiv="Content-Security-Policy" content="base-uri https://app.example">

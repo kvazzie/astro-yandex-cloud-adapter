@@ -1031,6 +1031,8 @@ function parseReferences(
 						.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "")
 						.split(htmlWhitespace);
 					if (name?.toLowerCase() !== "base-uri") continue;
+					if (!/^[\t\n\f\r\x20-\x7e]*$/.test(directive))
+						continue;
 					// The first declaration of a directive in each policy wins.
 					basePolicies.push(sources);
 					break;
@@ -1108,6 +1110,12 @@ function parseReferences(
 const cspHostSource =
 	/^(?:([a-z][a-z\d+.-]*:)\/\/)?(\*|(?:\*\.)?[a-z\d.-]+)(?::(\*|\d+))?(\/[^?#]*)?$/i;
 
+// Decode each segment without turning a percent-encoded slash into a separator.
+const decodeCspSegment = (value: string) =>
+	value.replace(/%([\da-f]{2})/gi, (_, hex: string) =>
+		String.fromCharCode(Number.parseInt(hex, 16)),
+	);
+
 function matchesBaseSource(
 	source: string,
 	url: URL,
@@ -1181,12 +1189,6 @@ function matchesBaseSource(
 	)
 		return false;
 	if (ignorePath || !path || path === "/") return true;
-	// CSP percent-decodes each segment independently, leaving encoded
-	// separators within the segment in which they occur.
-	const decodeSegment = (value: string) =>
-		value.replace(/%([\da-f]{2})/gi, (_, hex: string) =>
-			String.fromCharCode(Number.parseInt(hex, 16)),
-		);
 	const actual = url.pathname.split("/");
 	const expected = path.split("/");
 	const prefix = path.endsWith("/");
@@ -1197,7 +1199,8 @@ function matchesBaseSource(
 			: actual.length === expected.length) &&
 		expected.every(
 			(part, index) =>
-				decodeSegment(part) === decodeSegment(actual[index]!),
+				decodeCspSegment(part) ===
+				decodeCspSegment(actual[index]!),
 		)
 	);
 }
@@ -1207,14 +1210,14 @@ function basePolicyDecision(
 	policy: BasePolicy,
 	url: URL,
 	origin: URL,
-	pathVaries: boolean,
+	fixedSegments: number | undefined,
 	allowPortUpgrade: boolean,
 ): boolean | undefined {
 	let possible = false;
 	for (const source of policy) {
 		const sourcePath = cspHostSource.exec(source)?.[4];
 		if (
-			pathVaries &&
+			fixedSegments !== undefined &&
 			sourcePath &&
 			sourcePath !== "/" &&
 			matchesBaseSource(
@@ -1224,9 +1227,26 @@ function basePolicyDecision(
 				true,
 				allowPortUpgrade,
 			)
-		)
+		) {
+			const expected = sourcePath.slice(1).split("/");
+			const isPrefix = sourcePath.endsWith("/");
+			if (isPrefix) expected.pop();
+			const fixed = url.pathname
+				.split("/")
+				.slice(1, fixedSegments + 1);
+			if (
+				expected.some(
+					(part, index) =>
+						index < fixed.length &&
+						decodeCspSegment(part) !==
+							decodeCspSegment(fixed[index]!),
+				)
+			)
+				continue;
+			if (isPrefix && expected.length <= fixed.length)
+				return true;
 			possible = true;
-		else if (
+		} else if (
 			matchesBaseSource(
 				source,
 				url,
@@ -1317,7 +1337,7 @@ function* documentBases(
 	origin: string,
 	document: ClientDocument,
 	originKnown: boolean,
-): Iterable<string> {
+): Iterable<string | undefined> {
 	if (!hrefs.length) {
 		for (const url of urls) yield `${origin}${url}`;
 		return;
@@ -1340,7 +1360,7 @@ function* documentBases(
 		? [false, true]
 		: [false];
 	for (const url of urls) {
-		const results = new Set<string>();
+		const results = new Set<string | undefined>();
 		for (const policyOrigin of origins)
 			for (const allowPortUpgrade of portModes)
 				for (const resolved of resolveDocumentBases(
@@ -1348,7 +1368,11 @@ function* documentBases(
 					hrefs,
 					appOrigin,
 					policyOrigin,
-					direct !== undefined && !direct.has(url),
+					direct !== undefined && !direct.has(url)
+						? document.fallbackScope === "/"
+							? 0
+							: document.fallbackScope!.split("/").length - 1
+						: undefined,
 					allowPortUpgrade,
 				))
 					results.add(resolved);
@@ -1356,22 +1380,65 @@ function* documentBases(
 	}
 }
 
+/** Counts the segments shared by every pathname represented by a 404 sample. */
+function resolvedPathPrefix(
+	base: string,
+	href: string,
+	next: URL,
+	fixedSegments: number | undefined,
+): number | undefined {
+	if (fixedSegments === undefined) return undefined;
+	const alternate = new URL(base);
+	if (pathIndependent(href, alternate.protocol))
+		return undefined;
+	const parts = alternate.pathname.split("/");
+	for (
+		let index = fixedSegments + 1;
+		index < parts.length;
+		index++
+	)
+		if (parts[index])
+			parts[index] = parts[index] === "~" ? "~other~" : "~";
+	alternate.pathname = parts.join("/");
+	const other = new URL(href, alternate);
+	if (next.pathname === other.pathname) return undefined;
+	const actual = next.pathname.slice(1).split("/");
+	const varied = other.pathname.slice(1).split("/");
+	let count = 0;
+	while (
+		count < actual.length &&
+		actual[count] === varied[count]
+	)
+		count++;
+	return count;
+}
+
+// Bound unresolved base-chain exploration on hypothetical 404 URLs.
+const maxBaseCandidates = 256;
+
 function resolveDocumentBases(
 	url: string,
 	hrefs: readonly DocumentBase[],
 	appOrigin: URL,
 	policyOrigin: URL,
-	pathVaries: boolean,
+	fixedSegments: number | undefined,
 	allowPortUpgrade: boolean,
-): Iterable<string> {
+): Iterable<string | undefined> {
 	let bases = new Map([
-		[`${appOrigin.origin}${url}`, pathVaries],
+		[`${appOrigin.origin}${url}`, fixedSegments],
 	]);
 	for (const { href, policies } of hrefs) {
-		const updated = new Map<string, boolean>();
-		const keep = (base: string, varies: boolean) =>
-			updated.set(base, varies || updated.get(base) === true);
-		for (const [base, varies] of bases) {
+		const updated = new Map<string, number | undefined>();
+		const keep = (base: string, fixed: number | undefined) => {
+			const existing = updated.get(base);
+			updated.set(
+				base,
+				existing === undefined
+					? fixed
+					: Math.min(existing, fixed ?? existing),
+			);
+		};
+		for (const [base, fixed] of bases) {
 			const next = URL.canParse(href, base)
 				? new URL(href, base)
 				: undefined;
@@ -1381,11 +1448,15 @@ function resolveDocumentBases(
 				next.protocol === "data:" ||
 				next.protocol === "javascript:"
 			) {
-				keep(base, varies);
+				keep(base, fixed);
 				continue;
 			}
-			const nextVaries =
-				varies && !pathIndependent(href, new URL(base).protocol);
+			const nextFixed = resolvedPathPrefix(
+				base,
+				href,
+				next,
+				fixed,
+			);
 			let allowed = true;
 			let blocked = false;
 			let policyTarget = next;
@@ -1401,15 +1472,16 @@ function resolveDocumentBases(
 					policy,
 					policyTarget,
 					policyOrigin,
-					nextVaries,
+					nextFixed,
 					allowPortUpgrade,
 				);
 				allowed &&= result !== false;
 				blocked ||= result !== true;
 			}
 			// Preserve both branches while a policy decision is indeterminate.
-			if (allowed) keep(next.href, nextVaries);
-			if (blocked) keep(base, varies);
+			if (allowed) keep(next.href, nextFixed);
+			if (blocked) keep(base, fixed);
+			if (updated.size > maxBaseCandidates) return [undefined];
 		}
 		bases = updated;
 	}
@@ -1722,9 +1794,18 @@ function requestsEndpoint(
 					document,
 					Boolean(site),
 				)) {
-					const resolved = URL.canParse(reference, base)
-						? new URL(reference, base)
+					const fallbackBase = base ?? origin;
+					const resolved = URL.canParse(reference, fallbackBase)
+						? new URL(reference, fallbackBase)
 						: undefined;
+					if (
+						base === undefined &&
+						resolved &&
+						!pathIndependent(reference, resolved.protocol) &&
+						(resolved.search !== "" ||
+							/^[#?]|^$/.test(urlInput(reference)))
+					)
+						return true;
 					if (
 						resolved?.origin === origin &&
 						resolved.search !== "" &&
@@ -1774,9 +1855,16 @@ function requestsServerIsland(
 					document,
 					Boolean(site),
 				)) {
-					const resolved = URL.canParse(target, documentBase)
-						? new URL(target, documentBase)
+					const fallbackBase = documentBase ?? origin;
+					const resolved = URL.canParse(target, fallbackBase)
+						? new URL(target, fallbackBase)
 						: undefined;
+					if (
+						documentBase === undefined &&
+						resolved &&
+						!pathIndependent(target, resolved.protocol)
+					)
+						return true;
 					if (
 						resolved?.origin === origin &&
 						resolved.pathname.startsWith(prefix) &&
