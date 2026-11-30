@@ -57,6 +57,11 @@ export interface ClientDocument {
 	html: string;
 	/** For a recursive 404 page, the scope below which it answers every missing URL. */
 	fallbackScope?: string;
+	/** Exact 404 URLs that each conditional route would replace if enabled. */
+	conditionalAliases?: ReadonlyMap<
+		IntegrationResolvedRoute,
+		ReadonlySet<string>
+	>;
 }
 
 interface RouteEvidence {
@@ -548,7 +553,15 @@ export function clientDocuments(
 			documents = visible;
 		}
 	}
-	return documents;
+	if (!internalAliases.size) return documents;
+	const aliases = new Set<string>();
+	for (const urls of internalAliases.values())
+		for (const url of urls) aliases.add(url);
+	return documents.map((document) =>
+		document.urls.some((url) => aliases.has(url))
+			? { ...document, conditionalAliases: internalAliases }
+			: document,
+	);
 }
 
 interface BasePolicy {
@@ -1140,6 +1153,20 @@ function parseReferences(
 const cspHostSource =
 	/^(?:([a-z][a-z\d+.-]*:)\/\/)?(\*|(?:\*\.)?[a-z\d.-]+)(?::(\*|\d+))?(\/[^?#]*)?$/i;
 
+function parseCspHostSource(
+	source: string,
+	chromium: boolean,
+): RegExpExecArray | null {
+	const exact = cspHostSource.exec(source);
+	if (exact || !chromium) return exact;
+	// Chromium drops query and fragment text only after it has parsed a host
+	// source with a path.
+	const hostWithPath = cspHostSource.exec(
+		source.split(/[?#]/, 1)[0]!,
+	);
+	return hostWithPath?.[4] ? hostWithPath : null;
+}
+
 // Decode each segment without turning a percent-encoded slash into a separator.
 const decodeCspSegment = (value: string) =>
 	value.replace(/%([\da-f]{2})/gi, (_, hex: string) =>
@@ -1182,7 +1209,7 @@ function matchesBaseSource(
 			url.protocol === "https:");
 	if (/^[a-z][a-z\d+.-]*:$/.test(keyword))
 		return matchesScheme(keyword);
-	const hostSource = cspHostSource.exec(source);
+	const hostSource = parseCspHostSource(source, chromium);
 	if (!hostSource) return false;
 	const [, scheme, host, port, path] = hostSource;
 	const hostname = host!.toLowerCase();
@@ -1262,7 +1289,7 @@ function basePolicyDecision(
 ): boolean | undefined {
 	let possible = false;
 	for (const source of policy.sources) {
-		const sourcePath = cspHostSource.exec(source)?.[4];
+		const sourcePath = parseCspHostSource(source, chromium)?.[4];
 		if (
 			fixedSegments !== undefined &&
 			sourcePath &&
@@ -1329,7 +1356,7 @@ function policyOrigins(
 		}
 		for (const { sources } of policies)
 			for (const source of sources) {
-				const host = cspHostSource.exec(source);
+				const host = parseCspHostSource(source, true);
 				if (!host) continue;
 				const hostname = host[2]!.toLowerCase();
 				if (hostname.startsWith("*."))
@@ -1417,13 +1444,14 @@ function* documentBases(
 			engine !== undefined ||
 			sources.some((source) => {
 				if (/^wss?:$/i.test(source)) return true;
-				const host = cspHostSource.exec(source);
+				const host = parseCspHostSource(source, true);
 				if (!host) return false;
 				const scheme = host[1]?.toLowerCase();
 				return (
 					scheme === "http:" ||
 					scheme === "ws:" ||
 					scheme === "wss:" ||
+					/[?#]/.test(source) ||
 					(Boolean(host[4]) &&
 						(hasEncodedSlash || /%2f/i.test(host[4]!))) ||
 					(scheme === undefined &&
@@ -1859,6 +1887,48 @@ function servedUrls(
 	return [...urls];
 }
 
+function referenceBaseUrls(
+	document: ClientDocument,
+	hrefs: readonly DocumentBase[],
+	origin: string,
+	originKnown: boolean,
+) {
+	if (document.fallbackScope === undefined) {
+		let bases: (string | undefined)[] | undefined;
+		return () =>
+			(bases ??= [
+				...documentBases(
+					document.urls,
+					hrefs,
+					origin,
+					document,
+					originKnown,
+				),
+			]);
+	}
+	// The path and climb of each reference determine the recursive 404 samples.
+	return (reference: string, endpoints: readonly string[]) =>
+		documentBases(
+			[
+				...new Set(
+					endpoints.flatMap((endpoint) =>
+						servedUrls(
+							document,
+							reference,
+							hrefs,
+							origin,
+							endpoint,
+						),
+					),
+				),
+			],
+			hrefs,
+			origin,
+			document,
+			originKnown,
+		);
+}
+
 /**
  * Matches a request to the application's endpoint in a URL attribute, a
  * `srcset` candidate or CSS url(), not in text, a comment or a URL on another
@@ -1866,6 +1936,8 @@ function servedUrls(
  * browser resolves it, and a request has a query. Without `site`, the
  * application's origin is unknown, so every absolute or protocol-relative URL
  * counts as another origin: an absolute same-origin request needs `site`.
+ * This also applies to absolute base URLs. CSP samples do not identify the
+ * application's actual deployment host.
  * Astro's `<Image>` and `getImage()` emit root-relative endpoint URLs.
  */
 function requestsEndpoint(
@@ -1877,27 +1949,15 @@ function requestsEndpoint(
 ): boolean {
 	const origin = site ? new URL(site).origin : unknownOrigin;
 	for (const document of documents) {
-		for (const references of documentReferences(document))
+		for (const references of documentReferences(document)) {
+			const basesFor = referenceBaseUrls(
+				document,
+				references.bases,
+				origin,
+				Boolean(site),
+			);
 			for (const reference of references.urls)
-				for (const base of documentBases(
-					[
-						...new Set(
-							endpoints.flatMap((endpoint) =>
-								servedUrls(
-									document,
-									reference,
-									references.bases,
-									origin,
-									endpoint,
-								),
-							),
-						),
-					],
-					references.bases,
-					origin,
-					document,
-					Boolean(site),
-				)) {
+				for (const base of basesFor(reference, endpoints)) {
 					const fallbackBase = base ?? origin;
 					const resolved = URL.canParse(reference, fallbackBase)
 						? new URL(reference, fallbackBase)
@@ -1925,6 +1985,7 @@ function requestsEndpoint(
 					)
 						return true;
 				}
+		}
 	}
 	return false;
 }
@@ -1944,24 +2005,17 @@ function requestsServerIsland(
 		routePattern ?? /^\/_server-islands\/([^/]+?)\/?$/;
 	const origin = site ? new URL(site).origin : unknownOrigin;
 	const prefix = withBase(base, "/_server-islands/");
+	const endpoints = [withBase(base, "/_server-islands")];
 	for (const document of documents) {
-		for (const references of documentReferences(document))
+		for (const references of documentReferences(document)) {
+			const basesFor = referenceBaseUrls(
+				document,
+				references.bases,
+				origin,
+				Boolean(site),
+			);
 			for (const target of references.requests)
-				for (const documentBase of documentBases(
-					// A recursive 404 document can also be served inside the island
-					// directory, where `../Card` reaches an island.
-					servedUrls(
-						document,
-						target,
-						references.bases,
-						origin,
-						withBase(base, "/_server-islands"),
-					),
-					references.bases,
-					origin,
-					document,
-					Boolean(site),
-				)) {
+				for (const documentBase of basesFor(target, endpoints)) {
 					const fallbackBase = documentBase ?? origin;
 					const resolved = URL.canParse(target, fallbackBase)
 						? new URL(target, fallbackBase)
@@ -1982,6 +2036,7 @@ function requestsServerIsland(
 					)
 						return true;
 				}
+		}
 	}
 	return false;
 }
@@ -2000,11 +2055,27 @@ function isActiveInternalRoute(
 	route: IntegrationResolvedRoute,
 	evidence: RequirementEvidence,
 ): boolean {
-	const { clientDocuments, imageEndpoint } = evidence;
+	const { imageEndpoint } = evidence;
 	if (route.origin !== "internal") return true;
 	// Astro 7.1.6 registers these exact patterns; a configured image endpoint
 	// such as `/_server-islands/media/resize` is a different route.
 	if (route.pattern === "/_actions/[...path]") return true;
+	// A 404 alias can still serve its document when the route is inactive,
+	// but its HTML is not evidence for the endpoint that would take that URL.
+	const clientDocuments = evidence.clientDocuments.map(
+		(document) => {
+			const aliases = document.conditionalAliases?.get(route);
+			return aliases &&
+				document.urls.some((url) => aliases.has(url))
+				? {
+						...document,
+						urls: document.urls.filter(
+							(url) => !aliases.has(url),
+						),
+					}
+				: document;
+		},
+	);
 	if (route.pattern === "/_server-islands/[name]")
 		return (
 			evidence.hasServerIslands ||

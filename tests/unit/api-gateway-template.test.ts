@@ -1214,6 +1214,103 @@ describe("completed-build route requirements", () => {
 		}).includes(imageRoute);
 	};
 
+	it.each([false, true])(
+		"requires independent evidence for an image route replacing 404 aliases (%s)",
+		(independentEvidence) => {
+			const evidence = scanInput({
+				pattern: "/resize/404",
+				file: "resize/404/index.html",
+				pathname: "resize/404/",
+				html:
+					'<img src="?href=%2Flogo.png&w=120&q=80&f=webp">' +
+					(independentEvidence
+						? '<img src="/resize?href=%2Flogo.png&w=120&q=80&f=webp">'
+						: ""),
+				recursive404: true,
+				trailingSlash: "ignore",
+			});
+			const plan = reconcileRoutes({
+				...evidence,
+				imageEndpoint: "/resize",
+				resolvedRoutes: [
+					evidence.resolvedRoutes[0]!,
+					{
+						...imageRoute,
+						pattern: "/resize",
+						patternRegex: /^\/resize\/?$/,
+					},
+				],
+			});
+			const routes = manifestRoutes(plan, true);
+			const manifest = defineDeploymentManifest({
+				schemaVersion: 1,
+				adapter: { version: "0.1.0-beta.0" },
+				target: Targets.ObjectStorageCloudFunctionsTarget,
+				modifiers: { apiGateway: true, recursive404: true },
+				gatewayTemplate: { path: "api-gateway.yaml" },
+				base: "/",
+				artifacts: {
+					client: { id: "client:primary", path: "client" },
+					functions: [
+						{
+							id: "function:shared",
+							path: "function",
+							runtime: "nodejs22",
+							entrypoint: "index.handler",
+						},
+					],
+				},
+				routes,
+			});
+			const { paths } = generateApiGatewaySpecificationTemplate(
+				manifest,
+				plan,
+			);
+			for (const alias of ["/resize", "/resize/"])
+				expect(
+					paths[alias]?.["x-yc-apigateway-any-method"]?.[
+						"x-yc-apigateway-integration"
+					],
+				).toMatchObject(
+					independentEvidence
+						? { type: "cloud_functions" }
+						: {
+								type: "object_storage",
+								object: "resize/404/index.html",
+							},
+				);
+			expect(routes.onDemand).toHaveLength(
+				independentEvidence ? 1 : 0,
+			);
+		},
+	);
+
+	it("recognizes the path portion of a Chromium CSP source with a query", () => {
+		expect(
+			requiredOnDemandRoutes({
+				base: "/",
+				site: "https://app.example/",
+				resolvedRoutes: [
+					{
+						...imageRoute,
+						pattern: "/assets/_image",
+						patternRegex: /^\/assets\/_image$/,
+					},
+				],
+				imageEndpoint: "/assets/_image",
+				hasServerIslands: false,
+				hasRuntimeImages: false,
+				clientDocuments: [
+					{
+						urls: ["/docs/page/"],
+						html: `<meta http-equiv="Content-Security-Policy"
+				content="base-uri https://app.example/assets/?v=1"><base href="/assets/"><img src="_image?href=x">`,
+					},
+				],
+			}),
+		).toHaveLength(1);
+	});
+
 	it.each([true, false])(
 		"scans an island-shaped 404 alias only when the island route is inactive (%s)",
 		(hasServerIslands) => {
