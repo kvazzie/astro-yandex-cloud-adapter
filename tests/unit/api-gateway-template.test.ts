@@ -4719,3 +4719,92 @@ describe("full review 6104919133 regressions", () => {
 		).toEqual([islandRoute]);
 	});
 });
+
+describe("full review 6104919133 design decisions", () => {
+	it("lets an on-demand catch-all keep every URL below it, ahead of a nested recursive 404 scope", () => {
+		const clientId = "client:primary" as Extract<
+			RoutePlan["routes"][number],
+			{ kind: "prerendered" }
+		>["paths"][number]["artifactId"];
+		const notFound = {
+			url: "/blog/news/404/",
+			objectKey: "blog/news/404/index.html",
+			artifactId: clientId,
+		};
+		const manifest = defineDeploymentManifest({
+			schemaVersion: 1,
+			adapter: { version: "0.1.0-beta.0" },
+			target: Targets.ObjectStorageCloudFunctionsTarget,
+			modifiers: { apiGateway: true, recursive404: true },
+			gatewayTemplate: { path: "api-gateway.yaml" },
+			base: "/",
+			artifacts: {
+				client: { id: "client:primary", path: "client" },
+				functions: [
+					{
+						id: "function:shared",
+						path: "function",
+						runtime: "nodejs22",
+						entrypoint: "index.handler",
+					},
+				],
+			},
+			routes: {
+				prerendered: [{ kind: "page", ...notFound }],
+				onDemand: [
+					{
+						kind: "page",
+						pattern: "/blog/[...slug]",
+						artifactId: "function:shared",
+					},
+				],
+				notFound: [{ scope: "/blog/news", ...notFound }],
+			},
+		});
+		const template = generateApiGatewaySpecificationTemplate(
+			manifest,
+			{
+				base: "/",
+				trailingSlash: "always",
+				routes: [
+					{
+						kind: "prerendered",
+						routeKind: "page",
+						pattern: "/blog/news/404",
+						priority: 0,
+						patternRegex: "^\\/blog\\/news\\/404\\/$",
+						paths: [notFound],
+					},
+					{
+						kind: "on-demand",
+						routeKind: "page",
+						pattern: "/blog/[...slug]",
+						priority: 1,
+						patternRegex: "^\\/blog(?:\\/(.*?))?\\/$",
+						origin: "project",
+						artifactId: "function:shared" as Extract<
+							RoutePlan["routes"][number],
+							{ kind: "on-demand" }
+						>["artifactId"],
+					},
+				],
+			},
+		);
+		// The Gateway cannot tell which URLs the function serves, so the catch-all
+		// keeps its whole subtree, `/blog/news/missing.xml` included: Astro answers
+		// it with its own 404 (it neither matches it nor redirects an extension
+		// path under "always"). Yandex ranks greedy paths by length, so the padded
+		// function path outranks the nested fallback.
+		const paths = Object.keys(template.paths);
+		const fallback = paths.find((path) =>
+			path.startsWith("/blog/news/{"),
+		);
+		const catchAll = paths.find(
+			(path) =>
+				path.startsWith("/blog/{slug") && path.endsWith("+}"),
+		);
+		expect(fallback).toBeDefined();
+		expect(catchAll).toBeDefined();
+		expect(catchAll!.length).toBeGreaterThan(fallback!.length);
+	});
+});
