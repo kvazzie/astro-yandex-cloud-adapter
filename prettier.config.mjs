@@ -51,7 +51,6 @@ export default {
         "packages/adapter/src/conditional/Scope404/index.ts",
         "packages/adapter/src/mandatory/ArtifactGeneration/.sizeReport.ts",
         "packages/adapter/src/mandatory/ArtifactGeneration/Errors.ts",
-        "packages/adapter/src/mandatory/ArtifactGeneration/RouteRequirements/Errors.ts",
         "packages/adapter/src/mandatory/ArtifactGeneration/RouteRequirements/index.ts",
         "packages/adapter/src/mandatory/ArtifactGeneration/RuntimeImageRoutes.ts",
         "packages/adapter/src/mandatory/ArtifactGeneration/index.ts",
