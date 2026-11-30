@@ -264,6 +264,7 @@ function pageUrl(pathname: string): string {
 
 // Without `site`, a reserved origin stands in for the application's origin.
 const unknownOrigin = "https://application.invalid";
+const unknownHttpOrigin = "http://application.invalid";
 
 /** Percent-encodes spaces and C0 controls, which the URL parser strips or drops. */
 function encodeControls(path: string): string {
@@ -550,7 +551,25 @@ export function clientDocuments(
 	return documents;
 }
 
-type BasePolicy = readonly string[];
+interface BasePolicy {
+	sources: readonly string[];
+	engine?: "standard" | "chromium";
+}
+
+function baseUriSources(content: string): string[] | undefined {
+	for (const directive of content.split(";")) {
+		const [name, ...sources] = directive
+			.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "")
+			.split(htmlWhitespace);
+		// The first valid declaration in a policy wins.
+		if (
+			name?.toLowerCase() === "base-uri" &&
+			/^[\t\n\f\r\x20-\x7e]*$/.test(directive)
+		)
+			return sources;
+	}
+	return undefined;
+}
 
 interface DocumentBase {
 	href: string;
@@ -1024,19 +1043,22 @@ function parseReferences(
 				attribute(node, "http-equiv")?.toLowerCase() ===
 					"content-security-policy"
 			) {
-				for (const directive of (
-					attribute(node, "content") ?? ""
-				).split(";")) {
-					const [name, ...sources] = directive
-						.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "")
-						.split(htmlWhitespace);
-					if (name?.toLowerCase() !== "base-uri") continue;
-					if (!/^[\t\n\f\r\x20-\x7e]*$/.test(directive))
-						continue;
-					// The first declaration of a directive in each policy wins.
-					basePolicies.push(sources);
-					break;
-				}
+				const content = attribute(node, "content") ?? "";
+				const sources = baseUriSources(content);
+				if (content.includes(",")) {
+					// HTML specifies one meta policy. Chromium also accepts a list.
+					// Record the two interpretations without mixing their policies.
+					if (sources)
+						basePolicies.push({ sources, engine: "standard" });
+					for (const entry of content.split(",")) {
+						const listSources = baseUriSources(entry);
+						if (listSources)
+							basePolicies.push({
+								sources: listSources,
+								engine: "chromium",
+							});
+					}
+				} else if (sources) basePolicies.push({ sources });
 			}
 			if (isBase && href !== undefined)
 				base ??= { href, policies: [...basePolicies] };
@@ -1097,10 +1119,12 @@ function parseReferences(
 	}
 	if (
 		base &&
-		!base.policies.some((sources) =>
-			sources.every(
-				(source) => source.toLowerCase() === "'none'",
-			),
+		!base.policies.some(
+			({ sources, engine }) =>
+				engine === undefined &&
+				sources.every(
+					(source) => source.toLowerCase() === "'none'",
+				),
 		)
 	)
 		references.bases = [...inheritedBases, base];
@@ -1121,7 +1145,7 @@ function matchesBaseSource(
 	url: URL,
 	origin: URL,
 	ignorePath = false,
-	allowPortUpgrade = false,
+	chromium = false,
 ): boolean {
 	const keyword = source.toLowerCase();
 	if (keyword === "*")
@@ -1153,10 +1177,8 @@ function matchesBaseSource(
 	if (!hostSource) return false;
 	const [, scheme, host, port, path] = hostSource;
 	const hostname = host!.toLowerCase();
-	if (
-		!matchesScheme(scheme?.toLowerCase() ?? origin.protocol) ||
-		!url.hostname
-	)
+	const sourceScheme = scheme?.toLowerCase() ?? origin.protocol;
+	if (!matchesScheme(sourceScheme) || !url.hostname)
 		return false;
 	if (
 		hostname !== "*" &&
@@ -1175,11 +1197,20 @@ function matchesBaseSource(
 	const actualPort = url.port ? Number(url.port) : defaultPort;
 	// Chromium also permits an HTTP default port to upgrade with the scheme.
 	const upgradedPort =
-		allowPortUpgrade &&
-		(scheme?.toLowerCase() ?? origin.protocol) === "http:" &&
-		url.protocol === "https:" &&
+		chromium &&
+		((sourceScheme === "http:" && url.protocol === "https:") ||
+			(sourceScheme === "ws:" && url.protocol === "wss:")) &&
 		actualPort === 443 &&
-		Number(port) === 80;
+		(Number(port) === 80 ||
+			(sourceScheme === "http:" && Number(port) === 443));
+	if (
+		chromium &&
+		sourceScheme !== url.protocol &&
+		port !== undefined &&
+		port !== "*" &&
+		!upgradedPort
+	)
+		return false;
 	if (
 		port === undefined
 			? url.port !== ""
@@ -1211,22 +1242,16 @@ function basePolicyDecision(
 	url: URL,
 	origin: URL,
 	fixedSegments: number | undefined,
-	allowPortUpgrade: boolean,
+	chromium: boolean,
 ): boolean | undefined {
 	let possible = false;
-	for (const source of policy) {
+	for (const source of policy.sources) {
 		const sourcePath = cspHostSource.exec(source)?.[4];
 		if (
 			fixedSegments !== undefined &&
 			sourcePath &&
 			sourcePath !== "/" &&
-			matchesBaseSource(
-				source,
-				url,
-				origin,
-				true,
-				allowPortUpgrade,
-			)
+			matchesBaseSource(source, url, origin, true, chromium)
 		) {
 			const expected = sourcePath.slice(1).split("/");
 			const isPrefix = sourcePath.endsWith("/");
@@ -1247,13 +1272,7 @@ function basePolicyDecision(
 				return true;
 			possible = true;
 		} else if (
-			matchesBaseSource(
-				source,
-				url,
-				origin,
-				false,
-				allowPortUpgrade,
-			)
+			matchesBaseSource(source, url, origin, false, chromium)
 		)
 			return true;
 	}
@@ -1262,14 +1281,14 @@ function basePolicyDecision(
 
 const cspOriginSamples = new WeakMap<
 	readonly DocumentBase[],
-	URL[]
+	readonly (URL | undefined)[]
 >();
 
 /** A fixed deployment origin must be used for every policy in a base chain. */
 function policyOrigins(
 	hrefs: readonly DocumentBase[],
 	placeholder: URL,
-): readonly URL[] {
+): readonly (URL | undefined)[] {
 	const cached = cspOriginSamples.get(hrefs);
 	if (cached) return cached;
 	const hosts = new Set([placeholder.hostname]);
@@ -1282,8 +1301,8 @@ function policyOrigins(
 			if (base.hostname) hosts.add(base.hostname);
 			ports.add(base.port);
 		}
-		for (const policy of policies)
-			for (const source of policy) {
+		for (const { sources } of policies)
+			for (const source of sources) {
 				const host = cspHostSource.exec(source);
 				if (!host) continue;
 				const hostname = host[2]!.toLowerCase();
@@ -1312,6 +1331,13 @@ function policyOrigins(
 	)
 		unlistedPort++;
 	if (unlistedPort <= 65535) ports.add(String(unlistedPort));
+	// A large allowlist can imply a quadratic number of origin combinations.
+	// The undefined sample keeps indeterminate evidence without allocating them.
+	if (hosts.size * ports.size * 2 > maxBaseCandidates) {
+		const samples = [placeholder, undefined];
+		cspOriginSamples.set(hrefs, samples);
+		return samples;
+	}
 	const origins = new Map<string, URL>();
 	for (const hostname of hosts)
 		for (const port of ports)
@@ -1332,14 +1358,15 @@ function policyOrigins(
  * The browser falls back to the document URL for a `data:` or `javascript:` base.
  */
 function* documentBases(
-	urls: readonly string[],
+	urls: readonly (string | undefined)[],
 	hrefs: readonly DocumentBase[],
 	origin: string,
 	document: ClientDocument,
 	originKnown: boolean,
 ): Iterable<string | undefined> {
 	if (!hrefs.length) {
-		for (const url of urls) yield `${origin}${url}`;
+		for (const url of urls)
+			yield url === undefined ? undefined : `${origin}${url}`;
 		return;
 	}
 	const appOrigin = new URL(origin);
@@ -1352,30 +1379,54 @@ function* documentBases(
 		originKnown || !policies.length
 			? [appOrigin]
 			: policyOrigins(hrefs, appOrigin);
-	const portModes = policies.some((sources) =>
-		sources.some(
-			(source) => Number(cspHostSource.exec(source)?.[3]) === 80,
-		),
+	const browserModes = policies.some(
+		({ sources, engine }) =>
+			engine !== undefined ||
+			sources.some((source) => {
+				const host = cspHostSource.exec(source);
+				if (!host) return false;
+				const scheme = host[1]?.toLowerCase();
+				return (
+					scheme === "http:" ||
+					scheme === "ws:" ||
+					(scheme === undefined &&
+						(!originKnown || appOrigin.protocol === "http:"))
+				);
+			}),
 	)
 		? [false, true]
 		: [false];
 	for (const url of urls) {
+		if (url === undefined) {
+			yield undefined;
+			continue;
+		}
 		const results = new Set<string | undefined>();
-		for (const policyOrigin of origins)
-			for (const allowPortUpgrade of portModes)
+		for (const policyOrigin of origins) {
+			if (!policyOrigin) {
+				results.add(undefined);
+				continue;
+			}
+			const resolutionOrigin = originKnown
+				? appOrigin
+				: new URL(appOrigin);
+			if (!originKnown)
+				resolutionOrigin.protocol = policyOrigin.protocol;
+			for (const chromium of browserModes)
 				for (const resolved of resolveDocumentBases(
 					url,
 					hrefs,
-					appOrigin,
+					resolutionOrigin,
 					policyOrigin,
 					direct !== undefined && !direct.has(url)
 						? document.fallbackScope === "/"
 							? 0
 							: document.fallbackScope!.split("/").length - 1
 						: undefined,
-					allowPortUpgrade,
+					chromium,
 				))
 					results.add(resolved);
+		}
 		yield* results;
 	}
 }
@@ -1422,7 +1473,7 @@ function resolveDocumentBases(
 	appOrigin: URL,
 	policyOrigin: URL,
 	fixedSegments: number | undefined,
-	allowPortUpgrade: boolean,
+	chromium: boolean,
 ): Iterable<string | undefined> {
 	let bases = new Map([
 		[`${appOrigin.origin}${url}`, fixedSegments],
@@ -1468,12 +1519,17 @@ function resolveDocumentBases(
 				policyTarget.pathname = next.pathname;
 			}
 			for (const policy of policies) {
+				if (
+					policy.engine &&
+					(policy.engine === "chromium") !== chromium
+				)
+					continue;
 				const result = basePolicyDecision(
 					policy,
 					policyTarget,
 					policyOrigin,
 					nextFixed,
-					allowPortUpgrade,
+					chromium,
 				);
 				allowed &&= result !== false;
 				blocked ||= result !== true;
@@ -1636,29 +1692,32 @@ function servedUrls(
 	hrefs: readonly DocumentBase[],
 	origin: string,
 	endpoint?: string,
-): readonly string[] {
+): readonly (string | undefined)[] {
 	if (document.fallbackScope === undefined) return document.urls;
 	const { protocol } = new URL(origin);
+	const samplesHttp = origin === unknownOrigin;
+	const independent = (value: string) =>
+		pathIndependent(value, protocol) &&
+		(!samplesHttp || pathIndependent(value, "http:"));
 	// A browser ignores a data:, javascript: or unparsable base and keeps the
 	// one it had, so such a base neither fixes the depth nor climbs. Any base in
 	// the chain that does not depend on the page path fixes every later one.
 	const validBases = hrefs.filter(
 		({ href }) =>
 			!/^(?:data|javascript):/i.test(urlInput(href)) &&
-			URL.canParse(href, origin),
+			(URL.canParse(href, origin) ||
+				(samplesHttp && URL.canParse(href, unknownHttpOrigin))),
 	);
 	const unrestricted = validBases.filter(
 		({ policies }) => policies.length === 0,
 	);
 	if (
-		pathIndependent(reference, protocol) ||
-		unrestricted.some(({ href }) =>
-			pathIndependent(href, protocol),
-		)
+		independent(reference) ||
+		unrestricted.some(({ href }) => independent(href))
 	)
 		return document.urls;
 	const relative = validBases.filter(
-		({ href }) => !pathIndependent(href, protocol),
+		({ href }) => !independent(href),
 	);
 	const scope =
 		document.fallbackScope === "/" ? "" : document.fallbackScope;
@@ -1711,6 +1770,8 @@ function servedUrls(
 			const named =
 				effect.named + Math.max(0, state.named - effect.climb);
 			next.set(`${climb}:${named}`, { climb, named });
+			if (next.size > maxBaseCandidates)
+				return [...document.urls, undefined];
 		}
 		states = next;
 	}
@@ -1742,6 +1803,8 @@ function servedUrls(
 	// segments, which name no endpoint. Only those depths are sampled, so a
 	// reference with 30,000 `../` adds a few paths, not 30,000.
 	const urls = new Set(document.urls);
+	// Account for path characters before materializing large depth samples.
+	let sampledCharacters = 0;
 	for (const directory of directories) {
 		const directoryDepth = directory.split("/").length - 1;
 		for (const netClimb of climbs)
@@ -1749,8 +1812,12 @@ function servedUrls(
 				let depth = Math.max(0, netClimb - directoryDepth - 1);
 				depth < netClimb + 2;
 				depth++
-			)
+			) {
+				sampledCharacters += directory.length + 2 * depth + 2;
+				if (sampledCharacters > 1024 * 1024)
+					return [...document.urls, undefined];
 				urls.add(`${directory}/${"_/".repeat(depth)}_`);
+			}
 	}
 	return [...urls];
 }
@@ -1807,7 +1874,10 @@ function requestsEndpoint(
 					)
 						return true;
 					if (
-						resolved?.origin === origin &&
+						resolved &&
+						(resolved.origin === origin ||
+							(!site &&
+								resolved.origin === unknownHttpOrigin)) &&
 						resolved.search !== "" &&
 						(endpoints.includes(resolved.pathname) ||
 							matchesRoute(
@@ -1866,7 +1936,10 @@ function requestsServerIsland(
 					)
 						return true;
 					if (
-						resolved?.origin === origin &&
+						resolved &&
+						(resolved.origin === origin ||
+							(!site &&
+								resolved.origin === unknownHttpOrigin)) &&
 						resolved.pathname.startsWith(prefix) &&
 						matchesRoute(resolved.pathname, base, pattern)
 					)

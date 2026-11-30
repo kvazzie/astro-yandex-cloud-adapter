@@ -498,6 +498,27 @@ describe("completed-build route requirements", () => {
 			required: false,
 		},
 		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri https://cdn.example; img-src *, base-uri 'none'">
+				<base href="https://cdn.example/"><img src="/_image?href=x">`,
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri 'self'">
+				<base href="http:/"><img src="_image?href=x">`,
+			url: "/docs/page/",
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri http://cdn.example:8443">
+				<base href="https://cdn.example:8443/"><img src="/_image?href=x">`,
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri https://cdn.example:8443">
+				<base href="https://cdn.example:8443/"><img src="/_image?href=x">`,
+			required: false,
+		},
+		{
 			html: `<meta http-equiv="Content-Security-Policy" content="base-uri https://bücher.example">
 				<base href="/"><img src="_image?href=x">`,
 			url: "/docs/page/",
@@ -2078,10 +2099,51 @@ describe("completed-build route requirements", () => {
 		html =
 			'<meta http-equiv="Content-Security-Policy" content="base-uri https://app.example/docs/_/">' +
 			html;
-		expect(requiresImageAt(html, ["/docs/404/"], "/docs")).toBe(
+		expect(requiresImageAt(html, ["/docs/404"])).toBe(false);
+		expect(requiresImageAt(html, ["/docs/404"], "/docs")).toBe(
 			true,
 		);
 	}, 3_000);
+
+	it("keeps recursive 404 evidence when many CSP bases imply distinct depths", () => {
+		let html = '<img src="../_image?href=x">';
+		for (let index = 0; index < 10; index++)
+			html = `<base href="${"../".repeat(2 ** index)}"><iframe srcdoc="${html.replaceAll("&", "&amp;").replaceAll('"', "&quot;")}"></iframe>`;
+		html =
+			'<meta http-equiv="Content-Security-Policy" content="base-uri \'self\'">' +
+			html;
+		expect(requiresImageAt(html, ["/docs/404"])).toBe(false);
+		expect(requiresImageAt(html, ["/docs/404"], "/docs")).toBe(
+			true,
+		);
+	}, 3_000);
+
+	it("bounds unknown CSP origins while checking the configured site exactly", () => {
+		const sources = Array.from(
+			{ length: 24 },
+			(_, index) => `https://a${index}.example:${8000 + index}`,
+		);
+		const html = `<meta http-equiv="Content-Security-Policy" content="base-uri ${sources.join(" ")}">
+			<meta http-equiv="Content-Security-Policy" content="base-uri https://second.example">
+			<base href="/"><img src="_image?href=x">`;
+		const evidence = {
+			base: "/",
+			resolvedRoutes: [
+				{ ...imageRoute, patternRegex: /^\/_image$/ },
+			],
+			imageEndpoint: "/_image",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			clientDocuments: [{ html, urls: ["/docs/page/"] }],
+		};
+		expect(requiredOnDemandRoutes(evidence)).toHaveLength(1);
+		expect(
+			requiredOnDemandRoutes({
+				...evidence,
+				site: "https://second.example/",
+			}),
+		).toEqual([]);
+	});
 
 	it("uses one deployment origin for inherited CSP decisions", () => {
 		const html = `<meta http-equiv="Content-Security-Policy" content="base-uri https://app.example">
