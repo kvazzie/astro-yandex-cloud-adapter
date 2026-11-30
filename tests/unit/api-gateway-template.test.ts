@@ -509,6 +509,35 @@ describe("completed-build route requirements", () => {
 			required: true,
 		},
 		{
+			html: '<img src="http:_image?href=x">',
+			url: "/index.html",
+			required: true,
+		},
+		{
+			html: '<base href="http:/"><img src="_image?href=x">',
+			url: "/docs/page/",
+			required: true,
+		},
+		{
+			html: '<img src="http:_image?href=x">',
+			url: "/index.html",
+			site: "https://app.example/",
+			required: false,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri ws:">
+				<base href="https://cdn.example/"><img src="/_image?href=x">`,
+			site: "https://app.example/",
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri https://app.example/a/b/">
+				<base href="/a%2Fb/"><img src="../_image?href=x">`,
+			url: "/docs/page/",
+			site: "https://app.example/",
+			required: true,
+		},
+		{
 			html: `<meta http-equiv="Content-Security-Policy" content="base-uri http://cdn.example:8443">
 				<base href="https://cdn.example:8443/"><img src="/_image?href=x">`,
 			required: true,

@@ -963,6 +963,12 @@ function parseReferences(
 	};
 	let base: DocumentBase | undefined;
 	const basePolicies = [...inheritedPolicies];
+	let policySnapshot = inheritedPolicies;
+	const currentPolicies = () => {
+		if (policySnapshot.length !== basePolicies.length)
+			policySnapshot = [...basePolicies];
+		return policySnapshot;
+	};
 	const srcdocs: InlineDocument[] = [];
 	// Walks in tree order without recursion, so deep markup cannot exhaust the stack.
 	const pending = [
@@ -1061,7 +1067,7 @@ function parseReferences(
 				} else if (sources) basePolicies.push({ sources });
 			}
 			if (isBase && href !== undefined)
-				base ??= { href, policies: [...basePolicies] };
+				base ??= { href, policies: currentPolicies() };
 			// Astro preloads an island with `<link rel="preload" as="fetch">`.
 			if (
 				isLink &&
@@ -1077,7 +1083,7 @@ function parseReferences(
 					srcdocs.push({
 						source: srcdoc,
 						// A srcdoc inherits the policies in force when it is created.
-						policies: [...basePolicies],
+						policies: currentPolicies(),
 						scriptsAllowed:
 							sandbox === undefined ||
 							sandbox
@@ -1169,8 +1175,11 @@ function matchesBaseSource(
 		scheme === url.protocol ||
 		(scheme === "http:" && url.protocol === "https:") ||
 		(scheme === "ws:" &&
-			/^(?:wss|https?):$/.test(url.protocol)) ||
-		(scheme === "wss:" && url.protocol === "https:");
+			(url.protocol === "wss:" ||
+				(!chromium && /^https?:$/.test(url.protocol)))) ||
+		(!chromium &&
+			scheme === "wss:" &&
+			url.protocol === "https:");
 	if (/^[a-z][a-z\d+.-]*:$/.test(keyword))
 		return matchesScheme(keyword);
 	const hostSource = cspHostSource.exec(source);
@@ -1220,6 +1229,13 @@ function matchesBaseSource(
 	)
 		return false;
 	if (ignorePath || !path || path === "/") return true;
+	if (chromium) {
+		const actual = decodeCspSegment(url.pathname);
+		const expected = decodeCspSegment(path);
+		return expected.endsWith("/")
+			? actual.startsWith(expected)
+			: actual === expected;
+	}
 	const actual = url.pathname.split("/");
 	const expected = path.split("/");
 	const prefix = path.endsWith("/");
@@ -1253,18 +1269,28 @@ function basePolicyDecision(
 			sourcePath !== "/" &&
 			matchesBaseSource(source, url, origin, true, chromium)
 		) {
-			const expected = sourcePath.slice(1).split("/");
-			const isPrefix = sourcePath.endsWith("/");
+			const expectedPath = chromium
+				? decodeCspSegment(sourcePath)
+				: sourcePath;
+			const expected = expectedPath.slice(1).split("/");
+			const isPrefix = expectedPath.endsWith("/");
 			if (isPrefix) expected.pop();
-			const fixed = url.pathname
+			const fixedPath = url.pathname
 				.split("/")
 				.slice(1, fixedSegments + 1);
+			const fixed = chromium
+				? fixedPath.flatMap((part) =>
+						decodeCspSegment(part).split("/"),
+					)
+				: fixedPath;
 			if (
 				expected.some(
 					(part, index) =>
 						index < fixed.length &&
-						decodeCspSegment(part) !==
-							decodeCspSegment(fixed[index]!),
+						(chromium
+							? part !== fixed[index]
+							: decodeCspSegment(part) !==
+								decodeCspSegment(fixed[index]!)),
 				)
 			)
 				continue;
@@ -1365,8 +1391,11 @@ function* documentBases(
 	originKnown: boolean,
 ): Iterable<string | undefined> {
 	if (!hrefs.length) {
-		for (const url of urls)
+		for (const url of urls) {
 			yield url === undefined ? undefined : `${origin}${url}`;
+			if (url !== undefined && !originKnown)
+				yield `${unknownHttpOrigin}${url}`;
+		}
 		return;
 	}
 	const appOrigin = new URL(origin);
@@ -1375,20 +1404,28 @@ function* documentBases(
 			? undefined
 			: new Set(document.urls);
 	const policies = hrefs.flatMap(({ policies }) => policies);
-	const origins =
-		originKnown || !policies.length
-			? [appOrigin]
-			: policyOrigins(hrefs, appOrigin);
+	const origins = originKnown
+		? [appOrigin]
+		: policies.length
+			? policyOrigins(hrefs, appOrigin)
+			: [appOrigin, new URL(unknownHttpOrigin)];
+	const hasEncodedSlash =
+		hrefs.some(({ href }) => /%2f/i.test(href)) ||
+		urls.some((url) => url !== undefined && /%2f/i.test(url));
 	const browserModes = policies.some(
 		({ sources, engine }) =>
 			engine !== undefined ||
 			sources.some((source) => {
+				if (/^wss?:$/i.test(source)) return true;
 				const host = cspHostSource.exec(source);
 				if (!host) return false;
 				const scheme = host[1]?.toLowerCase();
 				return (
 					scheme === "http:" ||
 					scheme === "ws:" ||
+					scheme === "wss:" ||
+					(Boolean(host[4]) &&
+						(hasEncodedSlash || /%2f/i.test(host[4]!))) ||
 					(scheme === undefined &&
 						(!originKnown || appOrigin.protocol === "http:"))
 				);
