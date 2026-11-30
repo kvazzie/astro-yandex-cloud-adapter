@@ -4808,3 +4808,36 @@ describe("full review 6104919133 design decisions", () => {
 		expect(catchAll!.length).toBeGreaterThan(fallback!.length);
 	});
 });
+
+describe("full review 6107900565 regressions", () => {
+	const islandRoute = {
+		type: "page",
+		origin: "internal",
+		pattern: "/_server-islands/[name]",
+		isPrerendered: false,
+	} as IntegrationResolvedRoute;
+
+	it.each([
+		{ sandbox: "sandbox", required: false },
+		{ sandbox: 'sandbox="allow-scripts"', required: true },
+	])(
+		"reads island fetch calls in a srcdoc frame only where scripts run: $sandbox",
+		({ sandbox, required }) => {
+			expect(
+				requiredOnDemandRoutes({
+					base: "/",
+					resolvedRoutes: [islandRoute],
+					clientDocuments: [
+						{
+							urls: ["/"],
+							html: `<iframe ${sandbox} srcdoc="&lt;script type='module'&gt;fetch(&quot;/_server-islands/Card&quot;)&lt;/script&gt;"></iframe>`,
+						},
+					],
+					hasServerIslands: false,
+					hasRuntimeImages: false,
+					imageEndpoint: "/_image",
+				}),
+			).toEqual(required ? [islandRoute] : []);
+		},
+	);
+});
