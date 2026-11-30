@@ -464,56 +464,103 @@ export function clientDocuments(
 			(route) =>
 				(route.type === "page" || route.type === "endpoint") &&
 				!route.isPrerendered &&
-				route.origin !== "internal",
+				route.patternRegex !== undefined,
 		),
 	);
+	const internalAliases = new Map<
+		IntegrationResolvedRoute,
+		Set<string>
+	>();
 	for (const [file, scope] of fallbackScopes)
 		for (const alias of new Set([
 			scope,
 			scope === "/" ? "/" : `${scope}/`,
-		]))
-			if (
-				!servedByRoutes.has(alias) &&
-				// An on-demand route takes the alias where Astro matches it, or where
-				// Astro redirects it to its other slash spelling; Astro never redirects
-				// a path with a file extension, so the Gateway keeps that alias exact.
-				![
-					alias,
-					...(hasFileExtension(alias)
-						? []
-						: [
-								alias.endsWith("/")
-									? alias.slice(0, -1)
-									: `${alias}/`,
-							]),
-				].some((spelling) =>
-					routeCandidates(
+		])) {
+			if (servedByRoutes.has(alias)) continue;
+			// Astro also reserves the other slash spelling when it can redirect.
+			const spellings = [alias];
+			if (!hasFileExtension(alias))
+				spellings.push(
+					alias.endsWith("/") ? alias.slice(0, -1) : `${alias}/`,
+				);
+			const owners = spellings.flatMap((spelling) =>
+				routeCandidates(
+					spelling,
+					evidence.base,
+					onDemand,
+				).filter((route) =>
+					matchesRoute(
 						spelling,
 						evidence.base,
-						onDemand,
-					).some((route) =>
-						matchesRoute(
-							spelling,
-							evidence.base,
-							route.patternRegex,
-						),
+						route.patternRegex,
 					),
-				)
-			)
-				urls.get(file)?.push(alias);
-	return [...evidence.clientHtml].map(([file, html]) => {
-		const fallbackScope = fallbackScopes.get(file);
-		return {
-			urls: urls.get(file) ?? [
-				withBase(
-					evidence.base,
-					file.split("/").map(encodeURIComponent).join("/"),
 				),
-			],
-			html,
-			...(fallbackScope === undefined ? {} : { fallbackScope }),
-		};
-	});
+			);
+			if (owners.some((route) => route.origin !== "internal"))
+				continue;
+			urls.get(file)?.push(alias);
+			for (const owner of owners) {
+				const aliases =
+					internalAliases.get(owner) ?? new Set<string>();
+				aliases.add(alias);
+				internalAliases.set(owner, aliases);
+			}
+		}
+	let documents = [...evidence.clientHtml].map<ClientDocument>(
+		([file, html]) => {
+			const fallbackScope = fallbackScopes.get(file);
+			return {
+				urls: urls.get(file) ?? [
+					withBase(
+						evidence.base,
+						file.split("/").map(encodeURIComponent).join("/"),
+					),
+				],
+				html,
+				...(fallbackScope === undefined
+					? {}
+					: { fallbackScope }),
+			};
+		},
+	);
+	// A conditional route can take a 404 alias only if its runtime requirement
+	// survives taking the alias away, including any routes already given aliases.
+	const active: IntegrationResolvedRoute[] = [];
+	for (const [route, aliases] of internalAliases) {
+		const visible = documents.map((document) =>
+			document.urls.some((url) => aliases.has(url))
+				? {
+						...document,
+						urls: document.urls.filter(
+							(url) => !aliases.has(url),
+						),
+					}
+				: document,
+		);
+		const available = { ...evidence, clientDocuments: visible };
+		if (
+			[...active, route].every((owner) =>
+				isActiveInternalRoute(owner, available),
+			)
+		) {
+			active.push(route);
+			documents = visible;
+		}
+	}
+	return documents;
+}
+
+type BasePolicy = readonly string[];
+
+interface DocumentBase {
+	href: string;
+	policies: readonly BasePolicy[];
+}
+
+interface InlineDocument {
+	source: string;
+	policies: readonly BasePolicy[];
+	scriptsAllowed: boolean;
 }
 
 /** What a browser reads from an emitted document: its base and the URLs it requests. */
@@ -523,7 +570,7 @@ interface DocumentReferences {
 	 * down to this one: a srcdoc document's fallback base URL is its parent's
 	 * base, so the hrefs resolve in order, each against the one before.
 	 */
-	bases: readonly string[];
+	bases: readonly DocumentBase[];
 	/** URL attribute values and CSS `url()` references, with character references decoded. */
 	urls: string[];
 	/** `<link href>` values and `fetch("…")` targets in scripts. */
@@ -541,6 +588,19 @@ const svgUrlAttribute =
 // Resource attributes, plus `data-src`, the common lazy-loading source.
 const urlAttribute = /^(?:src|href|poster|content|data-src)$/;
 const cssWhitespace = /[\t\n\f\r ]/;
+const htmlWhitespace = /[\t\n\f\r ]+/;
+const fetchedLinkRelations = new Set([
+	"apple-touch-icon",
+	"apple-touch-icon-precomposed",
+	"icon",
+	"manifest",
+	"mask-icon",
+	"modulepreload",
+	"pingback",
+	"prefetch",
+	"preload",
+	"stylesheet",
+]);
 
 /**
  * The URLs that CSS `url()` functions request, read as the CSS tokenizer reads
@@ -817,10 +877,16 @@ function documentReferences(
 		let noscript = false;
 		const pending: {
 			source: string;
-			inherited: readonly string[];
+			inherited: readonly DocumentBase[];
+			policies: readonly BasePolicy[];
 			scriptingEnabled: boolean;
 		}[] = [
-			{ source: document.html, inherited: [], scriptingEnabled },
+			{
+				source: document.html,
+				inherited: [],
+				policies: [],
+				scriptingEnabled,
+			},
 		];
 		for (let next = pending.pop(); next; next = pending.pop()) {
 			noscript ||= /<noscript/i.test(next.source);
@@ -828,12 +894,14 @@ function documentReferences(
 				next.source,
 				next.scriptingEnabled,
 				next.inherited,
+				next.policies,
 			);
 			tree.push(parsed);
-			for (const { source, scriptsAllowed } of srcdocs)
+			for (const { source, scriptsAllowed, policies } of srcdocs)
 				pending.push({
 					source,
 					inherited: parsed.bases,
+					policies,
 					scriptingEnabled:
 						next.scriptingEnabled && scriptsAllowed,
 				});
@@ -861,20 +929,21 @@ function documentReferences(
 function parseReferences(
 	source: string,
 	scriptingEnabled: boolean,
-	inheritedBases: readonly string[],
+	inheritedBases: readonly DocumentBase[],
+	inheritedPolicies: readonly BasePolicy[],
 ): {
 	references: DocumentReferences;
 	/** Each iframe srcdoc, and whether its sandbox, if any, allows scripts. */
-	srcdocs: { source: string; scriptsAllowed: boolean }[];
+	srcdocs: InlineDocument[];
 } {
 	const references: DocumentReferences = {
 		bases: inheritedBases,
 		urls: [],
 		requests: [],
 	};
-	let baseHref: string | undefined;
-	const srcdocs: { source: string; scriptsAllowed: boolean }[] =
-		[];
+	let base: DocumentBase | undefined;
+	const basePolicies = [...inheritedPolicies];
+	const srcdocs: InlineDocument[] = [];
 	// Walks in tree order without recursion, so deep markup cannot exhaust the stack.
 	const pending = [
 		...parse(source, { scriptingEnabled }).childNodes,
@@ -884,6 +953,14 @@ function parseReferences(
 		const isBase =
 			node.tagName === "base" &&
 			node.namespaceURI === html.NS.HTML;
+		const isLink =
+			node.tagName === "link" &&
+			node.namespaceURI === html.NS.HTML;
+		const linkRelations = isLink
+			? (attribute(node, "rel") ?? "")
+					.toLowerCase()
+					.split(htmlWhitespace)
+			: [];
 		for (const { name, value } of node.attrs) {
 			// A base URL only resolves other references; it is not itself a request.
 			if (
@@ -896,7 +973,14 @@ function parseReferences(
 					references.urls.push(url);
 			else if (
 				(urlAttribute.test(name) &&
-					!(isBase && name === "href") &&
+					!(
+						name === "href" &&
+						(isBase ||
+							(isLink &&
+								!linkRelations.some((relation) =>
+									fetchedLinkRelations.has(relation),
+								)))
+					) &&
 					// An iframe with `srcdoc` loads it instead of its `src`.
 					!(
 						name === "src" &&
@@ -931,16 +1015,33 @@ function parseReferences(
 			const href = node.attrs.find(
 				({ name }) => name === "href",
 			)?.value;
-			if (node.tagName === "base" && href !== undefined)
-				baseHref ??= href;
+			if (
+				node.tagName === "meta" &&
+				node.parentNode &&
+				"tagName" in node.parentNode &&
+				node.parentNode.tagName === "head" &&
+				attribute(node, "http-equiv")?.toLowerCase() ===
+					"content-security-policy"
+			) {
+				for (const directive of (
+					attribute(node, "content") ?? ""
+				).split(";")) {
+					const [name, ...sources] = directive
+						.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "")
+						.split(htmlWhitespace);
+					if (name?.toLowerCase() !== "base-uri") continue;
+					// The first declaration of a directive in each policy wins.
+					basePolicies.push(sources);
+					break;
+				}
+			}
+			if (isBase && href !== undefined)
+				base ??= { href, policies: [...basePolicies] };
 			// Astro preloads an island with `<link rel="preload" as="fetch">`.
 			if (
-				node.tagName === "link" &&
+				isLink &&
 				href !== undefined &&
-				attribute(node, "rel")
-					?.toLowerCase()
-					.split(/[\t\n\f\r ]+/)
-					.includes("preload") &&
+				linkRelations.includes("preload") &&
 				attribute(node, "as")?.toLowerCase() === "fetch"
 			)
 				references.requests.push(href);
@@ -950,6 +1051,8 @@ function parseReferences(
 				if (srcdoc !== undefined)
 					srcdocs.push({
 						source: srcdoc,
+						// A srcdoc inherits the policies in force when it is created.
+						policies: [...basePolicies],
 						scriptsAllowed:
 							sandbox === undefined ||
 							sandbox
@@ -989,9 +1092,102 @@ function parseReferences(
 		)
 			pending.push(node.childNodes[index]!);
 	}
-	if (baseHref !== undefined)
-		references.bases = [...inheritedBases, baseHref];
+	if (
+		base &&
+		!base.policies.some((sources) =>
+			sources.every(
+				(source) => source.toLowerCase() === "'none'",
+			),
+		)
+	)
+		references.bases = [...inheritedBases, base];
 	return { references, srcdocs };
+}
+
+function matchesBaseSource(
+	source: string,
+	url: URL,
+	origin: URL,
+): boolean {
+	const keyword = source.toLowerCase();
+	if (keyword === "*")
+		return (
+			/^https?:$/.test(url.protocol) ||
+			url.protocol === origin.protocol
+		);
+	if (keyword === "'self'") {
+		if (url.protocol === "blob:") return false;
+		return (
+			url.origin === origin.origin ||
+			(url.hostname === origin.hostname &&
+				url.port === origin.port &&
+				(url.protocol === "https:" ||
+					url.protocol === "wss:" ||
+					(origin.protocol === "http:" &&
+						url.protocol === "ws:")))
+		);
+	}
+	const matchesScheme = (scheme: string) =>
+		scheme === url.protocol ||
+		(scheme === "http:" && url.protocol === "https:") ||
+		(scheme === "ws:" &&
+			/^(?:wss|https?):$/.test(url.protocol)) ||
+		(scheme === "wss:" && url.protocol === "https:");
+	if (/^[a-z][a-z\d+.-]*:$/.test(keyword))
+		return matchesScheme(keyword);
+	const hostSource =
+		/^(?:([a-z][a-z\d+.-]*:)\/\/)?(\*|(?:\*\.)?[a-z\d.-]+)(?::(\*|\d+))?(\/[^?#]*)?$/i.exec(
+			source,
+		);
+	if (!hostSource) return false;
+	const [, scheme, host, port, path] = hostSource;
+	const hostname = host!.toLowerCase();
+	if (
+		!matchesScheme(scheme?.toLowerCase() ?? origin.protocol) ||
+		!url.hostname
+	)
+		return false;
+	if (
+		hostname !== "*" &&
+		(hostname.startsWith("*.")
+			? !url.hostname.endsWith(hostname.slice(1))
+			: url.hostname !== hostname)
+	)
+		return false;
+	const defaultPort = /^(?:https|wss):$/.test(url.protocol)
+		? 443
+		: /^(?:http|ws):$/.test(url.protocol)
+			? 80
+			: url.protocol === "ftp:"
+				? 21
+				: undefined;
+	const actualPort = url.port ? Number(url.port) : defaultPort;
+	if (
+		port === undefined
+			? url.port !== ""
+			: port !== "*" && Number(port) !== actualPort
+	)
+		return false;
+	if (!path || path === "/") return true;
+	// CSP percent-decodes each segment independently, leaving encoded
+	// separators within the segment in which they occur.
+	const decodeSegment = (value: string) =>
+		value.replace(/%([\da-f]{2})/gi, (_, hex: string) =>
+			String.fromCharCode(Number.parseInt(hex, 16)),
+		);
+	const actual = url.pathname.split("/");
+	const expected = path.split("/");
+	const prefix = path.endsWith("/");
+	if (prefix) expected.pop();
+	return (
+		(prefix
+			? actual.length >= expected.length + 1
+			: actual.length === expected.length) &&
+		expected.every(
+			(part, index) =>
+				decodeSegment(part) === decodeSegment(actual[index]!),
+		)
+	);
 }
 
 /**
@@ -1001,21 +1197,32 @@ function parseReferences(
  */
 function documentBases(
 	urls: readonly string[],
-	hrefs: readonly string[],
+	hrefs: readonly DocumentBase[],
 	origin: string,
 ): string[] {
+	const appOrigin = hrefs.some(
+		({ policies }) => policies.length > 0,
+	)
+		? new URL(origin)
+		: undefined;
 	return urls.map((url) => {
 		// A browser ignores a data:, javascript: or unparsable base, keeping the
 		// base it had; each srcdoc document's base resolves against its parent's.
 		let base = `${origin}${url}`;
-		for (const href of hrefs) {
+		for (const { href, policies } of hrefs) {
 			const next = URL.canParse(href, base)
 				? new URL(href, base)
 				: undefined;
 			if (
 				next &&
 				next.protocol !== "data:" &&
-				next.protocol !== "javascript:"
+				next.protocol !== "javascript:" &&
+				(!appOrigin ||
+					policies.every((sources) =>
+						sources.some((source) =>
+							matchesBaseSource(source, next, appOrigin),
+						),
+					))
 			)
 				base = next.href;
 		}
@@ -1150,7 +1357,7 @@ function urlInput(value: string): string {
 function servedUrls(
 	document: ClientDocument,
 	reference: string,
-	hrefs: readonly string[],
+	hrefs: readonly DocumentBase[],
 	origin: string,
 	endpoint?: string,
 ): readonly string[] {
@@ -1174,13 +1381,22 @@ function servedUrls(
 	// A browser ignores a data:, javascript: or unparsable base and keeps the
 	// one it had, so such a base neither fixes the depth nor climbs. Any base in
 	// the chain that does not depend on the page path fixes every later one.
-	const bases = hrefs.filter(
-		(href) =>
+	const validBases = hrefs.filter(
+		({ href }) =>
 			!/^(?:data|javascript):/i.test(urlInput(href)) &&
 			URL.canParse(href, origin),
 	);
-	if (pathIndependent(reference) || bases.some(pathIndependent))
+	const unrestricted = validBases.filter(
+		({ policies }) => policies.length === 0,
+	);
+	if (
+		pathIndependent(reference) ||
+		unrestricted.some(({ href }) => pathIndependent(href))
+	)
 		return document.urls;
+	const relative = validBases.filter(
+		({ href }) => !pathIndependent(href),
+	);
 	const scope =
 		document.fallbackScope === "/" ? "" : document.fallbackScope;
 	// The reference and a relative <base href> can each climb path segments.
@@ -1200,25 +1416,35 @@ function servedUrls(
 		).split(/[\\/]/);
 	const isUp = (segment: string) =>
 		/^(?:\.|%2e){2}$/i.test(segment);
-	const chain = [...bases, reference];
 	// The levels the chain climbs above the page's directory, after a `..`
 	// cancels a named segment before it (`a/../`), which bounds the samples.
-	let netClimb = 0;
-	let named = 0;
-	for (const value of chain) {
-		const segments = pathSegments(value);
-		for (const [index, segment] of segments.entries()) {
-			if (isUp(segment)) {
-				if (named > 0) named--;
-				else netClimb++;
-			} else if (
-				index < segments.length - 1 &&
-				!/^(?:\.|%2e)$/i.test(segment)
-			)
-				// A final named segment is a file name, never a directory to climb.
-				named++;
+	const netClimbOf = (bases: readonly DocumentBase[]) => {
+		let netClimb = 0;
+		let named = 0;
+		for (const value of [
+			...bases.map(({ href }) => href),
+			reference,
+		]) {
+			const segments = pathSegments(value);
+			for (const [index, segment] of segments.entries()) {
+				if (isUp(segment)) {
+					if (named > 0) named--;
+					else netClimb++;
+				} else if (
+					index < segments.length - 1 &&
+					!/^(?:\.|%2e)$/i.test(segment)
+				)
+					// A final named segment is a file name, never a directory to climb.
+					named++;
+			}
 		}
-	}
+		return netClimb;
+	};
+	const climbs = new Set([netClimbOf(relative)]);
+	// When a policy rejects a relative base, the fallback can climb a
+	// different number of levels than the same reference through that base.
+	if (relative.length !== unrestricted.length)
+		climbs.add(netClimbOf(unrestricted));
 	// A reference reaches the endpoint from a document in the endpoint's own
 	// directory or any of its ancestors inside the scope, after climbing out of
 	// the segments below it; segment names do not matter once climbed. A
@@ -1242,12 +1468,13 @@ function servedUrls(
 	const urls = new Set(document.urls);
 	for (const directory of directories) {
 		const directoryDepth = directory.split("/").length - 1;
-		for (
-			let depth = Math.max(0, netClimb - directoryDepth - 1);
-			depth < netClimb + 2;
-			depth++
-		)
-			urls.add(`${directory}/${"_/".repeat(depth)}_`);
+		for (const netClimb of climbs)
+			for (
+				let depth = Math.max(0, netClimb - directoryDepth - 1);
+				depth < netClimb + 2;
+				depth++
+			)
+				urls.add(`${directory}/${"_/".repeat(depth)}_`);
 	}
 	return [...urls];
 }

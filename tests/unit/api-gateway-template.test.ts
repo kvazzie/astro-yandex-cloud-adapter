@@ -475,6 +475,41 @@ describe("completed-build route requirements", () => {
 			required: false,
 		},
 		{
+			html: '<link rel="canonical" href="/_image?href=x">',
+			required: false,
+		},
+		{
+			html: '<link rel="canonical PRELOAD" as="image" href="/_image?href=x">',
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri 'none'">
+				<base href="https://cdn.example/"><img src="/_image?href=x">`,
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri 'self'">
+				<base href="https://cdn.example/"><img src="/_image?href=x">`,
+			site: "https://app.example/",
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri https://cdn.example">
+				<base href="https://cdn.example/"><img src="/_image?href=x">`,
+			required: false,
+		},
+		{
+			html: `<base href="https://cdn.example/">
+				<meta http-equiv="Content-Security-Policy" content="base-uri 'none'">
+				<img src="/_image?href=x">`,
+			required: false,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri 'none'">
+				<iframe srcdoc='<base href="https://cdn.example/"><img src="/_image?href=xx">'></iframe>`,
+			required: true,
+		},
+		{
 			html: '<img src="//cdn.example/_image?w=320">',
 			required: false,
 		},
@@ -1074,6 +1109,43 @@ describe("completed-build route requirements", () => {
 			clientDocuments: clientDocuments(evidence),
 		}).includes(imageRoute);
 	};
+
+	it.each([true, false])(
+		"scans an island-shaped 404 alias only when the island route is inactive (%s)",
+		(hasServerIslands) => {
+			const scope = "/_server-islands/Card";
+			const evidence = scanInput({
+				pattern: `${scope}/404`,
+				file: `${scope.slice(1)}/404/index.html`,
+				pathname: `${scope.slice(1)}/404/`,
+				html: '<img src="../_image?href=x">',
+				recursive404: true,
+			});
+			const island = {
+				type: "page",
+				origin: "internal",
+				isPrerendered: false,
+				pattern: "/_server-islands/[name]",
+				patternRegex: /^\/_server-islands\/[^/]+\/?$/,
+			} as IntegrationResolvedRoute;
+			const plan = reconcileRoutes({
+				...evidence,
+				hasServerIslands,
+				resolvedRoutes: [
+					evidence.resolvedRoutes[0]!,
+					{ ...imageRoute, patternRegex: /^\/_image\/?$/ },
+					island,
+				],
+			});
+			expect(
+				plan.routes
+					.filter(({ kind }) => kind === "on-demand")
+					.map(({ pattern }) => pattern),
+			).toEqual([
+				hasServerIslands ? island.pattern : imageRoute.pattern,
+			]);
+		},
+	);
 
 	it.each([
 		{
