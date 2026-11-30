@@ -5345,15 +5345,50 @@ describe("full review 6104919133 regressions", () => {
 
 describe("full review 6104919133 design decisions", () => {
 	it("lets an on-demand catch-all keep every URL below it, ahead of a nested recursive 404 scope", () => {
-		const clientId = "client:primary" as Extract<
-			RoutePlan["routes"][number],
-			{ kind: "prerendered" }
-		>["paths"][number]["artifactId"];
+		const clientDirectory = new URL("file:///build/client/");
+		const notFoundFile = "blog/news/404/index.html";
 		const notFound = {
-			url: "/blog/news/404/",
-			objectKey: "blog/news/404/index.html",
-			artifactId: clientId,
-		};
+			type: "page",
+			origin: "project",
+			pattern: "/blog/news/404",
+			patternRegex: /^\/blog\/news\/404\/$/,
+			isPrerendered: true,
+		} as unknown as IntegrationResolvedRoute;
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory,
+			clientFiles: [notFoundFile],
+			clientHtml: new Map(),
+			pages: [{ pathname: "blog/news/404/" }],
+			resolvedRoutes: [
+				notFound,
+				{
+					...notFound,
+					pattern: "/blog/[x]/[...t]",
+					patternRegex: /^\/blog\/([^/]+?)(?:\/(.*?))?\/$/,
+					isPrerendered: false,
+				},
+				{
+					...notFound,
+					pattern: "/blog/[...slug]",
+					patternRegex: /^\/blog(?:\/(.*?))?\/$/,
+					isPrerendered: false,
+				},
+			],
+			emittedAssets: new Map([
+				[
+					notFound.pattern,
+					[new URL(notFoundFile, clientDirectory)],
+				],
+			]),
+			hasFunction: true,
+			trailingSlash: "always",
+			buildFormat: "directory",
+			recursive404: true,
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
 		const manifest = defineDeploymentManifest({
 			schemaVersion: 1,
 			adapter: { version: "0.1.0-beta.0" },
@@ -5372,46 +5407,17 @@ describe("full review 6104919133 design decisions", () => {
 					},
 				],
 			},
-			routes: {
-				prerendered: [{ kind: "page", ...notFound }],
-				onDemand: [
-					{
-						kind: "page",
-						pattern: "/blog/[...slug]",
-						artifactId: "function:shared",
-					},
-				],
-				notFound: [{ scope: "/blog/news", ...notFound }],
-			},
+			routes: manifestRoutes(plan, true),
 		});
+		encodeDeploymentManifest(manifest);
+		expect(
+			manifest.routes.onDemand.map(
+				({ artifactId }) => artifactId,
+			),
+		).toEqual(["function:shared", "function:shared"]);
 		const template = generateApiGatewaySpecificationTemplate(
 			manifest,
-			{
-				base: "/",
-				trailingSlash: "always",
-				routes: [
-					{
-						kind: "prerendered",
-						routeKind: "page",
-						pattern: "/blog/news/404",
-						priority: 0,
-						patternRegex: "^\\/blog\\/news\\/404\\/$",
-						paths: [notFound],
-					},
-					{
-						kind: "on-demand",
-						routeKind: "page",
-						pattern: "/blog/[...slug]",
-						priority: 1,
-						patternRegex: "^\\/blog(?:\\/(.*?))?\\/$",
-						origin: "project",
-						artifactId: "function:shared" as Extract<
-							RoutePlan["routes"][number],
-							{ kind: "on-demand" }
-						>["artifactId"],
-					},
-				],
-			},
+			plan,
 		);
 		// The Gateway cannot tell which URLs the function serves, so the catch-all
 		// keeps its whole subtree, `/blog/news/missing.xml` included: Astro answers
@@ -5422,13 +5428,26 @@ describe("full review 6104919133 design decisions", () => {
 		const fallback = paths.find((path) =>
 			path.startsWith("/blog/news/{"),
 		);
-		const catchAll = paths.filter((path) =>
-			path.startsWith("/blog/{slug"),
+		const catchAll = paths.filter(
+			(path) =>
+				path.startsWith("/blog/{slug") ||
+				path.startsWith("/blog/{x}/{t"),
 		);
 		expect(fallback).toBeDefined();
-		expect(catchAll).toHaveLength(2);
+		expect(catchAll).toHaveLength(4);
 		for (const path of catchAll)
 			expect(path.length).toBe(fallback!.length + 1);
+		const integrations = catchAll.map(
+			(path) =>
+				template.paths[path]?.["x-yc-apigateway-any-method"]?.[
+					"x-yc-apigateway-integration"
+				],
+		);
+		expect(integrations[0]).toMatchObject({
+			type: "cloud_functions",
+		});
+		for (const integration of integrations)
+			expect(integration).toEqual(integrations[0]);
 	});
 });
 
