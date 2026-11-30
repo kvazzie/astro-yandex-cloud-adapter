@@ -202,9 +202,9 @@ function astroMatches(
  * extends it; a shared base such as `/docs` then does not pair `/docs/pages/1`
  * with `/docs/api/{id}`.
  */
-interface PrefixNode {
-	routes: GatewayRoute[];
-	children: Map<string, PrefixNode>;
+interface PrefixNode<Route> {
+	routes: Route[];
+	children: Map<string, PrefixNode<Route>>;
 }
 
 function literalPrefix(path: string): string[] {
@@ -216,10 +216,13 @@ function literalPrefix(path: string): string[] {
 	return prefix;
 }
 
-function prefixIndex(
-	routes: readonly GatewayRoute[],
-): PrefixNode {
-	const root: PrefixNode = { routes: [], children: new Map() };
+function prefixIndex<Route extends { path: string }>(
+	routes: readonly Route[],
+): PrefixNode<Route> {
+	const root: PrefixNode<Route> = {
+		routes: [],
+		children: new Map(),
+	};
 	for (const route of routes) {
 		let node = root;
 		for (const value of literalPrefix(route.path)) {
@@ -236,13 +239,13 @@ function prefixIndex(
 }
 
 /** The indexed routes that can overlap `path`. */
-function overlapCandidates(
+function overlapCandidates<Route>(
 	path: string,
-	root: PrefixNode,
-): GatewayRoute[] {
+	root: PrefixNode<Route>,
+): Route[] {
 	// Loops, not spreads: a bucket can exceed the argument limit.
-	const found: GatewayRoute[] = [];
-	let node: PrefixNode | undefined = root;
+	const found: Route[] = [];
+	let node: PrefixNode<Route> | undefined = root;
 	for (const value of literalPrefix(path)) {
 		for (const route of node.routes) found.push(route);
 		node = node.children.get(value);
@@ -299,7 +302,7 @@ function segmentIndex(
 function fixedCandidates(
 	path: string,
 	bySegments: SegmentIndex,
-	byPrefix: PrefixNode,
+	byPrefix: PrefixNode<GatewayRoute>,
 ): readonly GatewayRoute[] {
 	const parts = segments(path);
 	// A greedy segment can absorb any number of segments.
@@ -462,6 +465,37 @@ function fallbackName(objectKey: string): string {
 	return name;
 }
 
+/** Keeps a function path ahead of overlapping 404 fallbacks at the Gateway. */
+function prioritizeGreedyPath(
+	path: string,
+	fallbacks: PrefixNode<{ path: string }>,
+): string {
+	const rest = /\{([^{}+]+)\+\}/.exec(path);
+	if (!rest) return path;
+	let longest = path.length - 1;
+	for (const { path: fallback } of overlapCandidates(
+		path,
+		fallbacks,
+	))
+		if (
+			fallback.length > longest &&
+			overlappingPath(path, fallback) !== undefined
+		)
+			longest = fallback.length;
+	if (longest < path.length) return path;
+
+	// Yandex compares competing greedy paths by textual length. Extending the
+	// name preserves the match, and the bridge dispatches by the original URL.
+	const captures = new Set(
+		segments(path)
+			.filter(({ kind }) => kind === "parameter")
+			.map(({ value }) => value),
+	);
+	let name = rest[1]! + "_".repeat(longest - path.length + 1);
+	while (captures.has(name)) name += "_";
+	return path.replace(rest[0], `{${name}+}`);
+}
+
 /** Declares one stable pair of resource variables for each actual Function Artifact. */
 function functionVariables(
 	template: ApiGatewaySpecificationTemplate,
@@ -530,13 +564,17 @@ export function generateApiGatewaySpecificationTemplate(
 	}
 	const routes: GatewayRoute[] = [];
 	const recursive404 = manifest.modifiers.recursive404 === true;
-	// A loop, not a spread: a large 404 route can have more scopes than call arguments allow.
-	let fallbackLength = 0;
-	for (const { scope, objectKey } of manifest.routes.notFound)
-		fallbackLength = Math.max(
-			fallbackLength,
-			fallbackPath(scope, fallbackName(objectKey)).length,
-		);
+	const fallbacks = recursive404
+		? manifest.routes.notFound.map((scope) => {
+				const name = fallbackName(scope.objectKey);
+				return {
+					...scope,
+					name,
+					path: fallbackPath(scope.scope, name),
+				};
+			})
+		: [];
+	const fallbackIndex = prefixIndex(fallbacks);
 	// Indexes the plan once; a large prerendered route must not be searched per Manifest record.
 	const plannedByPattern = new Map<
 		string,
@@ -633,29 +671,12 @@ export function generateApiGatewaySpecificationTemplate(
 		// The deployment base is literal even when it looks like a parameter
 		// (`/[region]`); only Astro's route below it is converted.
 		const base = manifest.base;
-		let pattern =
+		const pattern =
 			base !== "/" &&
 			(route.pattern === base ||
 				route.pattern.startsWith(`${base}/`))
 				? `${literalGatewayPath(base)}${gatewayPattern(route.pattern.slice(base.length))}`
 				: gatewayPattern(route.pattern);
-		if (recursive404) {
-			// Yandex compares greedy routes by textual length. Keep real endpoint/page
-			// routes above every 404 fallback; the bridge dispatches by the original URL.
-			const captures = new Set(
-				segments(pattern)
-					.filter(({ kind }) => kind === "parameter")
-					.map(({ value }) => value),
-			);
-			pattern = pattern.replace(
-				/\{([^{}]+)\+\}/g,
-				(_match, name: string) => {
-					let padded = `${name}${"_".repeat(fallbackLength + 1)}`;
-					while (captures.has(padded)) padded += "_";
-					return `{${padded}+}`;
-				},
-			);
-		}
 		const planned = plannedRoute(route.pattern);
 		const policy = routeTrailingSlash(
 			route.kind,
@@ -672,7 +693,10 @@ export function generateApiGatewaySpecificationTemplate(
 					path.endsWith("/") ? path.slice(0, -1) : `${path}/`,
 				);
 		}
-		for (const path of paths) {
+		for (const spelling of paths) {
+			const path = fallbacks.length
+				? prioritizeGreedyPath(spelling, fallbackIndex)
+				: spelling;
 			const parameters = segments(path)
 				.filter(({ kind }) => kind !== "literal")
 				.map(({ value }) => ({
@@ -740,9 +764,7 @@ export function generateApiGatewaySpecificationTemplate(
 		const templatedRoutes = prefixIndex(
 			routes.filter(({ path }) => path.includes("{")),
 		);
-		for (const scope of manifest.routes.notFound) {
-			const name = fallbackName(scope.objectKey);
-			const path = fallbackPath(scope.scope, name);
+		for (const { name, path, objectKey, url } of fallbacks) {
 			const root = path.slice(0, -`/{${name}+}`.length);
 			const operation: GatewayOperation = {
 				parameters: [
@@ -762,7 +784,7 @@ export function generateApiGatewaySpecificationTemplate(
 				"x-yc-apigateway-integration": {
 					type: "object_storage",
 					bucket: "${var.bucket}",
-					object: literalObjectKey(scope.objectKey, scope.url),
+					object: literalObjectKey(objectKey, url),
 					service_account_id:
 						"${var.storage_service_account_id}",
 				},

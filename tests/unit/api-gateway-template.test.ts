@@ -418,6 +418,7 @@ describe("API Gateway template route precedence", () => {
 			0,
 			{
 				recursive404: true,
+				notFoundScope: "/docs/abcdefghijk",
 			},
 		);
 		for (const [path, item] of Object.entries(template.paths)) {
@@ -432,6 +433,79 @@ describe("API Gateway template route precedence", () => {
 		expect(Object.keys(template.paths)).toContain(
 			"/{id______}/{id_______+}",
 		);
+	});
+
+	it("keeps disjoint catch-alls within the Gateway specification size limit", () => {
+		// Keep the 404 object's key below 1024 bytes and each directory name
+		// short enough for the Client Artifact's filesystem.
+		const scope = `/docs/en/reference${`/${"x".repeat(180)}`.repeat(5)}`;
+		const url = `${scope}/404/`;
+		const plan: RoutePlan = {
+			base: "/",
+			trailingSlash: "always",
+			routes: [
+				{
+					kind: "prerendered",
+					routeKind: "page",
+					pattern: `${scope}/404`,
+					priority: 0,
+					patternRegex: `^${url}$`,
+					paths: [
+						{
+							url,
+							objectKey: `${url.slice(1)}index.html`,
+							artifactId: "client:primary" as Extract<
+								RoutePlan["routes"][number],
+								{ kind: "prerendered" }
+							>["paths"][number]["artifactId"],
+						},
+					],
+				},
+				...Array.from({ length: 900 }, (_, index) => {
+					const stem = `/api/v${index}`;
+					return {
+						kind: "on-demand" as const,
+						routeKind: "page" as const,
+						pattern: `${stem}/[...tail]`,
+						priority: index + 1,
+						patternRegex: `^${stem}(?:/(.*?))?/$`,
+						origin: "project" as const,
+						artifactId: "function:shared" as Extract<
+							RoutePlan["routes"][number],
+							{ kind: "on-demand" }
+						>["artifactId"],
+					};
+				}),
+			],
+		};
+		const manifest = defineDeploymentManifest({
+			schemaVersion: 1,
+			adapter: { version: "0.1.0-beta.0" },
+			target: Targets.ObjectStorageCloudFunctionsTarget,
+			modifiers: { apiGateway: true, recursive404: true },
+			gatewayTemplate: { path: "api-gateway.yaml" },
+			base: "/",
+			artifacts: {
+				client: { id: "client:primary", path: "client" },
+				functions: [
+					{
+						id: "function:shared",
+						path: "function",
+						runtime: "nodejs22",
+						entrypoint: "index.handler",
+					},
+				],
+			},
+			routes: manifestRoutes(plan, true),
+		});
+		encodeDeploymentManifest(manifest);
+		const template = generateApiGatewaySpecificationTemplate(
+			manifest,
+			plan,
+		);
+		expect(template.paths["/api/v899/{tail+}"]).toBeDefined();
+		expect(template.paths["/api/v899/{tail+}/"]).toBeDefined();
+		expect(template.paths[`${scope}/{_+}`]).toBeDefined();
 	});
 });
 
@@ -4431,6 +4505,60 @@ describe("full review 6103760585 regressions", () => {
 			paths: [{ url: "/empty/", objectKey: "empty/index.html" }],
 		});
 	});
+
+	it("uses Astro's route order for a bodyless page's public file when page patterns overlap", () => {
+		const clientDirectory = new URL("file:///build/client/");
+		const single = {
+			type: "page",
+			origin: "project",
+			pattern: "/docs/[id]",
+			isPrerendered: true,
+			patternRegex: /^\/docs\/([^/]+?)\/$/,
+		} as unknown as IntegrationResolvedRoute;
+		const rest = {
+			...single,
+			pattern: "/docs/[...tail]",
+			patternRegex: /^\/docs(?:\/(.*?))?\/$/,
+		};
+		// The first route's 204 leaves the public guide in place. The rest
+		// route matches that URL too, but only emitted the legacy page.
+		const guide = "docs/guide/index.html";
+		const legacy = "docs/legacy/page/index.html";
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory,
+			clientFiles: [guide, legacy],
+			clientHtml: new Map(),
+			pages: [
+				{ pathname: "docs/guide/" },
+				{ pathname: "docs/legacy/page/" },
+			],
+			resolvedRoutes: [single, rest],
+			emittedAssets: new Map([
+				[rest.pattern, [new URL(legacy, clientDirectory)]],
+			]),
+			hasFunction: false,
+			trailingSlash: "always",
+			buildFormat: "directory",
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
+		expect(
+			plan.routes.find(
+				({ pattern }) => pattern === single.pattern,
+			),
+		).toMatchObject({
+			paths: [{ url: "/docs/guide/", objectKey: guide }],
+		});
+		expect(
+			plan.routes.find(
+				({ pattern }) => pattern === rest.pattern,
+			),
+		).toMatchObject({
+			paths: [{ url: "/docs/legacy/page/", objectKey: legacy }],
+		});
+	});
 });
 
 describe("full review 6103991332 regressions", () => {
@@ -5217,15 +5345,50 @@ describe("full review 6104919133 regressions", () => {
 
 describe("full review 6104919133 design decisions", () => {
 	it("lets an on-demand catch-all keep every URL below it, ahead of a nested recursive 404 scope", () => {
-		const clientId = "client:primary" as Extract<
-			RoutePlan["routes"][number],
-			{ kind: "prerendered" }
-		>["paths"][number]["artifactId"];
+		const clientDirectory = new URL("file:///build/client/");
+		const notFoundFile = "blog/news/404/index.html";
 		const notFound = {
-			url: "/blog/news/404/",
-			objectKey: "blog/news/404/index.html",
-			artifactId: clientId,
-		};
+			type: "page",
+			origin: "project",
+			pattern: "/blog/news/404",
+			patternRegex: /^\/blog\/news\/404\/$/,
+			isPrerendered: true,
+		} as unknown as IntegrationResolvedRoute;
+		const plan = reconcileRoutes({
+			base: "/",
+			clientDirectory,
+			clientFiles: [notFoundFile],
+			clientHtml: new Map(),
+			pages: [{ pathname: "blog/news/404/" }],
+			resolvedRoutes: [
+				notFound,
+				{
+					...notFound,
+					pattern: "/blog/[x]/[...t]",
+					patternRegex: /^\/blog\/([^/]+?)(?:\/(.*?))?\/$/,
+					isPrerendered: false,
+				},
+				{
+					...notFound,
+					pattern: "/blog/[...slug]",
+					patternRegex: /^\/blog(?:\/(.*?))?\/$/,
+					isPrerendered: false,
+				},
+			],
+			emittedAssets: new Map([
+				[
+					notFound.pattern,
+					[new URL(notFoundFile, clientDirectory)],
+				],
+			]),
+			hasFunction: true,
+			trailingSlash: "always",
+			buildFormat: "directory",
+			recursive404: true,
+			hasServerIslands: false,
+			hasRuntimeImages: false,
+			imageEndpoint: "/_image",
+		});
 		const manifest = defineDeploymentManifest({
 			schemaVersion: 1,
 			adapter: { version: "0.1.0-beta.0" },
@@ -5244,46 +5407,17 @@ describe("full review 6104919133 design decisions", () => {
 					},
 				],
 			},
-			routes: {
-				prerendered: [{ kind: "page", ...notFound }],
-				onDemand: [
-					{
-						kind: "page",
-						pattern: "/blog/[...slug]",
-						artifactId: "function:shared",
-					},
-				],
-				notFound: [{ scope: "/blog/news", ...notFound }],
-			},
+			routes: manifestRoutes(plan, true),
 		});
+		encodeDeploymentManifest(manifest);
+		expect(
+			manifest.routes.onDemand.map(
+				({ artifactId }) => artifactId,
+			),
+		).toEqual(["function:shared", "function:shared"]);
 		const template = generateApiGatewaySpecificationTemplate(
 			manifest,
-			{
-				base: "/",
-				trailingSlash: "always",
-				routes: [
-					{
-						kind: "prerendered",
-						routeKind: "page",
-						pattern: "/blog/news/404",
-						priority: 0,
-						patternRegex: "^\\/blog\\/news\\/404\\/$",
-						paths: [notFound],
-					},
-					{
-						kind: "on-demand",
-						routeKind: "page",
-						pattern: "/blog/[...slug]",
-						priority: 1,
-						patternRegex: "^\\/blog(?:\\/(.*?))?\\/$",
-						origin: "project",
-						artifactId: "function:shared" as Extract<
-							RoutePlan["routes"][number],
-							{ kind: "on-demand" }
-						>["artifactId"],
-					},
-				],
-			},
+			plan,
 		);
 		// The Gateway cannot tell which URLs the function serves, so the catch-all
 		// keeps its whole subtree, `/blog/news/missing.xml` included: Astro answers
@@ -5294,13 +5428,26 @@ describe("full review 6104919133 design decisions", () => {
 		const fallback = paths.find((path) =>
 			path.startsWith("/blog/news/{"),
 		);
-		const catchAll = paths.find(
+		const catchAll = paths.filter(
 			(path) =>
-				path.startsWith("/blog/{slug") && path.endsWith("+}"),
+				path.startsWith("/blog/{slug") ||
+				path.startsWith("/blog/{x}/{t"),
 		);
 		expect(fallback).toBeDefined();
-		expect(catchAll).toBeDefined();
-		expect(catchAll!.length).toBeGreaterThan(fallback!.length);
+		expect(catchAll).toHaveLength(4);
+		for (const path of catchAll)
+			expect(path.length).toBe(fallback!.length + 1);
+		const integrations = catchAll.map(
+			(path) =>
+				template.paths[path]?.["x-yc-apigateway-any-method"]?.[
+					"x-yc-apigateway-integration"
+				],
+		);
+		expect(integrations[0]).toMatchObject({
+			type: "cloud_functions",
+		});
+		for (const integration of integrations)
+			expect(integration).toEqual(integrations[0]);
 	});
 });
 
