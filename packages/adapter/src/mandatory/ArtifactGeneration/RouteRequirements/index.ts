@@ -536,6 +536,10 @@ interface DocumentReferences {
 const executableScriptType =
 	/^(?:|module|(?:text|application)\/(?:x-)?(?:java|ecma)script|text\/(?:jscript|livescript)|text\/javascript1\.[0-5])$/i;
 
+/** SVG presentation attributes whose value can be a CSS `url()` reference. */
+const svgUrlAttribute =
+	/^(?:mask|clip-path|filter|fill|stroke|marker|marker-start|marker-mid|marker-end|cursor)$/;
+
 // Resource attributes, plus `data-src`, the common lazy-loading source.
 const urlAttribute = /^(?:src|href|poster|content|data-src)$/;
 const cssWhitespace = /[\t\n\f\r ]/;
@@ -908,7 +912,12 @@ function parseReferences(
 					node.namespaceURI === html.NS.HTML)
 			)
 				references.urls.push(value);
-			if (name === "style")
+			if (
+				name === "style" ||
+				// SVG presentation attributes that take a CSS `url()` resource.
+				(node.namespaceURI === html.NS.SVG &&
+					svgUrlAttribute.test(name))
+			)
 				for (const url of cssUrls(value))
 					references.urls.push(url);
 		}
@@ -1309,7 +1318,11 @@ function requestsServerIsland(
 	documents: readonly ClientDocument[],
 	base: string,
 	site: string | undefined,
+	routePattern: RegExp | undefined,
 ): boolean {
+	// Astro 7.1.6 registers `/_server-islands/[name]`: one segment below it.
+	const pattern =
+		routePattern ?? /^\/_server-islands\/([^/]+?)\/?$/;
 	const origin = site ? new URL(site).origin : unknownOrigin;
 	const prefix = withBase(base, "/_server-islands/");
 	for (const document of documents) {
@@ -1333,7 +1346,8 @@ function requestsServerIsland(
 						: undefined;
 					if (
 						resolved?.origin === origin &&
-						resolved.pathname.startsWith(prefix)
+						resolved.pathname.startsWith(prefix) &&
+						matchesRoute(resolved.pathname, base, pattern)
 					)
 						return true;
 				}
@@ -1367,6 +1381,7 @@ function isActiveInternalRoute(
 				clientDocuments,
 				evidence.base,
 				evidence.site,
+				route.patternRegex,
 			)
 		);
 	// Astro 7.1.6 registers two internal endpoints, actions and the image

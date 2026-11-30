@@ -260,6 +260,70 @@ function overlapCandidates(
 }
 
 /**
+ * Fixed paths indexed by segment count and by the literal at each position.
+ * A templated path without a greedy segment overlaps a fixed path only with
+ * the same segment count and the same literal at each of its literal
+ * positions, so `/posts/{id}/section1` never meets `/posts/p1/summary`.
+ */
+type SegmentIndex = Map<
+	number,
+	Map<number, Map<string, GatewayRoute[]>>
+>;
+
+function segmentIndex(
+	routes: readonly GatewayRoute[],
+): SegmentIndex {
+	const index: SegmentIndex = new Map();
+	for (const route of routes) {
+		const parts = segments(route.path);
+		let positions = index.get(parts.length);
+		if (!positions) {
+			positions = new Map();
+			index.set(parts.length, positions);
+		}
+		for (const [position, { value }] of parts.entries()) {
+			let literals = positions.get(position);
+			if (!literals) {
+				literals = new Map();
+				positions.set(position, literals);
+			}
+			const bucket = literals.get(value) ?? [];
+			bucket.push(route);
+			literals.set(value, bucket);
+		}
+	}
+	return index;
+}
+
+/** The fixed paths that can overlap `path`. */
+function fixedCandidates(
+	path: string,
+	bySegments: SegmentIndex,
+	byPrefix: PrefixNode,
+): readonly GatewayRoute[] {
+	const parts = segments(path);
+	// A greedy segment can absorb any number of segments.
+	if (parts.some(({ kind }) => kind === "rest"))
+		return overlapCandidates(path, byPrefix);
+	const positions = bySegments.get(parts.length);
+	if (!positions) return [];
+	let smallest: readonly GatewayRoute[] | undefined;
+	for (const [position, { kind, value }] of parts.entries()) {
+		if (kind !== "literal") continue;
+		const bucket = positions.get(position)?.get(value) ?? [];
+		if (!smallest || bucket.length < smallest.length)
+			smallest = bucket;
+		if (!smallest.length) return [];
+	}
+	if (smallest) return smallest;
+	// Only parameters: every fixed path of that length is a candidate.
+	const all: GatewayRoute[] = [];
+	for (const route of positions.get(0)?.values() ?? [])
+		for (const item of route) all.push(item);
+	return all;
+}
+
+/**
  * Requires every overlap between different Serving Artifacts to keep Astro's
  * winner. Their order matters only for a URL Astro can match with both routes.
  */
@@ -283,6 +347,7 @@ function validatePriorities(
 	const groups = [...templated.values()];
 	const indexedGroups = groups.map(prefixIndex);
 	const indexedFixed = prefixIndex(fixed);
+	const fixedBySegments = segmentIndex(fixed);
 	for (const [groupIndex, group] of groups.entries()) {
 		const later = indexedGroups.slice(groupIndex + 1);
 		for (const a of group)
@@ -290,7 +355,11 @@ function validatePriorities(
 				...later.flatMap((root) =>
 					overlapCandidates(a.path, root),
 				),
-				...overlapCandidates(a.path, indexedFixed),
+				...fixedCandidates(
+					a.path,
+					fixedBySegments,
+					indexedFixed,
+				),
 			]) {
 				if (a.artifactId === b.artifactId) continue;
 				if (!a.matchedByAstro || !b.matchedByAstro) continue;
