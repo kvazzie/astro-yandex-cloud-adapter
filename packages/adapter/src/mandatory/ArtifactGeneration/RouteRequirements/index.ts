@@ -2162,9 +2162,8 @@ function publicFileRoute(
 			route.pattern.replace(/\/$/, "") ===
 			url.replace(/\/$/, ""),
 	);
-	return (
-		exact ?? (matches.length === 1 ? matches[0] : undefined)
-	);
+	// The resolved routes are already in Astro's precedence order.
+	return exact ?? matches[0];
 }
 
 function compareCodeUnits(a: string, b: string): number {
