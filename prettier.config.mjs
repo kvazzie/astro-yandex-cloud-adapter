@@ -21,7 +21,6 @@ export default {
         "packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts",
         "packages/adapter/src/conditional/FunctionArtifact/Dependency/Source.ts",
         "packages/adapter/src/conditional/FunctionArtifact/Dependency/index.ts",
-        "packages/adapter/src/mandatory/ArtifactGeneration/RouteRequirements/Errors.ts",
         "packages/adapter/src/mandatory/ArtifactGeneration/RouteRequirements/index.ts",
         "packages/adapter/src/mandatory/DeploymentManifest/Schema.ts",
         "packages/adapter/src/mandatory/DeploymentManifest/index.ts",
