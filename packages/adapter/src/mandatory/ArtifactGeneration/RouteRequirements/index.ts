@@ -838,10 +838,12 @@ function documentReferences(
 		}
 		return { tree, noscript };
 	};
-	const withoutScripting = parseTree(false);
-	const references = withoutScripting.noscript
-		? [...withoutScripting.tree, ...parseTree(true).tree]
-		: withoutScripting.tree;
+	// The scripting-enabled parse is the page as a browser runs it; the
+	// scripting-disabled one adds what `<noscript>` declares.
+	const withScripting = parseTree(true);
+	const references = withScripting.noscript
+		? [...withScripting.tree, ...parseTree(false).tree]
+		: withScripting.tree;
 	parsedDocuments.set(document, {
 		html: document.html,
 		references,
@@ -951,8 +953,10 @@ function parseReferences(
 			}
 			// A data block such as `type="text/plain"` never runs; Astro's island
 			// script is a module.
-			// A script with `src` runs the external file, not its text.
+			// A script with `src` runs the external file, not its text, and no
+			// script runs where scripting is disabled (a sandboxed frame).
 			if (
+				scriptingEnabled &&
 				node.tagName === "script" &&
 				attribute(node, "src") === undefined &&
 				executableScriptType.test(
