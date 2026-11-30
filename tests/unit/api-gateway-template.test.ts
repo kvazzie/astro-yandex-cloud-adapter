@@ -483,6 +483,16 @@ describe("completed-build route requirements", () => {
 			required: true,
 		},
 		{
+			html: '<link rel="compression-dictionary" href="/_image?href=x">',
+			required: true,
+		},
+		{
+			html: `<meta http-equiv="Content-Security-Policy" content="base-uri https://app.example">
+				<base href="/"><img src="_image?href=x">`,
+			url: "/docs/page/",
+			required: true,
+		},
+		{
 			html: `<meta http-equiv="Content-Security-Policy" content="base-uri 'none'">
 				<base href="https://cdn.example/"><img src="/_image?href=x">`,
 			required: true,
@@ -1952,6 +1962,22 @@ describe("completed-build route requirements", () => {
 				pathname: "help/404/",
 				html: '<img src="_image?href=x">',
 				base: "/docs",
+				recursive404: true,
+			}),
+		).toBe(true);
+	});
+
+	it("keeps evidence on recursive 404 paths that a path-specific CSP excludes", () => {
+		expect(
+			scanEvidence({
+				pattern: "/404",
+				file: "404/index.html",
+				pathname: "404/",
+				html: `<meta http-equiv="Content-Security-Policy"
+						content="base-uri https://app.example/docs/_/assets/ https://app.example/docs/_image/assets/ https://app.example/docs/404/assets/">
+					<base href="assets/"><img src="../_image?href=x">`,
+				base: "/docs",
+				site: "https://app.example/",
 				recursive404: true,
 			}),
 		).toBe(true);

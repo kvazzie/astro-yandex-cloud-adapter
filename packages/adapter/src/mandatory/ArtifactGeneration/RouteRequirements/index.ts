@@ -592,6 +592,7 @@ const htmlWhitespace = /[\t\n\f\r ]+/;
 const fetchedLinkRelations = new Set([
 	"apple-touch-icon",
 	"apple-touch-icon-precomposed",
+	"compression-dictionary",
 	"icon",
 	"manifest",
 	"mask-icon",
@@ -976,7 +977,7 @@ function parseReferences(
 					!(
 						name === "href" &&
 						(isBase ||
-							(isLink &&
+							(linkRelations.includes("canonical") &&
 								!linkRelations.some((relation) =>
 									fetchedLinkRelations.has(relation),
 								)))
@@ -1104,10 +1105,14 @@ function parseReferences(
 	return { references, srcdocs };
 }
 
+const cspHostSource =
+	/^(?:([a-z][a-z\d+.-]*:)\/\/)?(\*|(?:\*\.)?[a-z\d.-]+)(?::(\*|\d+))?(\/[^?#]*)?$/i;
+
 function matchesBaseSource(
 	source: string,
 	url: URL,
 	origin: URL,
+	ignorePath = false,
 ): boolean {
 	const keyword = source.toLowerCase();
 	if (keyword === "*")
@@ -1135,10 +1140,7 @@ function matchesBaseSource(
 		(scheme === "wss:" && url.protocol === "https:");
 	if (/^[a-z][a-z\d+.-]*:$/.test(keyword))
 		return matchesScheme(keyword);
-	const hostSource =
-		/^(?:([a-z][a-z\d+.-]*:)\/\/)?(\*|(?:\*\.)?[a-z\d.-]+)(?::(\*|\d+))?(\/[^?#]*)?$/i.exec(
-			source,
-		);
+	const hostSource = cspHostSource.exec(source);
 	if (!hostSource) return false;
 	const [, scheme, host, port, path] = hostSource;
 	const hostname = host!.toLowerCase();
@@ -1168,7 +1170,7 @@ function matchesBaseSource(
 			: port !== "*" && Number(port) !== actualPort
 	)
 		return false;
-	if (!path || path === "/") return true;
+	if (ignorePath || !path || path === "/") return true;
 	// CSP percent-decodes each segment independently, leaving encoded
 	// separators within the segment in which they occur.
 	const decodeSegment = (value: string) =>
@@ -1190,44 +1192,108 @@ function matchesBaseSource(
 	);
 }
 
+/** A sampled path or unknown deployment origin can make a CSP decision indeterminate. */
+function basePolicyDecision(
+	policy: BasePolicy,
+	url: URL,
+	origin: URL,
+	originKnown: boolean,
+	pathVaries: boolean,
+): boolean | undefined {
+	let possible = false;
+	for (const source of policy) {
+		const host = cspHostSource.exec(source);
+		const scheme = host?.[1] ?? "";
+		const deploymentSource =
+			(host && /^(?:|https?:|wss?:)$/i.test(scheme)) ||
+			/^(?:https:|wss:)$/i.test(source);
+		const dependsOnSite =
+			!originKnown &&
+			((url.origin === origin.origin && deploymentSource) ||
+				(url.origin !== origin.origin &&
+					/^https?:$/.test(url.protocol) &&
+					source.toLowerCase() === "'self'"));
+		const sourcePath = host?.[4];
+		const dependsOnPath =
+			pathVaries &&
+			sourcePath &&
+			sourcePath !== "/" &&
+			matchesBaseSource(source, url, origin, true);
+		if (dependsOnSite || dependsOnPath) possible = true;
+		else if (matchesBaseSource(source, url, origin)) return true;
+	}
+	return possible ? undefined : false;
+}
+
 /**
  * The URLs that relative references in a document resolve against: each public
  * document URL, or the first `<base href>` resolved against it, as in a browser.
  * The browser falls back to the document URL for a `data:` or `javascript:` base.
  */
-function documentBases(
+function* documentBases(
 	urls: readonly string[],
 	hrefs: readonly DocumentBase[],
 	origin: string,
-): string[] {
-	const appOrigin = hrefs.some(
-		({ policies }) => policies.length > 0,
-	)
-		? new URL(origin)
-		: undefined;
-	return urls.map((url) => {
-		// A browser ignores a data:, javascript: or unparsable base, keeping the
-		// base it had; each srcdoc document's base resolves against its parent's.
-		let base = `${origin}${url}`;
+	document: ClientDocument,
+	originKnown: boolean,
+): Iterable<string> {
+	if (!hrefs.length) {
+		for (const url of urls) yield `${origin}${url}`;
+		return;
+	}
+	const appOrigin = new URL(origin);
+	const direct =
+		document.fallbackScope === undefined
+			? undefined
+			: new Set(document.urls);
+	for (const url of urls) {
+		let bases = new Map([
+			[
+				`${origin}${url}`,
+				direct !== undefined && !direct.has(url),
+			],
+		]);
 		for (const { href, policies } of hrefs) {
-			const next = URL.canParse(href, base)
-				? new URL(href, base)
-				: undefined;
-			if (
-				next &&
-				next.protocol !== "data:" &&
-				next.protocol !== "javascript:" &&
-				(!appOrigin ||
-					policies.every((sources) =>
-						sources.some((source) =>
-							matchesBaseSource(source, next, appOrigin),
-						),
-					))
-			)
-				base = next.href;
+			const updated = new Map<string, boolean>();
+			const keep = (base: string, varies: boolean) =>
+				updated.set(base, varies || updated.get(base) === true);
+			for (const [base, varies] of bases) {
+				const next = URL.canParse(href, base)
+					? new URL(href, base)
+					: undefined;
+				// The browser retains the fallback for unusable base URLs.
+				if (
+					!next ||
+					next.protocol === "data:" ||
+					next.protocol === "javascript:"
+				) {
+					keep(base, varies);
+					continue;
+				}
+				const nextVaries =
+					varies &&
+					!pathIndependent(href, new URL(base).protocol);
+				let allowed = true;
+				let blocked = false;
+				for (const policy of policies) {
+					const result = basePolicyDecision(
+						policy,
+						next,
+						appOrigin,
+						originKnown,
+						nextVaries,
+					);
+					allowed &&= result !== false;
+					blocked ||= result !== true;
+				}
+				// Preserve both branches while a policy decision is indeterminate.
+				if (allowed) keep(next.href, nextVaries);
+				if (blocked) keep(base, varies);
+			}
+			bases = updated;
 		}
-		return base;
-	});
+		yield* bases.keys();
+	}
 }
 
 /**
@@ -1348,6 +1414,24 @@ function urlInput(value: string): string {
 	return value.slice(start, end).replace(/[\t\n\r]/g, "");
 }
 
+// Root-relative URLs and absolute URLs with an authority or another scheme
+// do not depend on the document path. Same-scheme `https:x` is still relative.
+function pathIndependent(
+	value: string,
+	protocol: string,
+): boolean {
+	const trimmed = urlInput(value);
+	if (/^[\\/]/.test(trimmed)) return true;
+	const scheme = /^([A-Za-z][A-Za-z\d+.-]*):(.*)$/s.exec(
+		trimmed,
+	);
+	return (
+		scheme !== null &&
+		(`${scheme[1]!.toLowerCase()}:` !== protocol ||
+			/^[\\/]/.test(scheme[2]!))
+	);
+}
+
 /**
  * The URLs a document answers when resolving `reference`. A recursive 404 page
  * also answers every missing URL below its scope, so a relative reference can
@@ -1362,22 +1446,7 @@ function servedUrls(
 	endpoint?: string,
 ): readonly string[] {
 	if (document.fallbackScope === undefined) return document.urls;
-	// A root-relative URL, or an absolute one with an authority or another
-	// scheme, resolves the same from every depth. A same-scheme `https:x`
-	// stays relative to the document path.
-	const pathIndependent = (value: string) => {
-		const trimmed = urlInput(value);
-		if (/^[\\/]/.test(trimmed)) return true;
-		const scheme = /^([A-Za-z][A-Za-z\d+.-]*):(.*)$/s.exec(
-			trimmed,
-		);
-		if (!scheme) return false;
-		// Only the document's own scheme makes `scheme:path` relative.
-		return (
-			`${scheme[1]!.toLowerCase()}:` !==
-				new URL(origin).protocol || /^[\\/]/.test(scheme[2]!)
-		);
-	};
+	const { protocol } = new URL(origin);
 	// A browser ignores a data:, javascript: or unparsable base and keeps the
 	// one it had, so such a base neither fixes the depth nor climbs. Any base in
 	// the chain that does not depend on the page path fixes every later one.
@@ -1390,12 +1459,14 @@ function servedUrls(
 		({ policies }) => policies.length === 0,
 	);
 	if (
-		pathIndependent(reference) ||
-		unrestricted.some(({ href }) => pathIndependent(href))
+		pathIndependent(reference, protocol) ||
+		unrestricted.some(({ href }) =>
+			pathIndependent(href, protocol),
+		)
 	)
 		return document.urls;
 	const relative = validBases.filter(
-		({ href }) => !pathIndependent(href),
+		({ href }) => !pathIndependent(href, protocol),
 	);
 	const scope =
 		document.fallbackScope === "/" ? "" : document.fallbackScope;
@@ -1515,6 +1586,8 @@ function requestsEndpoint(
 					],
 					references.bases,
 					origin,
+					document,
+					site !== undefined,
 				)) {
 					const resolved = URL.canParse(reference, base)
 						? new URL(reference, base)
@@ -1565,6 +1638,8 @@ function requestsServerIsland(
 					),
 					references.bases,
 					origin,
+					document,
+					site !== undefined,
 				)) {
 					const resolved = URL.canParse(target, documentBase)
 						? new URL(target, documentBase)
