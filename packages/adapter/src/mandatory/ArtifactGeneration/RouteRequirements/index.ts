@@ -1113,6 +1113,7 @@ function matchesBaseSource(
 	url: URL,
 	origin: URL,
 	ignorePath = false,
+	allowPortUpgrade = false,
 ): boolean {
 	const keyword = source.toLowerCase();
 	if (keyword === "*")
@@ -1164,10 +1165,19 @@ function matchesBaseSource(
 				? 21
 				: undefined;
 	const actualPort = url.port ? Number(url.port) : defaultPort;
+	// Chromium also permits an HTTP default port to upgrade with the scheme.
+	const upgradedPort =
+		allowPortUpgrade &&
+		(scheme?.toLowerCase() ?? origin.protocol) === "http:" &&
+		url.protocol === "https:" &&
+		actualPort === 443 &&
+		Number(port) === 80;
 	if (
 		port === undefined
 			? url.port !== ""
-			: port !== "*" && Number(port) !== actualPort
+			: port !== "*" &&
+				Number(port) !== actualPort &&
+				!upgradedPort
 	)
 		return false;
 	if (ignorePath || !path || path === "/") return true;
@@ -1192,37 +1202,108 @@ function matchesBaseSource(
 	);
 }
 
-/** A sampled path or unknown deployment origin can make a CSP decision indeterminate. */
+/** A synthetic 404 path can leave the policy's path match indeterminate. */
 function basePolicyDecision(
 	policy: BasePolicy,
 	url: URL,
 	origin: URL,
-	originKnown: boolean,
 	pathVaries: boolean,
+	allowPortUpgrade: boolean,
 ): boolean | undefined {
 	let possible = false;
 	for (const source of policy) {
-		const host = cspHostSource.exec(source);
-		const scheme = host?.[1] ?? "";
-		const deploymentSource =
-			(host && /^(?:|https?:|wss?:)$/i.test(scheme)) ||
-			/^(?:https:|wss:)$/i.test(source);
-		const dependsOnSite =
-			!originKnown &&
-			((url.origin === origin.origin && deploymentSource) ||
-				(url.origin !== origin.origin &&
-					/^https?:$/.test(url.protocol) &&
-					source.toLowerCase() === "'self'"));
-		const sourcePath = host?.[4];
-		const dependsOnPath =
+		const sourcePath = cspHostSource.exec(source)?.[4];
+		if (
 			pathVaries &&
 			sourcePath &&
 			sourcePath !== "/" &&
-			matchesBaseSource(source, url, origin, true);
-		if (dependsOnSite || dependsOnPath) possible = true;
-		else if (matchesBaseSource(source, url, origin)) return true;
+			matchesBaseSource(
+				source,
+				url,
+				origin,
+				true,
+				allowPortUpgrade,
+			)
+		)
+			possible = true;
+		else if (
+			matchesBaseSource(
+				source,
+				url,
+				origin,
+				false,
+				allowPortUpgrade,
+			)
+		)
+			return true;
 	}
 	return possible ? undefined : false;
+}
+
+const cspOriginSamples = new WeakMap<
+	readonly DocumentBase[],
+	URL[]
+>();
+
+/** A fixed deployment origin must be used for every policy in a base chain. */
+function policyOrigins(
+	hrefs: readonly DocumentBase[],
+	placeholder: URL,
+): readonly URL[] {
+	const cached = cspOriginSamples.get(hrefs);
+	if (cached) return cached;
+	const hosts = new Set([placeholder.hostname]);
+	const wildcardSuffixes = new Set<string>();
+	const ports = new Set(["", "80", "443"]);
+	for (const { href, policies } of hrefs) {
+		// A literal base can match 'self' when the deployment uses its origin.
+		if (URL.canParse(href, placeholder)) {
+			const base = new URL(href, placeholder);
+			if (base.hostname) hosts.add(base.hostname);
+			ports.add(base.port);
+		}
+		for (const policy of policies)
+			for (const source of policy) {
+				const host = cspHostSource.exec(source);
+				if (!host) continue;
+				const hostname = host[2]!.toLowerCase();
+				if (hostname.startsWith("*."))
+					wildcardSuffixes.add(hostname.slice(1));
+				else if (hostname !== "*") hosts.add(hostname);
+				if (host[3] && host[3] !== "*")
+					ports.add(String(Number(host[3])));
+			}
+	}
+	// One new label represents the hosts matching a suffix without matching
+	// narrower suffixes or a separately listed host.
+	let label = "csp";
+	while (
+		[...hosts, ...wildcardSuffixes].some((host) =>
+			host.split(".").includes(label),
+		)
+	)
+		label += "-x";
+	for (const suffix of wildcardSuffixes)
+		hosts.add(`${label}${suffix}`);
+	let unlistedPort = 49152;
+	while (
+		unlistedPort <= 65535 &&
+		ports.has(String(unlistedPort))
+	)
+		unlistedPort++;
+	if (unlistedPort <= 65535) ports.add(String(unlistedPort));
+	const origins = new Map<string, URL>();
+	for (const hostname of hosts)
+		for (const port of ports)
+			for (const scheme of ["http", "https"]) {
+				const value = `${scheme}://${hostname}${port ? `:${port}` : ""}`;
+				if (!URL.canParse(value)) continue;
+				const url = new URL(value);
+				origins.set(url.origin, url);
+			}
+	const result = [...origins.values()];
+	cspOriginSamples.set(hrefs, result);
+	return result;
 }
 
 /**
@@ -1246,54 +1327,93 @@ function* documentBases(
 		document.fallbackScope === undefined
 			? undefined
 			: new Set(document.urls);
+	const policies = hrefs.flatMap(({ policies }) => policies);
+	const origins =
+		originKnown || !policies.length
+			? [appOrigin]
+			: policyOrigins(hrefs, appOrigin);
+	const portModes = policies.some((sources) =>
+		sources.some(
+			(source) => Number(cspHostSource.exec(source)?.[3]) === 80,
+		),
+	)
+		? [false, true]
+		: [false];
 	for (const url of urls) {
-		let bases = new Map([
-			[
-				`${origin}${url}`,
-				direct !== undefined && !direct.has(url),
-			],
-		]);
-		for (const { href, policies } of hrefs) {
-			const updated = new Map<string, boolean>();
-			const keep = (base: string, varies: boolean) =>
-				updated.set(base, varies || updated.get(base) === true);
-			for (const [base, varies] of bases) {
-				const next = URL.canParse(href, base)
-					? new URL(href, base)
-					: undefined;
-				// The browser retains the fallback for unusable base URLs.
-				if (
-					!next ||
-					next.protocol === "data:" ||
-					next.protocol === "javascript:"
-				) {
-					keep(base, varies);
-					continue;
-				}
-				const nextVaries =
-					varies &&
-					!pathIndependent(href, new URL(base).protocol);
-				let allowed = true;
-				let blocked = false;
-				for (const policy of policies) {
-					const result = basePolicyDecision(
-						policy,
-						next,
-						appOrigin,
-						originKnown,
-						nextVaries,
-					);
-					allowed &&= result !== false;
-					blocked ||= result !== true;
-				}
-				// Preserve both branches while a policy decision is indeterminate.
-				if (allowed) keep(next.href, nextVaries);
-				if (blocked) keep(base, varies);
-			}
-			bases = updated;
-		}
-		yield* bases.keys();
+		const results = new Set<string>();
+		for (const policyOrigin of origins)
+			for (const allowPortUpgrade of portModes)
+				for (const resolved of resolveDocumentBases(
+					url,
+					hrefs,
+					appOrigin,
+					policyOrigin,
+					direct !== undefined && !direct.has(url),
+					allowPortUpgrade,
+				))
+					results.add(resolved);
+		yield* results;
 	}
+}
+
+function resolveDocumentBases(
+	url: string,
+	hrefs: readonly DocumentBase[],
+	appOrigin: URL,
+	policyOrigin: URL,
+	pathVaries: boolean,
+	allowPortUpgrade: boolean,
+): Iterable<string> {
+	let bases = new Map([
+		[`${appOrigin.origin}${url}`, pathVaries],
+	]);
+	for (const { href, policies } of hrefs) {
+		const updated = new Map<string, boolean>();
+		const keep = (base: string, varies: boolean) =>
+			updated.set(base, varies || updated.get(base) === true);
+		for (const [base, varies] of bases) {
+			const next = URL.canParse(href, base)
+				? new URL(href, base)
+				: undefined;
+			// The browser retains the fallback for unusable base URLs.
+			if (
+				!next ||
+				next.protocol === "data:" ||
+				next.protocol === "javascript:"
+			) {
+				keep(base, varies);
+				continue;
+			}
+			const nextVaries =
+				varies && !pathIndependent(href, new URL(base).protocol);
+			let allowed = true;
+			let blocked = false;
+			let policyTarget = next;
+			if (
+				next.origin === appOrigin.origin &&
+				policyOrigin.origin !== appOrigin.origin
+			) {
+				policyTarget = new URL(policyOrigin);
+				policyTarget.pathname = next.pathname;
+			}
+			for (const policy of policies) {
+				const result = basePolicyDecision(
+					policy,
+					policyTarget,
+					policyOrigin,
+					nextVaries,
+					allowPortUpgrade,
+				);
+				allowed &&= result !== false;
+				blocked ||= result !== true;
+			}
+			// Preserve both branches while a policy decision is indeterminate.
+			if (allowed) keep(next.href, nextVaries);
+			if (blocked) keep(base, varies);
+		}
+		bases = updated;
+	}
+	return bases.keys();
 }
 
 /**
@@ -1487,35 +1607,48 @@ function servedUrls(
 		).split(/[\\/]/);
 	const isUp = (segment: string) =>
 		/^(?:\.|%2e){2}$/i.test(segment);
-	// The levels the chain climbs above the page's directory, after a `..`
-	// cancels a named segment before it (`a/../`), which bounds the samples.
-	const netClimbOf = (bases: readonly DocumentBase[]) => {
-		let netClimb = 0;
+	// Each relative URL removes some directory segments and then adds others.
+	const pathEffect = (value: string) => {
+		let climb = 0;
 		let named = 0;
-		for (const value of [
-			...bases.map(({ href }) => href),
-			reference,
-		]) {
-			const segments = pathSegments(value);
-			for (const [index, segment] of segments.entries()) {
-				if (isUp(segment)) {
-					if (named > 0) named--;
-					else netClimb++;
-				} else if (
-					index < segments.length - 1 &&
-					!/^(?:\.|%2e)$/i.test(segment)
-				)
-					// A final named segment is a file name, never a directory to climb.
-					named++;
-			}
+		const segments = pathSegments(value);
+		for (const [index, segment] of segments.entries()) {
+			if (isUp(segment)) {
+				if (named > 0) named--;
+				else climb++;
+			} else if (
+				index < segments.length - 1 &&
+				!/^(?:\.|%2e)$/i.test(segment)
+			)
+				// A final named segment is a file name, not a new directory.
+				named++;
 		}
-		return netClimb;
+		return { climb, named };
 	};
-	const climbs = new Set([netClimbOf(relative)]);
-	// When a policy rejects a relative base, the fallback can climb a
-	// different number of levels than the same reference through that base.
-	if (relative.length !== unrestricted.length)
-		climbs.add(netClimbOf(unrestricted));
+	// Collapse base chains with the same effect on the document path. A base
+	// subject to CSP can be skipped independently of the other base elements.
+	let states = new Map([["0:0", { climb: 0, named: 0 }]]);
+	for (const { href, policies } of relative) {
+		const effect = pathEffect(href);
+		const next = policies.length
+			? new Map(states)
+			: new Map<string, typeof effect>();
+		for (const state of states.values()) {
+			const climb =
+				state.climb + Math.max(0, effect.climb - state.named);
+			const named =
+				effect.named + Math.max(0, state.named - effect.climb);
+			next.set(`${climb}:${named}`, { climb, named });
+		}
+		states = next;
+	}
+	const final = pathEffect(reference);
+	const climbs = new Set(
+		[...states.values()].map(
+			({ climb, named }) =>
+				climb + Math.max(0, final.climb - named),
+		),
+	);
 	// A reference reaches the endpoint from a document in the endpoint's own
 	// directory or any of its ancestors inside the scope, after climbing out of
 	// the segments below it; segment names do not matter once climbed. A
@@ -1587,7 +1720,7 @@ function requestsEndpoint(
 					references.bases,
 					origin,
 					document,
-					site !== undefined,
+					Boolean(site),
 				)) {
 					const resolved = URL.canParse(reference, base)
 						? new URL(reference, base)
@@ -1639,7 +1772,7 @@ function requestsServerIsland(
 					references.bases,
 					origin,
 					document,
-					site !== undefined,
+					Boolean(site),
 				)) {
 					const resolved = URL.canParse(target, documentBase)
 						? new URL(target, documentBase)
