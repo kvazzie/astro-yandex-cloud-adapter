@@ -103,7 +103,7 @@ export async function traceRuntimeDependencies(
     specifier: string,
     parent: string,
     cjs: boolean,
-  ): Promise<{ target: string; scope: string } | undefined> => {
+  ): Promise<{ target: string; scope: string; selfName?: string } | undefined> => {
     for (let directory = dirname(parent); ; directory = dirname(directory)) {
       if (basename(directory) === "node_modules") return undefined;
       const path = join(directory, "package.json");
@@ -115,9 +115,9 @@ export async function traceRuntimeDependencies(
           : Buffer.from(file.binaryContents).toString("utf8"));
       if (text !== undefined) {
         try {
-          const { imports } = JSON.parse(text.replace(/^\uFEFF/, "")) as {
-            imports?: unknown;
-          };
+          const { imports, name, exports } = JSON.parse(
+            text.replace(/^\uFEFF/, ""),
+          ) as { imports?: unknown; name?: unknown; exports?: unknown };
           const target = selectImport(
             imports,
             specifier,
@@ -129,7 +129,14 @@ export async function traceRuntimeDependencies(
               "default",
             ]),
           );
-          return target === undefined ? undefined : { target, scope: directory };
+          // The declaring package reaches its own name through its exports.
+          const selfName =
+            typeof name === "string" && exports !== undefined && exports !== null
+              ? name
+              : undefined;
+          return target === undefined
+            ? undefined
+            : { target, scope: directory, selfName };
         } catch (cause) {
           // Node fails the whole import on an invalid imports map.
           if (cause instanceof InvalidPackageConfig) throw cause;
@@ -264,7 +271,7 @@ export async function traceRuntimeDependencies(
         inServer(parent) &&
         [resolved].flat().every(inServer) &&
         // Only the emitted manifest's own imports map can reach itself.
-        !(mapped === emittedName && selection?.scope === server)
+        mapped !== selection?.selfName
       )
         imports.push({ name: mapped, parent });
       // Publish the parent's edge set before any await, so sibling resolutions

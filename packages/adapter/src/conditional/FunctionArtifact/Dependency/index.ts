@@ -305,7 +305,9 @@ export async function resolvePinnedRuntimeDependencies(
 				pnpmPatched(bound) &&
 				(
 					await pnpmLocalBindings(installation.directory)
-				).versionOf(bound) === manifest.version
+				).versionOf(bound) === manifest.version &&
+				withoutPeers(bound).slice(0, bound.indexOf("@", 1)) ===
+					manifest.name
 			)
 				return "local";
 			const key = (await locators).get(location);
@@ -351,25 +353,36 @@ export async function resolvePinnedRuntimeDependencies(
 	): Promise<boolean> => {
 		// npm resolves an archive-installed declarer's requests beside its
 		// archive, which package-lock.json records for the declarer's folder.
+		// Only a record of the installed declarer names its archive: npm's
+		// hidden lockfile first, then a package-lock.json row of its version.
+		const declarerManifest = await readJsonFile<{
+			name?: string;
+			version?: string;
+		}>(join(directory, "package.json")).catch(() => undefined);
+		const current = declarerManifest
+			? await npmOrigin(directory, declarerManifest)
+			: undefined;
 		const declarerRow = activeLockEntry(directory);
-		// Only a row for the installed declarer's version names its archive.
-		const declarerVersion = await readJsonFile<{
-			version?: unknown;
-		}>(join(directory, "package.json"))
-			.then((manifest) => manifest?.version)
-			.catch(() => undefined);
-		const declarer =
-			declarerRow?.version === declarerVersion
-				? declarerRow
+		const declarer = current
+			? {
+					resolved: current.resolved,
+					directory: current.directory,
+				}
+			: lock &&
+				  declarerRow !== undefined &&
+				  declarerRow.version === declarerManifest?.version
+				? {
+						resolved: declarerRow.resolved,
+						directory: lock.directory,
+					}
 				: undefined;
-		const archive =
-			lock && declarer?.resolved
-				? localRequestPath(
-						name,
-						declarer.resolved,
-						lock.directory,
-					)
-				: undefined;
+		const archive = declarer?.resolved
+			? localRequestPath(
+					name,
+					declarer.resolved,
+					declarer.directory,
+				)
+			: undefined;
 		const bases =
 			archive?.type === "file"
 				? [directory, dirname(archive.path)]
@@ -494,6 +507,15 @@ export async function resolvePinnedRuntimeDependencies(
 						: undefined,
 				request.path,
 			);
+		// npm's hidden lockfile records a remote tarball's current URL.
+		const remote = request
+			? undefined
+			: remoteRequest(name, spec);
+		const recordedRemote =
+			remote &&
+			(await npmOrigin(installed.location, installed.manifest));
+		if (remote && recordedRemote)
+			return recordedRemote.resolved === remote;
 		// npm's hidden lockfile also records a Git dependency's current commit.
 		const git = request ? undefined : gitRequest(name, spec);
 		const recordedGit =
@@ -699,9 +721,11 @@ export async function resolvePinnedRuntimeDependencies(
 				installed.directory,
 				integrity,
 			);
+			// A digest-confirmed archive is what npm installed, even where a
+			// postinstall step changed the copy since.
 			return matches === undefined
 				? "none"
-				: matches
+				: matches || typeof integrity === "string"
 					? "agrees"
 					: "contradicts";
 		}
@@ -2195,11 +2219,13 @@ async function ownsLockOnlyLocalChild(
 				requested.path,
 			)) &&
 			((await existingRealPath(requested.path)) === undefined ||
+				// A digest-confirmed archive is what npm installed, even where a
+				// postinstall step changed the copy since.
+				typeof entry.integrity === "string" ||
 				(await sourceMatches(
 					requested.path,
 					requested.type,
 					installed.directory,
-					entry.integrity,
 				)) !== false)
 		);
 	const git = gitRequest(name, requirement);
@@ -2260,6 +2286,19 @@ async function matchesOptionalLocalRequest(
 			recordedGit.resolved,
 			installed.version,
 		);
+	// npm compares a remote tarball request with the URL it recorded,
+	// preferring its hidden lockfile over an older package-lock.json row.
+	const remote = request ? undefined : remoteRequest(name, spec);
+	if (remote) {
+		const recorded =
+			(await npmOrigin(installed.location, installed.manifest))
+				?.resolved ??
+			(lock
+				? lock.packages?.[lockKey(lock, installed.location)]
+						?.resolved
+				: undefined);
+		if (recorded !== undefined) return recorded === remote;
+	}
 	// package-lock.json can predate a --no-package-lock run; the fresh hidden
 	// lockfile above records the current install. An older row that does not
 	// establish this copy leaves a local request to its contents below.

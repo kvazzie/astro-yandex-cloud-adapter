@@ -54,11 +54,19 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 		const sizeField = readString(
 			header.subarray(124, 136),
 		).trim();
+		// node-tar also reads a base-256 size, flagged by the first byte's high bit.
+		const rawSize = header.subarray(124, 136);
 		const size =
 			nextSize ??
-			(/^[0-7]+$/.test(sizeField)
-				? Number.parseInt(sizeField, 8)
-				: NaN);
+			(rawSize[0]! & 0x80
+				? rawSize[0] === 0x80
+					? rawSize
+							.subarray(1)
+							.reduce((value, byte) => value * 256 + byte, 0)
+					: NaN
+				: /^[0-7]+$/.test(sizeField)
+					? Number.parseInt(sizeField, 8)
+					: NaN);
 		nextSize = undefined;
 		const start = offset + 512;
 		if (!Number.isSafeInteger(size) || start + size > tar.length)

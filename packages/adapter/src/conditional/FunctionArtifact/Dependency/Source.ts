@@ -9,6 +9,7 @@ import {
 	realpath,
 	stat,
 } from "node:fs/promises";
+import { realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import {
 	basename,
@@ -908,8 +909,17 @@ export async function readPnpmLocalBindings(modules: string) {
 				lockRoot,
 				reference.slice("link:".length),
 			);
+			// pnpm may record the link through another link; Node loads its
+			// real folder.
+			const realTarget = (() => {
+				try {
+					return realpathSync(target);
+				} catch {
+					return target;
+				}
+			})();
 			if (
-				child.directory !== target ||
+				child.directory !== realTarget ||
 				(metadata?.nodeLinker !== "hoisted" &&
 					child.location !== join(storeModules(owner), slot))
 			)
