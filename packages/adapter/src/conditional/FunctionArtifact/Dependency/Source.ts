@@ -247,10 +247,25 @@ function pnpmStoreName(key: string, maxLength: number): string {
 	let name = path.replace(/[\\/:*?"<>|#]/g, "+");
 	if (name.includes("("))
 		name = name.replace(/\)$/, "").replace(/\)\(|\(|\)/g, "_");
+	// pnpm uses substring, which clamps a negative prefix length to zero.
 	return name.length > maxLength ||
 		(name !== name.toLowerCase() && !name.startsWith("file+"))
-		? `${name.slice(0, maxLength - 33)}_${createHash("sha256").update(name).digest("hex").slice(0, 32)}`
+		? `${name.substring(0, maxLength - 33)}_${createHash("sha256").update(name).digest("hex").slice(0, 32)}`
 		: name;
+}
+
+/** Removes a lockfile key's peer suffix, as pnpm's dependency-path does. */
+function withoutPeers(key: string): string {
+	let depth = 0;
+	for (let index = key.length - 1; index >= 0; index--) {
+		if (key[index] === ")") depth++;
+		else if (key[index] === "(") {
+			depth--;
+			if (depth === 0 && key[index - 1] !== ")")
+				return key.slice(0, index);
+		} else if (depth === 0) break;
+	}
+	return key;
 }
 
 /** Reads the installed pnpm tree's ownership evidence for optional local edges. */
@@ -260,7 +275,7 @@ export async function readPnpmLocalBindings(modules: string) {
 	) as {
 		nodeLinker?: string;
 		virtualStoreDir?: string;
-		virtualStoreDirMaxLength?: number;
+		virtualStoreDirMaxLength?: number | string;
 		hoistedLocations?: Record<string, string[]>;
 	} | null;
 	const virtualStore = resolve(
@@ -316,7 +331,9 @@ export async function readPnpmLocalBindings(modules: string) {
 	} else {
 		// Long or mixed-case keys are shortened with a hash, so map each
 		// locked key to its directory instead of parsing directory names.
-		const maxLength = metadata?.virtualStoreDirMaxLength ?? 120;
+		// Configured values can be recorded as strings.
+		const maxLength =
+			Number(metadata?.virtualStoreDirMaxLength) || 120;
 		const keys = new Map(
 			Object.keys(snapshots).map(
 				(key) => [pnpmStoreName(key, maxLength), key] as const,
@@ -359,9 +376,11 @@ export async function readPnpmLocalBindings(modules: string) {
 		if (!reference.startsWith("file:")) return true;
 		// The lock may predate an edit to the owner's manifest. Its archive is
 		// current only when the declared file still resolves to it.
+		// Package metadata is keyed without the snapshot's peer suffix.
+		const ownerPackage = withoutPeers(ownerKey);
 		const ownerDirectory =
-			lock?.packages?.[ownerKey]?.resolution?.directory ??
-			/@file:(.+)$/.exec(ownerKey)?.[1];
+			lock?.packages?.[ownerPackage]?.resolution?.directory ??
+			/@file:(.+)$/.exec(ownerPackage)?.[1];
 		const requested =
 			ownerDirectory !== undefined &&
 			fileRequest(resolve(lockRoot, ownerDirectory));

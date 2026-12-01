@@ -475,6 +475,11 @@ export async function resolvePinnedRuntimeDependencies(
 						(await inPublishedShrinkwrap(installed.directory));
 					const edgeSpec =
 						inBundle || shrinkwrapped ? range : override.spec;
+					// A raw bundled or shrinkwrapped request stays relative to its declarer.
+					const useOverrideBase =
+						!inBundle &&
+						!shrinkwrapped &&
+						override.useOverrideBase;
 					const requirement = parseRuntimeRequirement(
 						name,
 						edgeSpec,
@@ -508,7 +513,7 @@ export async function resolvePinnedRuntimeDependencies(
 						);
 
 					if (!inBundle && requirement.local) {
-						const specBase = override.useOverrideBase
+						const specBase = useOverrideBase
 							? overrideDirectory
 							: (source.directory ??
 								localDependencyBase(lock, source, packageName));
@@ -546,7 +551,7 @@ export async function resolvePinnedRuntimeDependencies(
 										localRequestPath(
 											name,
 											edgeSpec,
-											override.useOverrideBase
+											useOverrideBase
 												? overrideDirectory
 												: ownerSource,
 										)?.path,

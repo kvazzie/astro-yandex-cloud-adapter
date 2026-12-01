@@ -308,34 +308,91 @@ describe("runtime dependency regressions", () => {
 	});
 
 	it.each([
-		{ linker: "isolated", stale: false, shortened: false },
-		{ linker: "isolated", stale: false, shortened: true },
-		{ linker: "hoisted", stale: false, shortened: false },
-		{ linker: "isolated", stale: true, shortened: false },
-		{ linker: "hoisted", stale: true, shortened: false },
+		{
+			linker: "isolated",
+			stale: false,
+			maxLength: 120,
+			peer: false,
+		},
+		{
+			linker: "isolated",
+			stale: false,
+			maxLength: 40,
+			peer: false,
+		},
+		{
+			linker: "isolated",
+			stale: false,
+			maxLength: "32",
+			peer: true,
+		},
+		{
+			linker: "isolated",
+			stale: false,
+			maxLength: 120,
+			peer: true,
+		},
+		{
+			linker: "hoisted",
+			stale: false,
+			maxLength: 120,
+			peer: false,
+		},
+		{
+			linker: "hoisted",
+			stale: false,
+			maxLength: "32",
+			peer: true,
+		},
+		{
+			linker: "isolated",
+			stale: true,
+			maxLength: 120,
+			peer: false,
+		},
+		{
+			linker: "hoisted",
+			stale: true,
+			maxLength: 120,
+			peer: false,
+		},
 	])(
-		"selects the current optional pnpm tarball ($linker, stale=$stale, shortened=$shortened)",
-		async ({ linker, stale, shortened }) => {
+		"selects the current optional pnpm tarball ($linker, stale=$stale, maxLength=$maxLength, peer=$peer)",
+		async ({ linker, stale, maxLength, peer }) => {
+			const shortened = maxLength !== 120;
 			const root = await mkdtemp(
 				join(tmpdir(), "yandex-pnpm-local-edge-"),
 			);
 			try {
 				const modules = "node_modules";
 				const virtual = `${modules}/.pnpm`;
-				const carrierLocator = "carrier@file:../carrier";
+				const carrierPackage = "carrier@file:../carrier";
+				const carrierLocator = peer
+					? `${carrierPackage}(peer@file:../peer)`
+					: carrierPackage;
 				const name = shortened
 					? "@example/optional-runtime-native-plugin"
 					: "leaf";
 				const tarball = `${name.replace(/^@/, "").replace("/", "-")}-1.0.0.tgz`;
 				const leafReference = `file:../carrier/${tarball}`;
 				const leafLocator = `${name}@${leafReference}`;
-				// Actual directory emitted by pnpm 10.34.9 with the max length set to 40.
-				const leafStore = shortened
-					? "@exampl_a30f5f80a44498447b694ca8a341cd60"
-					: "leaf@file+..+carrier+leaf-1.0.0.tgz";
+				// Actual directories emitted by pnpm 10.34.9. A configured max length
+				// of 32 leaves no name prefix and is recorded as a string.
+				const leafStore =
+					maxLength === 40
+						? "@exampl_a30f5f80a44498447b694ca8a341cd60"
+						: maxLength === "32"
+							? "_a30f5f80a44498447b694ca8a341cd60"
+							: "leaf@file+..+carrier+leaf-1.0.0.tgz";
+				const carrierStore =
+					maxLength === "32"
+						? "_2edff117121271c0dd6cbaf99f7a4568"
+						: peer
+							? "carrier@file+..+carrier_peer@file+..+peer"
+							: "carrier@file+..+carrier";
 				const carrier =
 					linker === "isolated"
-						? `${virtual}/carrier@file+..+carrier/node_modules/carrier`
+						? `${virtual}/${carrierStore}/node_modules/carrier`
 						: `${modules}/carrier`;
 				const leaf =
 					linker === "isolated"
@@ -372,7 +429,7 @@ describe("runtime dependency regressions", () => {
 					JSON.stringify({
 						nodeLinker: linker,
 						virtualStoreDir: ".pnpm",
-						virtualStoreDirMaxLength: shortened ? 40 : 120,
+						virtualStoreDirMaxLength: maxLength,
 						...(linker === "hoisted"
 							? {
 									hoistedLocations: {
@@ -387,7 +444,7 @@ describe("runtime dependency regressions", () => {
 					join(root, virtual, "lock.yaml"),
 					JSON.stringify({
 						packages: {
-							[carrierLocator]: {
+							[carrierPackage]: {
 								resolution: { directory: "../carrier" },
 							},
 							[leafLocator]: {
@@ -592,8 +649,10 @@ describe("runtime dependency regressions", () => {
 	);
 
 	it("preserves a nested optional Git override without an npm lock", async () => {
-		const root = await mkdtemp(
-			join(tmpdir(), "yandex-nested-optional-override-"),
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-nested-optional-override-"),
+			),
 		);
 		try {
 			const nested = "node_modules/carrier/node_modules/leaf";
@@ -635,6 +694,162 @@ describe("runtime dependency regressions", () => {
 			await rm(root, { recursive: true, force: true });
 		}
 	});
+
+	it.each([
+		{ owner: "app", installed: true },
+		{ owner: "carrier", installed: false },
+	])(
+		"plans npm --install-links optional directory layouts without a lock: $owner",
+		async ({ owner, installed }) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-install-links-")),
+			);
+			try {
+				// Layouts written by npm 10.9.0 install --install-links
+				// --no-package-lock. npm copies the application's directory but
+				// does not install an installed package's optional directory.
+				const declarer =
+					owner === "app" ? "" : "node_modules/carrier";
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						version: "1.0.0",
+						...(owner === "app"
+							? {
+									optionalDependencies: {
+										leaf: "file:./vendor/leaf",
+									},
+								}
+							: {
+									dependencies: { carrier: "file:../carrier" },
+								}),
+					},
+					...(owner === "app"
+						? {}
+						: {
+								[declarer]: {
+									name: "carrier",
+									version: "1.0.0",
+									optionalDependencies: {
+										leaf: "file:./vendor/leaf",
+									},
+								},
+							}),
+					[join(declarer, "vendor/leaf")]: {
+						name: "leaf",
+						version: "1.0.0",
+					},
+					...(installed
+						? {
+								"node_modules/leaf": {
+									name: "leaf",
+									version: "1.0.0",
+								},
+							}
+						: {}),
+				});
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set([owner === "app" ? "leaf" : "carrier"]),
+					{
+						resolve: () => {
+							throw new Error(
+								"must use installed local sources",
+							);
+						},
+					},
+				);
+				const leaf = graph.find(({ name }) => name === "leaf");
+				if (installed)
+					expect(leaf).toMatchObject({
+						localDirectory: join(root, "node_modules/leaf"),
+					});
+				else expect(leaf).toBeUndefined();
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each([false, true])(
+		"resolves a shrinkwrapped optional file request from its declarer (overridden=%s)",
+		async (overridden) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-shrinkwrap-file-")),
+			);
+			try {
+				const carrier = "node_modules/carrier";
+				const leaf = `${carrier}/node_modules/leaf`;
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						version: "1.0.0",
+						dependencies: { carrier: "1.0.0" },
+						// npm checks a shrinkwrapped edge against its raw request.
+						...(overridden
+							? { overrides: { leaf: "file:./fork.tgz" } }
+							: {}),
+					},
+					[carrier]: {
+						name: "carrier",
+						version: "1.0.0",
+						optionalDependencies: {
+							leaf: "file:./vendor/leaf.tgz",
+						},
+					},
+					[leaf]: { name: "leaf", version: "1.0.0" },
+				});
+				await writeFile(
+					join(root, carrier, "npm-shrinkwrap.json"),
+					JSON.stringify({
+						lockfileVersion: 3,
+						packages: {
+							"": { name: "carrier", version: "1.0.0" },
+							"node_modules/leaf": {
+								version: "1.0.0",
+								resolved: "file:vendor/leaf.tgz",
+								optional: true,
+							},
+						},
+					}),
+				);
+				await writeFile(
+					join(root, "package-lock.json"),
+					JSON.stringify({
+						lockfileVersion: 3,
+						packages: {
+							"": { name: "app", version: "1.0.0" },
+							[carrier]: {
+								version: "1.0.0",
+								resolved:
+									"https://registry.example.test/carrier-1.0.0.tgz",
+								hasShrinkwrap: true,
+							},
+							[leaf]: {
+								name: "leaf",
+								version: "1.0.0",
+								resolved: `file:${carrier}/vendor/leaf.tgz`,
+								optional: true,
+							},
+						},
+					}),
+				);
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					{ resolve: () => Promise.resolve({}) },
+				);
+				expect(
+					graph.find(({ name }) => name === "leaf"),
+				).toMatchObject({
+					localDirectory: join(root, leaf),
+					optional: true,
+				});
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it.each([false, true])(
 		"requires a traced sibling of a local archive to be delivered (planned=%s)",
