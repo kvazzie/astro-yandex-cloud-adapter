@@ -50,7 +50,10 @@ export function satisfiesRequirement(
 		return false;
 	return (
 		target.requirement === "*" ||
-		semver.satisfies(provider.version, target.requirement)
+		// npm-pick-manifest matches ranges loosely, so 01.x accepts 1.2.3.
+		semver.satisfies(provider.version, target.requirement, {
+			loose: true,
+		})
 	);
 }
 

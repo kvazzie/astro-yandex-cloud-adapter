@@ -388,7 +388,13 @@ async function verifyTracedFilesArePacked(
 					inner: toPosix(
 						relative(root, within(root, path) ? path : real),
 					),
-				})),
+				}))
+				// A package's own node_modules holds other packages, which
+				// deliver their files themselves.
+				.filter(
+					({ inner }) =>
+						!inner.split("/").includes("node_modules"),
+				),
 		);
 		if (!inside(path)) return owners;
 		// The most specific folder delivers a path nested in several packages.

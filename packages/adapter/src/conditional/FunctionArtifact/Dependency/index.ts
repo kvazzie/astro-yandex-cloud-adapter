@@ -355,6 +355,12 @@ export async function resolvePinnedRuntimeDependencies(
 			return (
 				located !== undefined &&
 				(await existingRealPath(located.path)) !== undefined &&
+				// An archive rebuilt since the row recorded its digest no longer
+				// shows what npm installed.
+				(await holdsRecordedArchive(
+					located,
+					entry?.integrity,
+				)) &&
 				!(await sourceMatches(
 					located.path,
 					located.type,
@@ -397,11 +403,14 @@ export async function resolvePinnedRuntimeDependencies(
 		if (request && current)
 			return (
 				current.resolved.startsWith("file:") &&
-				localRequestPath(
-					name,
-					current.resolved,
-					current.directory,
-				)?.path === request.path
+				(await samePath(
+					localRequestPath(
+						name,
+						current.resolved,
+						current.directory,
+					)?.path,
+					request.path,
+				))
 			);
 		// npm's hidden lockfile also records a Git dependency's current commit.
 		const git = request ? undefined : gitRequest(name, spec);
@@ -458,14 +467,23 @@ export async function resolvePinnedRuntimeDependencies(
 		// npm's current row also records a Git dependency's commit.
 		const git = request ? undefined : gitRequest(name, spec);
 		if (git) {
-			const recordedGit = await npmOrigin(
-				installed.location,
-				installed.manifest,
-			);
+			// pnpm records the commit of a slot it installed itself.
+			const installation = installedAt(installed.location);
+			const recordedGit =
+				installation?.manager === "pnpm"
+					? (
+							await pnpmLocalBindings(installation.directory)
+						).gitOrigin(installed.directory, installed.location)
+					: (
+							await npmOrigin(
+								installed.location,
+								installed.manifest,
+							)
+						)?.resolved;
 			if (recordedGit === undefined) return "none";
 			return satisfiesGitRequest(
 				git,
-				recordedGit.resolved,
+				recordedGit,
 				installed.version,
 			)
 				? "agrees"
@@ -877,6 +895,7 @@ export async function resolvePinnedRuntimeDependencies(
 							semver.satisfies(
 								candidate.version,
 								requirement.requirement,
+								{ loose: true },
 							)) &&
 						((!isRegistryAlias(edgeSpec) &&
 							requirement.name === name) ||
@@ -1729,6 +1748,47 @@ async function contradictedForEveryBase(
 	return contradicted;
 }
 
+/**
+ * Whether an existing archive still has the digest a lock row recorded for
+ * it. A folder, or a row without a digest, has nothing to compare.
+ */
+async function holdsRecordedArchive(
+	source: { path: string; type: "file" | "directory" },
+	integrity: unknown,
+): Promise<boolean> {
+	if (source.type !== "file" || typeof integrity !== "string")
+		return true;
+	const regular = await stat(source.path).then(
+		(entry) => entry.isFile(),
+		() => false,
+	);
+	if (!regular) return false;
+	const bytes = await readFile(source.path).catch(
+		() => undefined,
+	);
+	return (
+		bytes !== undefined &&
+		ssri.checkData(bytes, integrity) !== false
+	);
+}
+
+/**
+ * Whether two local paths name one source: the same spelling, or, while
+ * both exist, the same real path, as through a link to the archive.
+ */
+async function samePath(
+	recorded: string | undefined,
+	requested: string,
+): Promise<boolean> {
+	if (recorded === undefined) return false;
+	if (recorded === requested) return true;
+	const real = await existingRealPath(recorded);
+	return (
+		real !== undefined &&
+		real === (await existingRealPath(requested))
+	);
+}
+
 /** Whether any candidate request base satisfies the check, in order. */
 async function someBase(
 	bases: readonly (string | undefined)[],
@@ -1883,10 +1943,16 @@ async function ownsLockOnlyLocalChild(
 	// replaced: an existing archive or folder must still hold this copy.
 	if (requested)
 		return (
-			requested.path ===
+			(await samePath(
 				localRequestPath(name, entry.resolved, lock.directory)
-					?.path &&
+					?.path,
+				requested.path,
+			)) &&
 			((await existingRealPath(requested.path)) === undefined ||
+				!(await holdsRecordedArchive(
+					requested,
+					entry.integrity,
+				)) ||
 				(await sourceMatches(
 					requested.path,
 					requested.type,
@@ -1934,8 +2000,11 @@ async function matchesOptionalLocalRequest(
 	if (origin)
 		return (
 			origin.resolved.startsWith("file:") &&
-			localRequestPath(name, origin.resolved, origin.directory)
-				?.path === request.path
+			(await samePath(
+				localRequestPath(name, origin.resolved, origin.directory)
+					?.path,
+				request.path,
+			))
 		);
 	// npm also records the resolved commit of a hoisted Git dependency there.
 	const git = request ? undefined : gitRequest(name, spec);

@@ -492,10 +492,9 @@ async function readModulesYaml(
 			join(modules, ".modules.yaml"),
 			"utf8",
 		);
-	} catch (cause) {
-		if ((cause as NodeJS.ErrnoException).code === "ENOENT")
-			return undefined;
-		throw cause;
+	} catch {
+		// An unreadable marker still names pnpm, without its metadata.
+		return undefined;
 	}
 	try {
 		return parseYaml(text);
@@ -565,7 +564,9 @@ export async function readPnpmLocalBindings(modules: string) {
 	} | null;
 	const virtualStore = resolve(
 		modules,
-		metadata?.virtualStoreDir ?? ".pnpm",
+		typeof metadata?.virtualStoreDir === "string"
+			? metadata.virtualStoreDir
+			: ".pnpm",
 	);
 	// Lockfile references are relative to the directory holding node_modules.
 	const lockRoot = dirname(modules);
