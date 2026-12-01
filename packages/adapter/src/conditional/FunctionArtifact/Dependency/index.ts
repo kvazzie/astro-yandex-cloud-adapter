@@ -134,9 +134,10 @@ export async function resolvePinnedRuntimeDependencies(
 		slot: string,
 		child: InstalledSource,
 		fileRequest: (ownerSource: string) => string | undefined,
-	): Promise<boolean> => {
+	): Promise<boolean | undefined> => {
 		const installation = installedAt(child.location);
-		if (!owner || installation?.manager !== "pnpm") return false;
+		if (!owner || installation?.manager !== "pnpm")
+			return undefined;
 		let lookup = pnpmBindings.get(installation.directory);
 		if (!lookup) {
 			lookup = readPnpmLocalBindings(installation.directory);
@@ -612,31 +613,35 @@ export async function resolvePinnedRuntimeDependencies(
 								...candidate,
 								version: candidate.version,
 							};
+							// pnpm's own record decides for a package it installed; npm's rules
+							// apply where pnpm's metadata does not describe the owner.
+							const pnpmBinding = await hasPnpmLocalBinding(
+								source.directory,
+								name,
+								installedSource,
+								(ownerSource) =>
+									localRequestPath(
+										name,
+										edgeSpec,
+										useOverrideBase
+											? overrideDirectory
+											: ownerSource,
+									)?.path,
+							);
 							if (
-								!(await matchesOptionalLocalRequest(
-									activeLockEntry(candidate.location)
-										? lock
-										: undefined,
-									specBase,
-									source.directory,
-									name,
-									edgeSpec,
-									installedSource,
-									npmOrigin,
-								)) &&
-								!(await hasPnpmLocalBinding(
-									source.directory,
-									name,
-									installedSource,
-									(ownerSource) =>
-										localRequestPath(
+								pnpmBinding === undefined
+									? !(await matchesOptionalLocalRequest(
+											activeLockEntry(candidate.location)
+												? lock
+												: undefined,
+											specBase,
+											source.directory,
 											name,
 											edgeSpec,
-											useOverrideBase
-												? overrideDirectory
-												: ownerSource,
-										)?.path,
-								))
+											installedSource,
+											npmOrigin,
+										))
+									: !pnpmBinding
 							)
 								continue;
 						}

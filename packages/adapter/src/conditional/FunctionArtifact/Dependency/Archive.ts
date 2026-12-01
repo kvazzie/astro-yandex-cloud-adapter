@@ -154,7 +154,7 @@ export function externalBundledPeers(
 /** Packs exact local package files without lifecycle scripts or artifact writes. */
 export async function planLocalArchives(
 	graph: ResolvedRuntimeDependency[],
-	trace: Pick<RuntimeTrace, "files" | "parents">,
+	trace: Pick<RuntimeTrace, "files" | "parents" | "requests">,
 ): Promise<{
 	dependencies: ResolvedRuntimeDependency[];
 	files: PlannedFile[];
@@ -245,7 +245,11 @@ async function verifyTracedFilesArePacked(
 	directory: string,
 	emittedAt: readonly string[],
 	bytes: Buffer,
-	{ files, parents }: Pick<RuntimeTrace, "files" | "parents">,
+	{
+		files,
+		parents,
+		requests,
+	}: Pick<RuntimeTrace, "files" | "parents" | "requests">,
 	packages: readonly PlannedPackage[],
 ): Promise<void> {
 	const archived = packedFiles(bytes);
@@ -286,20 +290,59 @@ async function verifyTracedFilesArePacked(
 				throw new Error(
 					`The local runtime package at ${directory} loads ${file}, which is outside the package and absent from its npm archive. Move the file into the package or depend on its own package.`,
 				);
-			// The artifact keeps the file reachable only if a relative load keeps
-			// its layout or a package lookup reaches its owner.
-			const reachable = (from: string) =>
-				owners.some(
-					(owner) =>
-						posix.join(from, toPosix(path)) ===
-							posix.join(owner.location, owner.inner) ||
-						emittedBinding(locations, from, owner.name) ===
-							owner.location,
-				);
-			if (!emittedAt.every(reachable))
-				throw new Error(
-					`The local runtime package at ${directory} loads ${file}, but the artifact places its package where that load cannot reach it. Depend on that package by name instead of a relative path.`,
-				);
+			// Node reaches the file the way each loader asked for it: a package
+			// lookup must find its owner, and a path must keep its layout.
+			for (const parent of (parents.get(file) ?? []).filter(
+				inside,
+			)) {
+				const request = requests
+					.get(real)
+					?.get(await realpath(parent).catch(() => parent));
+				if (request && "name" in request) {
+					const found = (from: string) =>
+						owners.some(
+							(owner) =>
+								emittedBinding(locations, from, request.name) ===
+								owner.location,
+						);
+					if (!emittedAt.every(found))
+						throw new Error(
+							`The local runtime package at ${directory} imports "${request.name}", but the artifact places ${file} where that import cannot reach it.`,
+						);
+					continue;
+				}
+				// nft adds an owner's manifest for Node's package lookup, not a path load.
+				if (
+					!request &&
+					owners.some(({ inner }) => inner === "package.json")
+				)
+					continue;
+				// Assets have no module request; they are read by path too.
+				const requested = request?.path ?? file;
+				if (inside(requested)) {
+					// npm pack omits links, so a path through one is not delivered.
+					const archivedPath = toPosix(
+						relative(directory, requested),
+					);
+					if (!archived.has(archivedPath))
+						throw new Error(
+							`The npm archive of the local runtime package at ${directory} omits ${archivedPath}. Include this file in the package.`,
+						);
+					continue;
+				}
+				const kept = (from: string) =>
+					owners.some(
+						(owner) =>
+							posix.join(
+								from,
+								toPosix(relative(directory, requested)),
+							) === posix.join(owner.location, owner.inner),
+					);
+				if (!emittedAt.every(kept))
+					throw new Error(
+						`The local runtime package at ${directory} loads ${file}, but the artifact places its package where that load cannot reach it. Depend on that package by name instead of a relative path.`,
+					);
+			}
 			continue;
 		}
 		// A nested graph package, including one under node_modules, is delivered with its

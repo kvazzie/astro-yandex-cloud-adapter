@@ -9,6 +9,7 @@ import {
   join,
   parse,
   relative,
+  resolve as resolvePath,
   sep,
 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -27,7 +28,14 @@ export interface RuntimeTrace {
   readonly files: ReadonlySet<string>;
   /** Absolute paths of the files that load each traced file. */
   readonly parents: ReadonlyMap<string, readonly string[]>;
+  /**
+   * How each parent requested a module, both by canonical path: a package name
+   * for a bare or imports-map load, or the requested path for a path load.
+   */
+  readonly requests: ReadonlyMap<string, ReadonlyMap<string, ModuleRequest>>;
 }
+
+export type ModuleRequest = { name: string } | { path: string };
 
 const javaScript = /\.(?:c|m)?js$/;
 
@@ -103,6 +111,7 @@ export async function traceRuntimeDependencies(
   // Module loads go through resolve; assets read through new URL() do not.
   const moduleEdges = new Map<string, Set<string>>();
   const esmTargets = new Set<string>();
+  const loads: { parent: string; target: string; request: ModuleRequest }[] = [];
   const entries = [...planned.keys()].filter((path) => javaScript.test(path));
   const { fileList, reasons } = await nodeFileTrace(entries, {
     base: root,
@@ -125,13 +134,13 @@ export async function traceRuntimeDependencies(
       const name = barePackageName(specifier);
       const record = name !== undefined && inServer(parent);
       let resolved: Awaited<ReturnType<typeof resolve>>;
+      // Node resolves a relative ES module specifier as a URL, so its query and
+      // fragment name the module instance, not the file; nft reads them as path.
+      const lookup =
+        !cjsResolve && /^\.{0,2}\//.test(specifier) && /[?#]/.test(specifier)
+          ? fileURLToPath(new URL(specifier, pathToFileURL(parent)))
+          : specifier;
       try {
-        // Node resolves a relative ES module specifier as a URL, so its query and
-        // fragment name the module instance, not the file; nft reads them as path.
-        const lookup =
-          !cjsResolve && /^\.{0,2}\//.test(specifier) && /[?#]/.test(specifier)
-            ? fileURLToPath(new URL(specifier, pathToFileURL(parent)))
-            : specifier;
         resolved = await resolve(lookup, parent, job, cjsResolve);
       } catch (cause) {
         // An import nft cannot resolve still names a package the artifact needs.
@@ -153,12 +162,28 @@ export async function traceRuntimeDependencies(
       for (const target of [resolved].flat()) {
         targets.add(target);
         if (!cjsResolve) esmTargets.add(target);
+        if (name) loads.push({ parent, target, request: { name } });
+        // A path load reaches the file through the requested path, including
+        // links that nft resolves away.
+        else if (/^\.{0,2}\//.test(specifier) || isAbsolute(specifier))
+          loads.push({
+            parent,
+            target,
+            request: {
+              path: await requestedPath(
+                resolvePath(dirname(parent), lookup),
+                target,
+              ),
+            },
+          });
         // nft resolves a package that an imports map selects without calling this
         // hook again and returns its canonical path, so name the binding that
         // Node's lookup from the importing file reaches it through.
-        if (specifier.startsWith("#") && inServer(parent) && !inServer(target))
-          for (const name of await installedBindings(target, parent))
-            imports.push({ name, parent });
+        if (specifier.startsWith("#") && !inServer(target))
+          for (const binding of await installedBindings(target, parent)) {
+            if (inServer(parent)) imports.push({ name: binding, parent });
+            loads.push({ parent, target, request: { name: binding } });
+          }
       }
       return resolved;
     },
@@ -220,7 +245,28 @@ export async function traceRuntimeDependencies(
   const packages = new Set(
     imports.filter(({ parent }) => modules.has(parent)).map(({ name }) => name),
   );
-  return { packages, files: traced, parents: parentsOf };
+  const requests = new Map<string, Map<string, ModuleRequest>>();
+  for (const { parent, target, request } of loads) {
+    const [file, from] = await Promise.all([canonical(target), canonical(parent)]);
+    let byParent = requests.get(file);
+    if (!byParent)
+      requests.set(file, (byParent = new Map<string, ModuleRequest>()));
+    byParent.set(from, request);
+  }
+  return { packages, files: traced, parents: parentsOf, requests };
+}
+
+/**
+ * Rebuilds the path a request reaches a resolved file through: the nearest
+ * requested ancestor whose real path contains the file, then the rest of it.
+ */
+async function requestedPath(request: string, target: string): Promise<string> {
+  for (let directory = request; ; directory = dirname(directory)) {
+    const real = await realpath(directory).catch(() => undefined);
+    if (real !== undefined && (target === real || target.startsWith(real + sep)))
+      return join(directory, relative(real, target));
+    if (dirname(directory) === directory) return target;
+  }
 }
 
 /** Finds the package.json that Node's package scope lookup selects for a file. */

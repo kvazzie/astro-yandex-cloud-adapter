@@ -1352,6 +1352,192 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
+	it.each(["current", "changed"] as const)(
+		"follows pnpm's record for a nested hoisted optional tarball (%s request)",
+		async (request) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-pnpm-nested-stale-"),
+				),
+			);
+			try {
+				const leaf = "node_modules/carrier/node_modules/leaf";
+				const oldKey = "leaf@file:../carrier/old.tgz";
+				await writeManifests(root, {
+					"": {
+						dependencies: {
+							carrier: "file:../carrier",
+							leaf: "1.0.0",
+						},
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						// The manifest changed after pnpm installed old.tgz.
+						optionalDependencies: {
+							leaf:
+								request === "current"
+									? "file:./old.tgz"
+									: "file:./new.tgz",
+						},
+					},
+					"node_modules/leaf": {
+						name: "leaf",
+						version: "1.0.0",
+					},
+					[leaf]: { name: "leaf", version: "1.0.0" },
+				});
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						nodeLinker: "hoisted",
+						virtualStoreDir: ".pnpm",
+						virtualStoreDirMaxLength: 120,
+						hoistedLocations: {
+							"carrier@file:../carrier": [
+								"node_modules/carrier",
+							],
+							"leaf@1.0.0": ["node_modules/leaf"],
+							[oldKey]: [leaf],
+						},
+					}),
+				);
+				await mkdir(join(root, "node_modules/.pnpm"));
+				await writeFile(
+					join(root, "node_modules/.pnpm/lock.yaml"),
+					JSON.stringify({
+						packages: {
+							"carrier@file:../carrier": {
+								resolution: { directory: "../carrier" },
+							},
+						},
+						snapshots: {
+							"carrier@file:../carrier": {
+								optionalDependencies: {
+									leaf: "file:../carrier/old.tgz",
+								},
+							},
+							[oldKey]: { optional: true },
+							"leaf@1.0.0": {},
+						},
+					}),
+				);
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				);
+				const nested = graph.find(
+					({ localDirectory }) =>
+						localDirectory === join(root, leaf),
+				);
+				if (request === "current")
+					expect(nested).toMatchObject({
+						name: "leaf",
+						optional: true,
+					});
+				else expect(nested).toBeUndefined();
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each([true, false])(
+		"keeps a pnpm workspace member's optional workspace link (linked=%s)",
+		async (linked) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-pnpm-workspace-optional-"),
+				),
+			);
+			try {
+				// pnpm 10.34.9 links workspace:* into the declaring member's own
+				// node_modules with either linker, even with shamefully-hoist.
+				await writeManifests(root, {
+					"": { name: "root", private: true },
+					"packages/site": {
+						name: "site",
+						version: "1.0.0",
+						dependencies: { a: "workspace:*" },
+					},
+					"packages/a": {
+						name: "a",
+						version: "1.0.0",
+						optionalDependencies: { leaf: "workspace:*" },
+					},
+					"packages/leaf": { name: "leaf", version: "1.0.0" },
+					...(linked
+						? {}
+						: {
+								"node_modules/leaf": {
+									name: "leaf",
+									version: "1.0.0",
+								},
+							}),
+				});
+				await writeFile(
+					join(root, "pnpm-workspace.yaml"),
+					'packages:\n  - "packages/*"\n',
+				);
+				await mkdir(join(root, "packages/site/node_modules"));
+				await symlink(
+					join(root, "packages/a"),
+					join(root, "packages/site/node_modules/a"),
+					"dir",
+				);
+				if (linked) {
+					await mkdir(join(root, "packages/a/node_modules"));
+					await symlink(
+						join(root, "packages/leaf"),
+						join(root, "packages/a/node_modules/leaf"),
+						"dir",
+					);
+				}
+				await mkdir(join(root, "node_modules/.pnpm"), {
+					recursive: true,
+				});
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						nodeLinker: "isolated",
+						virtualStoreDir: ".pnpm",
+						virtualStoreDirMaxLength: 120,
+					}),
+				);
+				await writeFile(
+					join(root, "node_modules/.pnpm/lock.yaml"),
+					JSON.stringify({
+						importers: {
+							"packages/a": {
+								optionalDependencies: {
+									leaf: {
+										specifier: "workspace:*",
+										version: "link:../leaf",
+									},
+								},
+							},
+						},
+					}),
+				);
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/packages/site/`),
+					new Set(["a"]),
+					registryStub(),
+				);
+				const leaf = graph.find(({ name }) => name === "leaf");
+				if (linked)
+					expect(leaf).toMatchObject({
+						localDirectory: join(root, "packages/leaf"),
+						optional: true,
+					});
+				else expect(leaf).toBeUndefined();
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("uses the correct nested lock pin when a hoisted alias has the wrong package identity", async () => {
 		const root = await mkdtemp(
 			join(tmpdir(), "yandex-nested-alias-"),
@@ -1963,6 +2149,142 @@ describe("runtime dependency regressions", () => {
 			}
 		},
 	);
+
+	it.each([
+		{ emitted: "node_modules/b", accepted: false },
+		{ emitted: "node_modules/shared/b", accepted: true },
+	])(
+		"checks a relative load by its path, not a package lookup ($emitted)",
+		async ({ emitted, accepted }) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-archive-relative-request-"),
+				),
+			);
+			try {
+				const localDirectory = join(root, "node_modules/local");
+				const owner = join(root, "node_modules/shared/b");
+				await writeManifests(root, {
+					"node_modules/local": {
+						name: "local",
+						version: "1.0.0",
+						main: "index.cjs",
+					},
+					"node_modules/shared/b": {
+						name: "b",
+						version: "1.0.0",
+					},
+				});
+				await writeFile(
+					join(localDirectory, "index.cjs"),
+					"require('../shared/b/index.cjs');",
+				);
+				await writeFile(
+					join(owner, "index.cjs"),
+					"module.exports = 1;",
+				);
+				const output = join(root, "server");
+				await mkdir(output);
+				const trace = await traceRuntimeDependencies(
+					[{ path: "index.cjs", contents: "require('local');" }],
+					pathToFileURL(`${output}/`),
+				);
+				const result = planLocalArchives(
+					[
+						{
+							name: "local",
+							version: "1.0.0",
+							location: "node_modules/local",
+							localDirectory,
+						},
+						{
+							name: "b",
+							version: "1.0.0",
+							location: emitted,
+							installedDirectory: owner,
+						},
+					],
+					trace,
+				);
+				// Node never retries a failed relative request as a package lookup.
+				if (accepted)
+					await expect(result).resolves.toBeDefined();
+				else
+					await expect(result).rejects.toThrow(
+						/places its package where that load cannot reach it/,
+					);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("does not deliver a relative load through a link that npm pack omits", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-archive-bridge-link-"),
+			),
+		);
+		try {
+			const localDirectory = join(root, "node_modules/local");
+			// A longer root than the loading package, as the review describes.
+			const owner = join(
+				root,
+				"node_modules/bridge-provider-package",
+			);
+			await writeManifests(root, {
+				"node_modules/local": {
+					name: "local",
+					version: "1.0.0",
+					main: "index.cjs",
+				},
+				"node_modules/bridge-provider-package": {
+					name: "bridge-provider-package",
+					version: "1.0.0",
+				},
+			});
+			await writeFile(
+				join(localDirectory, "index.cjs"),
+				"require('./bridge/index.cjs');",
+			);
+			await writeFile(
+				join(owner, "index.cjs"),
+				"module.exports = 1;",
+			);
+			await symlink(
+				owner,
+				join(localDirectory, "bridge"),
+				"dir",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[{ path: "index.cjs", contents: "require('local');" }],
+				pathToFileURL(`${output}/`),
+			);
+			await expect(
+				planLocalArchives(
+					[
+						{
+							name: "local",
+							version: "1.0.0",
+							location: "node_modules/local",
+							localDirectory,
+						},
+						{
+							name: "bridge-provider-package",
+							version: "1.0.0",
+							location: "node_modules/bridge-provider-package",
+							installedDirectory: owner,
+						},
+					],
+					trace,
+				),
+			).rejects.toThrow(/omits bridge\/index\.cjs/);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 
 	it("does not let a planned package deliver a linked folder that leaves it", async () => {
 		const root = await realpath(

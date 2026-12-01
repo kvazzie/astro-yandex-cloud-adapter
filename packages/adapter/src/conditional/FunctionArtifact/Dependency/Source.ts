@@ -452,11 +452,12 @@ export async function readPnpmLocalBindings(modules: string) {
 		slot: string,
 		child: InstalledSource,
 		fileRequest: (ownerSource: string) => string | undefined,
-	) => {
+	): boolean | undefined => {
 		const ownerKey = locator(owner, owner);
+		// Without the owner's lockfile key, pnpm's metadata says nothing here.
+		if (!ownerKey) return undefined;
 		const childKey = locator(child.directory, child.location);
 		const reference =
-			ownerKey &&
 			snapshots[ownerKey]?.optionalDependencies?.[slot];
 		if (!reference || !childKey) return false;
 		// An aliased edge records the package's full key; others record only
