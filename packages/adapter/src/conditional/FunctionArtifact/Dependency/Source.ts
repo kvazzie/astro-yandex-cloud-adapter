@@ -819,8 +819,17 @@ export async function readPnpmLocalBindings(modules: string) {
 	const gitOrigin = (
 		directory: string,
 		location: string,
+		manifest?: { version?: unknown },
 	): string | undefined => {
 		const key = locator(directory, location);
+		// Metadata left from an earlier install names another version.
+		if (
+			key !== undefined &&
+			manifest !== undefined &&
+			versionOf(key) !== undefined &&
+			versionOf(key) !== manifest.version
+		)
+			return undefined;
 		const resolution =
 			key === undefined
 				? undefined

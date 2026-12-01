@@ -396,7 +396,7 @@ export async function resolvePinnedRuntimeDependencies(
 					: undefined;
 			// An archive rebuilt since the row recorded its digest no longer
 			// shows what npm installed.
-			return (
+			const differs =
 				located !== undefined &&
 				(await existingRealPath(located.path)) !== undefined &&
 				(await sourceMatches(
@@ -404,8 +404,20 @@ export async function resolvePinnedRuntimeDependencies(
 					located.type,
 					installed.directory,
 					entry?.integrity,
-				)) === false
-			);
+				)) === false;
+			// An archive that still has the digest npm recorded, beside a copy
+			// that differs from it, may be that copy changed after install or a
+			// registry copy that replaced it; without npm's hidden lockfile,
+			// nothing tells them apart.
+			if (
+				differs &&
+				located.type === "file" &&
+				typeof entry?.integrity === "string"
+			)
+				throw new Error(
+					`The installed runtime package "${name}" differs from the local archive that package-lock.json records with its digest, and npm's hidden lockfile is unavailable to tell a changed local install from a registry replacement. Reinstall the dependencies and build again.`,
+				);
+			return differs;
 		};
 		if (
 			current
@@ -471,7 +483,11 @@ export async function resolvePinnedRuntimeDependencies(
 			if (git) {
 				const origin = (
 					await pnpmLocalBindings(installation.directory)
-				).gitOrigin(installed.directory, installed.location);
+				).gitOrigin(
+					installed.directory,
+					installed.location,
+					installed.manifest,
+				);
 				return (
 					origin !== undefined &&
 					satisfiesGitRequest(git, origin, installed.version)
@@ -544,11 +560,35 @@ export async function resolvePinnedRuntimeDependencies(
 				)
 			)
 				return "contradicts";
+			// A pnpm record of another version than the folder holds conflicts
+			// with the copy: pnpm did not install what is there now.
+			if (installation?.manager === "pnpm") {
+				const bindings = await pnpmLocalBindings(
+					installation.directory,
+				);
+				const key = bindings.keyOf(
+					installed.directory,
+					installed.location,
+				);
+				const recorded =
+					key === undefined
+						? undefined
+						: bindings.versionOf(key);
+				if (
+					recorded !== undefined &&
+					recorded !== installed.version
+				)
+					return "contradicts";
+			}
 			const recordedGit =
 				installation?.manager === "pnpm"
 					? (
 							await pnpmLocalBindings(installation.directory)
-						).gitOrigin(installed.directory, installed.location)
+						).gitOrigin(
+							installed.directory,
+							installed.location,
+							installed.manifest,
+						)
 					: ((
 							await npmOrigin(
 								installed.location,

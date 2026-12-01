@@ -3170,6 +3170,114 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
+	it("reports a copy that differs from the local archive whose recorded digest still matches", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-ambiguous-local-copy-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { ms: "2.1.3" } },
+				"node_modules/ms": { name: "ms", version: "2.1.3" },
+				"fork/source": { name: "ms", version: "2.1.3" },
+			});
+			await writeFile(
+				join(root, "fork/source/index.js"),
+				"module.exports = 'fork';",
+			);
+			// A postinstall step or a registry replacement changed the copy.
+			await writeFile(
+				join(root, "node_modules/ms/index.js"),
+				"module.exports = 'changed';",
+			);
+			const archive = await packed(join(root, "fork/source"));
+			await writeFile(join(root, "fork/ms-2.1.3.tgz"), archive);
+			await writeFile(
+				join(root, "package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"": { name: "app" },
+						"node_modules/ms": {
+							version: "2.1.3",
+							resolved: "file:fork/ms-2.1.3.tgz",
+							integrity: `sha512-${createHash("sha512").update(archive).digest("base64")}`,
+						},
+					},
+				}),
+			);
+			await expect(
+				resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["ms"]),
+					registryStub(),
+				),
+			).rejects.toThrow(/hidden lockfile is unavailable/);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not take a pnpm Git record of another version as the replacement's commit", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-pnpm-stale-git-locator-"),
+			),
+		);
+		try {
+			const commit = "a".repeat(40);
+			const key = `leaf@https://codeload.github.com/owner/leaf/tar.gz/${commit}`;
+			const app = join(root, "app");
+			// leaf@2.0.0 replaced the recorded Git leaf@1.0.0 without pnpm.
+			await writeManifests(root, {
+				app: {
+					name: "app",
+					version: "1.0.0",
+					dependencies: { carrier: "1.0.0" },
+				},
+				"app/node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					dependencies: { leaf: `github:owner/leaf#${commit}` },
+				},
+				"node_modules/leaf": { name: "leaf", version: "2.0.0" },
+			});
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: { [key]: ["node_modules/leaf"] },
+				}),
+			);
+			await mkdir(join(root, "node_modules/.pnpm"));
+			await writeFile(
+				join(root, "node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					packages: {
+						[key]: {
+							version: "1.0.0",
+							resolution: {
+								gitHosted: true,
+								tarball: key.slice("leaf@".length),
+							},
+						},
+					},
+					snapshots: { [key]: {} },
+				}),
+			);
+			await expect(
+				resolveWithLocalSources(
+					pathToFileURL(`${app}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				),
+			).rejects.toThrow(/"leaf"/);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("keeps a local tarball's origin after npm install --package-lock-only", async () => {
 		const root = await realpath(
 			await mkdtemp(join(tmpdir(), "yandex-lock-only-origin-")),

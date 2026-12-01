@@ -615,6 +615,16 @@ describe("install registry metadata", () => {
 		await expect(
 			npmRegistry.resolve("child", "^1"),
 		).rejects.toThrow(/registry changed/);
+		// Each attempt read the configured tag again after the candidates.
+		const calls = command.mock.calls.map(([, args]) =>
+			tagRead(args as string[])
+				? "tag"
+				: (args as string[]).join(" "),
+		);
+		const firstCandidates = calls.findIndex((call) =>
+			call.includes("child@^1"),
+		);
+		expect(calls.slice(firstCandidates + 1)).toContain("tag");
 	});
 
 	it("selects from the range when the configured tag names a version with no manifest", async () => {
