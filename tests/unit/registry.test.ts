@@ -621,10 +621,13 @@ describe("install registry metadata", () => {
 				? "tag"
 				: (args as string[]).join(" "),
 		);
-		const firstCandidates = calls.findIndex((call) =>
-			call.includes("child@^1"),
+		// The first disagreement started another attempt: a second candidate
+		// read, followed by its own configured-tag read.
+		const candidates = calls.flatMap((call, index) =>
+			call.includes("child@^1") ? [index] : [],
 		);
-		expect(calls.slice(firstCandidates + 1)).toContain("tag");
+		expect(candidates.length).toBeGreaterThanOrEqual(2);
+		expect(calls.slice(candidates[1]! + 1)).toContain("tag");
 	});
 
 	it("selects from the range when the configured tag names a version with no manifest", async () => {

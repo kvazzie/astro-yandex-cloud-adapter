@@ -666,7 +666,13 @@ export async function readPnpmLocalBindings(modules: string) {
 	};
 	const readLock = async (path: string) => {
 		try {
-			return parseYaml(await readFile(path, "utf8")) as PnpmLock;
+			const text = await readFile(path, "utf8");
+			// A lockfile pnpm did not finish writing describes nothing.
+			try {
+				return parseYaml(text) as PnpmLock;
+			} catch {
+				return null;
+			}
 		} catch (cause) {
 			if ((cause as NodeJS.ErrnoException).code !== "ENOENT")
 				throw cause;
@@ -819,17 +825,21 @@ export async function readPnpmLocalBindings(modules: string) {
 	const gitOrigin = (
 		directory: string,
 		location: string,
-		manifest?: { version?: unknown },
+		manifest?: { name?: unknown; version?: unknown },
 	): string | undefined => {
 		const key = locator(directory, location);
-		// Metadata left from an earlier install names another version.
-		if (
-			key !== undefined &&
-			manifest !== undefined &&
-			versionOf(key) !== undefined &&
-			versionOf(key) !== manifest.version
-		)
-			return undefined;
+		// Metadata left from an earlier install names another package or
+		// version.
+		if (key !== undefined && manifest !== undefined) {
+			const name = withoutPeers(key);
+			if (
+				(versionOf(key) !== undefined &&
+					versionOf(key) !== manifest.version) ||
+				(manifest.name !== undefined &&
+					manifest.name !== name.slice(0, name.indexOf("@", 1)))
+			)
+				return undefined;
+		}
 		const resolution =
 			key === undefined
 				? undefined

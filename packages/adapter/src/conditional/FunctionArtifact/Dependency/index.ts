@@ -338,19 +338,35 @@ export async function resolvePinnedRuntimeDependencies(
 		directory: string,
 		installedDirectory: string,
 	): Promise<boolean> => {
-		const request = localRequestPath(
-			name,
-			requirement,
-			directory,
-		);
-		return (
-			request !== undefined &&
-			(await sourceMatches(
-				request.path,
-				request.type,
-				installedDirectory,
-			)) === true
-		);
+		// npm resolves an archive-installed declarer's requests beside its
+		// archive, which package-lock.json records for the declarer's folder.
+		const declarer = activeLockEntry(directory);
+		const archive =
+			lock && declarer?.resolved
+				? localRequestPath(
+						name,
+						declarer.resolved,
+						lock.directory,
+					)
+				: undefined;
+		const bases =
+			archive?.type === "file"
+				? [directory, dirname(archive.path)]
+				: [directory];
+		return someBase(bases, async (base) => {
+			const request =
+				base === undefined
+					? undefined
+					: localRequestPath(name, requirement, base);
+			return (
+				request !== undefined &&
+				(await sourceMatches(
+					request.path,
+					request.type,
+					installedDirectory,
+				)) === true
+			);
+		});
 	};
 	const provenance = await readInstalledProvenance(
 		appRoot,
@@ -405,19 +421,11 @@ export async function resolvePinnedRuntimeDependencies(
 					installed.directory,
 					entry?.integrity,
 				)) === false;
-			// An archive that still has the digest npm recorded, beside a copy
-			// that differs from it, may be that copy changed after install or a
-			// registry copy that replaced it; without npm's hidden lockfile,
-			// nothing tells them apart.
-			if (
-				differs &&
-				located.type === "file" &&
-				typeof entry?.integrity === "string"
-			)
-				throw new Error(
-					`The installed runtime package "${name}" differs from the local archive that package-lock.json records with its digest, and npm's hidden lockfile is unavailable to tell a changed local install from a registry replacement. Reinstall the dependencies and build again.`,
-				);
-			return differs;
+			// An archive that still has the digest npm recorded is what npm
+			// installed: a copy that differs from it may have changed after the
+			// install, so it stays a local copy, delivered as installed, rather
+			// than a registry tarball.
+			return differs && typeof entry?.integrity !== "string";
 		};
 		if (
 			current

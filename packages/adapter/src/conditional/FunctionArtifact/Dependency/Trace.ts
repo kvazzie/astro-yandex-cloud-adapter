@@ -481,7 +481,11 @@ function selectImport(
     // without moving on to an enclosing array's next entry.
     if (
       value &&
-      Object.keys(value).some((condition) => /^(0|[1-9]\d*)$/.test(condition))
+      Object.keys(value).some(
+        // Node's isArrayIndex: a canonical integer below 2 ** 32 - 1.
+        (condition) =>
+          /^(0|[1-9]\d*)$/.test(condition) && Number(condition) < 4294967295,
+      )
     )
       throw new InvalidPackageConfig("Invalid package config");
     if (value)
