@@ -433,22 +433,54 @@ describe("install registry metadata", () => {
 		).rejects.toThrow('"child@>=0.0.0"');
 	});
 
-	it("selects an empty requirement like *", async () => {
-		views({
-			"*": {
-				version: "1.1.0",
-				"dist-tags": { latest: "1.1.0" },
-			},
-			">=0.0.0": [
-				{ version: "1.0.0", "dist-tags": { latest: "1.1.0" } },
-				{ version: "1.1.0", "dist-tags": { latest: "1.1.0" } },
-			],
-		});
+	it.each(["", "*"])(
+		"selects the configured tag for the empty requirement %j like *",
+		async (requirement) => {
+			// The configured tag is below the highest candidate.
+			const tags = { latest: "1.0.0" };
+			views({
+				"*": { version: "1.0.0", "dist-tags": tags },
+				">=0.0.0": [
+					{ version: "1.0.0", "dist-tags": tags },
+					{ version: "1.1.0", "dist-tags": tags },
+				],
+			});
+			await expect(
+				npmRegistry.resolve("child", requirement),
+			).resolves.toMatchObject({ version: "1.0.0" });
+		},
+	);
+
+	it("prefers npm's configured tag inside a loose range like 01.x", async () => {
+		const tags = { latest: "1.0.0" };
+		metadata([
+			{ version: "1.0.0", "dist-tags": tags },
+			{ version: "1.3.0", "dist-tags": tags },
+		]);
 		await expect(
-			npmRegistry.resolve("child", ""),
-		).resolves.toMatchObject({
-			version: "1.1.0",
-		});
+			npmRegistry.resolve("child", "01.x"),
+		).resolves.toMatchObject({ version: "1.0.0" });
+	});
+
+	it("keeps a usable wildcard tag that a fresh read confirms after the first read failed", async () => {
+		let wildcardReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args.includes("child@>=0.0.0"))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				if (args.includes("child@*") && ++wildcardReads === 1)
+					return Promise.reject(new Error("ETIMEDOUT"));
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version: "2.0.0",
+						"dist-tags": { latest: "2.0.0" },
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({ version: "2.0.0" });
 	});
 
 	it("does not choose a deprecated wildcard tag if the other candidates cannot be read", async () => {

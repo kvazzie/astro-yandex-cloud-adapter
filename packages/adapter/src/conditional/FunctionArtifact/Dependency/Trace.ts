@@ -202,12 +202,18 @@ export async function traceRuntimeDependencies(
           ? fileURLToPath(new URL(specifier, pathToFileURL(parent)))
           : specifier;
       // Node resolves an external imports-map target from the declaring
-      // package, not from the importing file; nft may not follow it at all.
+      // package, not from the importing file, and a "./" target as a URL
+      // there; nft may not follow either, as after a null array entry.
+      const declaring = selection && join(selection.scope, "package.json");
       const scoped =
-        mapped && selection
+        selection && declaring && (mapped || selection.target.startsWith("./"))
           ? await resolve(
-              selection.target,
-              join(selection.scope, "package.json"),
+              mapped
+                ? selection.target
+                : fileURLToPath(
+                    new URL(selection.target, pathToFileURL(declaring)),
+                  ),
+              declaring,
               job,
               cjsResolve,
             ).catch(() => undefined)
@@ -386,16 +392,20 @@ function selectImport(
       match = specifier.slice(star, specifier.length - suffix.length);
     }
   }
+  const pattern = key?.includes("*") ?? false;
   // null blocks a target: a matching condition stops Node's selection, while
   // an array moves on to its next entry.
   const pick = (value: unknown): string | null | undefined => {
     if (value === null) return null;
     // Node rejects an invalid target, which blocks like null and lets an
-    // array move on; it inserts the capture literally, "$" included.
+    // array move on; it inserts the capture literally, "$" included, and
+    // only for a pattern key: an exact key's target keeps a literal "*".
     if (typeof value === "string")
       return invalidImportTarget(value)
         ? null
-        : value.replaceAll("*", () => match);
+        : pattern
+          ? value.replaceAll("*", () => match)
+          : value;
     // Node blocks with an empty array, or one whose entries end without a
     // target after a null one; entries that match nothing fall through.
     if (Array.isArray(value)) {

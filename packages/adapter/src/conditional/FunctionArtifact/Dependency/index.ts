@@ -14,6 +14,7 @@ import { readFile, realpath } from "node:fs/promises";
 import type { PackageJson } from "pkg-types";
 import npa from "npm-package-arg";
 import semver from "semver";
+import ssri from "ssri";
 import {
 	externalBundledPeers,
 	installedFromArchive,
@@ -438,6 +439,39 @@ export async function resolvePinnedRuntimeDependencies(
 			installed,
 		);
 	};
+	// npm's current record of an installed owner's local child must name the
+	// requested source; without a record, the installed lookup decides.
+	const contradictsCurrentRecord = async (
+		specBase: string | undefined,
+		name: string,
+		spec: string,
+		installed: InstalledSource,
+	): Promise<boolean> => {
+		const request = specBase
+			? localRequestPath(name, spec, specBase)
+			: undefined;
+		const current =
+			request &&
+			(await npmOrigin(installed.location, installed.manifest));
+		if (!request || !current) return false;
+		const recorded =
+			current.entry.link === true
+				? resolve(current.directory, current.resolved)
+				: current.resolved.startsWith("file:")
+					? localRequestPath(
+							name,
+							current.resolved,
+							current.directory,
+						)?.path
+					: undefined;
+		return (
+			recorded === undefined ||
+			(recorded !== request.path &&
+				((await existingRealPath(recorded)) ?? recorded) !==
+					((await existingRealPath(request.path)) ??
+						request.path))
+		);
+	};
 	const lockedInstallation = async (
 		locked: LockedSelection,
 		base: string,
@@ -625,12 +659,37 @@ export async function resolvePinnedRuntimeDependencies(
 								source.version,
 								appRoot,
 							));
+				// A row without its URL still records the installed tarball's
+				// digest: the registry must serve those bytes.
+				const installedIntegrity =
+					current?.resolved === "" &&
+					!source.local &&
+					!source.inBundle &&
+					typeof current.entry.integrity === "string"
+						? current.entry.integrity
+						: undefined;
+				if (
+					installedIntegrity &&
+					selected.integrity &&
+					!ssri
+						.parse(installedIntegrity)
+						.match(selected.integrity)
+				)
+					throw new Error(
+						`The configured npm registry serves ${source.registryName ?? packageName}@${source.version} with other contents than the installed copy that npm recorded. Reinstall the dependency and build again.`,
+					);
 				const metadata = {
 					...selected,
-					// npm's hidden lockfile omits libc; the installed manifest keeps it.
+					...(installedIntegrity && !selected.integrity
+						? { integrity: installedIntegrity }
+						: {}),
+					// npm's hidden lockfile omits libc; the installed manifest keeps
+					// it, as one string or a list.
 					...(selected.libc === undefined &&
 					local?.libc !== undefined
-						? { libc: local.libc as string[] }
+						? {
+								libc: [local.libc as string | string[]].flat(),
+							}
 						: {}),
 					bin: normalizePackageBin(
 						source.registryName ?? packageName,
@@ -854,14 +913,20 @@ export async function resolvePinnedRuntimeDependencies(
 							edgeSpec,
 						);
 						if (
-							!source.directory &&
 							selected &&
-							!(await ownsCurrentLocalChild(
-								specBase,
-								name,
-								edgeSpec,
-								selected,
-							))
+							(source.directory
+								? await contradictsCurrentRecord(
+										specBase,
+										name,
+										edgeSpec,
+										selected,
+									)
+								: !(await ownsCurrentLocalChild(
+										specBase,
+										name,
+										edgeSpec,
+										selected,
+									)))
 						)
 							throw unresolved(name, packageName, range, peer);
 						installed = selected;
@@ -1703,11 +1768,19 @@ async function ownsLockOnlyLocalChild(
 					(await existingRealPath(requested.path)) ===
 						installed.directory
 			: requirement.startsWith("workspace:");
+	// package-lock.json can name a fork that a same-version registry copy
+	// replaced: an existing archive or folder must still hold this copy.
 	if (requested)
 		return (
 			requested.path ===
-			localRequestPath(name, entry.resolved, lock.directory)
-				?.path
+				localRequestPath(name, entry.resolved, lock.directory)
+					?.path &&
+			((await existingRealPath(requested.path)) === undefined ||
+				(await sourceMatches(
+					requested.path,
+					requested.type,
+					installed.directory,
+				)))
 		);
 	const git = gitRequest(name, requirement);
 	if (git)

@@ -56,9 +56,10 @@ export function satisfiesRequirement(
 
 /** npm tags are non-range strings that need no URL escaping. */
 export function isRegistryTag(requirement: string): boolean {
+	// npm-package-arg classifies ranges loosely, so 01.x is a range.
 	return (
 		requirement.length > 0 &&
-		semver.validRange(requirement) === null &&
+		semver.validRange(requirement, { loose: true }) === null &&
 		encodeURIComponent(requirement) === requirement
 	);
 }
@@ -487,8 +488,9 @@ async function selectOnce(
 		);
 	} catch (cause) {
 		// npm-pick-manifest takes a usable configured tag without reading
-		// other versions.
-		if (head && row && usable(row)) {
+		// other versions; a fresh read must confirm it, also when the first
+		// wildcard read failed.
+		if (head && (row === undefined || usable(row))) {
 			// The configured tag must still name the version npm would take,
 			// and that version must still be usable when the fallback returns.
 			await unchanged(configured);

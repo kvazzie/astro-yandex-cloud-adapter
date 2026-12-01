@@ -429,14 +429,23 @@ export function createNpmOriginReader() {
 					({ mtimeMs }) => mtimeMs > loaded.time,
 					() => true,
 				);
-				// npm omits a registry row's resolved URL with
-				// omit-lockfile-registry-resolved; "" names that registry origin.
+				// npm omits a registry row's resolved URL, but keeps its
+				// integrity, with omit-lockfile-registry-resolved; "" names that
+				// registry origin. A row with neither, such as an extraneous
+				// folder's, names no origin.
+				const resolved =
+					typeof entry.resolved === "string"
+						? entry.resolved
+						: entry.resolved === undefined &&
+							  typeof entry.integrity === "string" &&
+							  entry.extraneous !== true
+							? ""
+							: undefined;
 				return !changed &&
 					recordedName === manifest.name &&
 					entry.version === manifest.version &&
-					(entry.resolved === undefined ||
-						typeof entry.resolved === "string")
-					? { resolved: entry.resolved ?? "", directory, entry }
+					resolved !== undefined
+					? { resolved, directory, entry }
 					: undefined;
 			}
 			const parent = dirname(directory);
@@ -524,6 +533,7 @@ export async function readPnpmLocalBindings(modules: string) {
 					type?: string;
 					repo?: string;
 					commit?: string;
+					path?: string;
 				};
 			}
 		>;
@@ -675,6 +685,8 @@ export async function readPnpmLocalBindings(modules: string) {
 			key === undefined
 				? undefined
 				: lock?.packages?.[withoutPeers(key)]?.resolution;
+		// npm's Git specifiers cannot name pnpm's repository subdirectory.
+		if (resolution?.path !== undefined) return undefined;
 		if (
 			resolution?.type === "git" &&
 			resolution.repo &&

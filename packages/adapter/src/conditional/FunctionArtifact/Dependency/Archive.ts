@@ -88,12 +88,14 @@ function packedFiles(bytes: Buffer): Map<string, Buffer> {
 				.filter(Boolean)
 				.join("/");
 		nextPath = undefined;
-		// npm extracts regular ("0", NUL) and contiguous ("7") files; links are not contents.
+		// npm extracts regular ("0", NUL) and contiguous ("7") files; links are
+		// not contents. It strips the first path component, whatever its name.
+		const inner = name.split("/").slice(1).join("/");
 		if (
 			(type === 48 || type === 0 || type === 55) &&
-			name.startsWith("package/")
+			inner !== ""
 		)
-			files.set(name.slice("package/".length), contents);
+			files.set(inner, contents);
 	}
 	throw new Error("Invalid npm tarball end marker.");
 }
@@ -117,16 +119,36 @@ export async function installedFromArchive(
 	if (!files.has("package.json")) return false;
 	const root = await realpath(directory).catch(() => undefined);
 	if (root === undefined) return false;
+	// pacote extracts a .gitignore as .npmignore unless a .npmignore entry
+	// came before it; a later entry for the same path replaces an earlier one.
+	const extracted = new Map<string, Buffer>();
+	const ignores = new Set<string>();
 	for (const [path, contents] of files) {
+		const base = posix.basename(path);
+		let target = path;
+		if (base === ".npmignore") ignores.add(path);
+		else if (base === ".gitignore") {
+			target = path.replace(/\.gitignore$/, ".npmignore");
+			if (ignores.has(target)) continue;
+		}
+		extracted.set(target, contents);
+	}
+	for (const [path, contents] of extracted) {
 		// npm extracts entries inside the package and never as links, so an
 		// entry that leaves the folder, or reaches outside it, is not its copy.
-		if (posix.isAbsolute(path) || path.split("/").includes(".."))
+		const file = join(root, path);
+		const inside = relative(root, file);
+		if (
+			posix.isAbsolute(path) ||
+			path.split(/[\\/]/).includes("..") ||
+			inside === "" ||
+			inside === ".." ||
+			inside.startsWith(`..${sep}`) ||
+			isAbsolute(inside)
+		)
 			return false;
-		const real = await realpath(join(root, path)).catch(
-			() => undefined,
-		);
-		if (real === undefined || real !== join(root, path))
-			return false;
+		const real = await realpath(file).catch(() => undefined);
+		if (real === undefined || real !== file) return false;
 		const installed = await readFile(real).catch(
 			() => undefined,
 		);
