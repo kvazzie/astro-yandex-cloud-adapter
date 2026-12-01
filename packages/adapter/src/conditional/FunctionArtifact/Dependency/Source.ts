@@ -848,7 +848,19 @@ export async function readPnpmLocalBindings(modules: string) {
 			resolve(lockRoot, withoutPeers(spec).slice("file:".length))
 		);
 	};
-	return Object.assign(binding, { gitOrigin });
+	/** Whether pnpm recorded a registry version for an installed folder. */
+	const registryInstall = (
+		directory: string,
+		location: string,
+	): boolean => {
+		const key = locator(directory, location);
+		if (key === undefined) return false;
+		const name = withoutPeers(key);
+		return (
+			semver.valid(name.slice(name.indexOf("@", 1) + 1)) !== null
+		);
+	};
+	return Object.assign(binding, { gitOrigin, registryInstall });
 }
 
 async function findInstalledManifest(

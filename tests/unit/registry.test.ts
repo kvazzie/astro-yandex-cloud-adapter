@@ -502,6 +502,73 @@ describe("install registry metadata", () => {
 		).resolves.toMatchObject({ version: "1.3.0" });
 	});
 
+	it("selects from the range when the configured tag name is no dist-tag", async () => {
+		// npm 10.9.0 with tag=4.0: npm view reads 4.0 as a range and reports
+		// its single match 4.0.0; npm install finds no dist-tag named 4.0.
+		const tags = { latest: "4.1.0" };
+		const rows = ["4.0.0", "4.1.0"].map((version) => ({
+			version,
+			"dist-tags": tags,
+		}));
+		command.mockImplementation((_file: string, args: string[]) =>
+			Promise.resolve({
+				stdout:
+					args[0] === "config"
+						? "4.0\n"
+						: JSON.stringify(
+								tagRead(args)
+									? { version: "4.0.0", "dist-tags": tags }
+									: args.includes("child@^4.0.0")
+										? rows
+										: rows.find((row) =>
+												args.includes(`child@${row.version}`),
+											),
+							),
+			}),
+		);
+		await expect(
+			npmRegistry.resolve("child", "^4.0.0"),
+		).resolves.toMatchObject({ version: "4.1.0" });
+	});
+
+	it("keeps npm's configured tag when only another tag that shared its version moves", async () => {
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				// npm config names latest; next keeps moving between the reads.
+				if (args[0] === "config")
+					return Promise.resolve({ stdout: "latest\n" });
+				const shared = { latest: "1.2.0", next: "1.2.0" };
+				const moved = { latest: "1.2.0", next: "1.3.0" };
+				if (tagRead(args) || args.includes("child@*"))
+					return Promise.resolve({
+						stdout: JSON.stringify({
+							version: "1.2.0",
+							"dist-tags": shared,
+						}),
+					});
+				const rows = ["1.2.0", "1.3.0"].map((version) => ({
+					version,
+					"dist-tags": moved,
+				}));
+				const specifier = args[args.indexOf("--") + 1];
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						specifier === "child@>=0.0.0"
+							? rows
+							: rows.find(
+									(row) => `child@${row.version}` === specifier,
+								),
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({
+			version: "1.2.0",
+		});
+	});
+
 	it("prefers npm's configured tag inside a loose range like 01.x", async () => {
 		const tags = { latest: "1.0.0" };
 		metadata([
@@ -646,8 +713,14 @@ describe("install registry metadata", () => {
 				],
 				expect.objectContaining({ cwd: member }),
 			);
+			// npm config names the configured tag in the same project.
+			expect(command).toHaveBeenCalledWith(
+				"npm",
+				["config", "get", "tag"],
+				expect.objectContaining({ cwd: member }),
+			);
 			for (const [, args] of command.mock.calls)
-				expect(["exec", "prefix", "config"]).not.toContain(
+				expect(["exec", "prefix"]).not.toContain(
 					(args as string[])[0],
 				);
 		},
@@ -901,7 +974,9 @@ describe("install registry metadata", () => {
 			version: "1.0.0",
 		});
 		// The first configured-tag read ran before the candidates and saw E404.
-		expect(calls.slice(0, 2)).toEqual(["tag", "child@>=1"]);
+		expect(
+			calls.filter((call) => call !== "config").slice(0, 2),
+		).toEqual(["tag", "child@>=1"]);
 		// A configured-tag read after a candidate read found beta.
 		expect(
 			calls.slice(calls.indexOf("child@>=1")).includes("tag"),

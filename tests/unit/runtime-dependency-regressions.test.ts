@@ -2476,61 +2476,71 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
-	it("does not refute a Git semver: range with the installed manifest version", async () => {
-		const root = await realpath(
-			await mkdtemp(join(tmpdir(), "yandex-git-semver-range-")),
-		);
-		try {
-			const leaf = "node_modules/carrier/node_modules/leaf";
-			await writeManifests(root, {
-				"": { name: "app", dependencies: { carrier: "1.0.0" } },
-				"node_modules/carrier": {
-					name: "carrier",
-					version: "1.0.0",
-					dependencies: { leaf: "github:owner/leaf#semver:^2" },
-				},
-				// Tag v2.0.0 names a commit whose package.json still says 1.0.0.
-				[leaf]: { name: "leaf", version: "1.0.0" },
-			});
-			const before = new Date(Date.now() - 60_000);
-			for (const folder of [
-				"node_modules",
-				"node_modules/carrier",
-				"node_modules/carrier/node_modules",
-				leaf,
-			])
-				await utimes(join(root, folder), before, before);
-			await writeFile(
-				join(root, "node_modules/.package-lock.json"),
-				JSON.stringify({
-					lockfileVersion: 3,
-					packages: {
-						"node_modules/carrier": {
-							version: "1.0.0",
-							resolved:
-								"https://registry.example.test/carrier-1.0.0.tgz",
-						},
-						[leaf]: {
-							version: "1.0.0",
-							resolved: `git+ssh://git@github.com/owner/leaf.git#${"c".repeat(40)}`,
+	it.each(["2.0.0", "1.0.0"])(
+		"checks a Git semver: range against the installed manifest version %s like npm",
+		async (installedVersion) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-git-semver-range-"),
+				),
+			);
+			try {
+				const leaf = "node_modules/carrier/node_modules/leaf";
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						dependencies: { carrier: "1.0.0" },
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						dependencies: {
+							leaf: "github:owner/leaf#semver:^2",
 						},
 					},
-				}),
-			);
-			const graph = await resolveWithLocalSources(
-				pathToFileURL(`${root}/`),
-				new Set(["carrier"]),
-				registryStub(),
-			);
-			expect(
-				graph.find(({ name }) => name === "leaf"),
-			).toMatchObject({
-				localDirectory: join(root, leaf),
-			});
-		} finally {
-			await rm(root, { recursive: true, force: true });
-		}
-	});
+					// npm's dep-valid reads the installed manifest's version.
+					[leaf]: { name: "leaf", version: installedVersion },
+				});
+				const before = new Date(Date.now() - 60_000);
+				for (const folder of [
+					"node_modules",
+					"node_modules/carrier",
+					"node_modules/carrier/node_modules",
+					leaf,
+				])
+					await utimes(join(root, folder), before, before);
+				await writeFile(
+					join(root, "node_modules/.package-lock.json"),
+					JSON.stringify({
+						lockfileVersion: 3,
+						packages: {
+							"node_modules/carrier": {
+								version: "1.0.0",
+								resolved:
+									"https://registry.example.test/carrier-1.0.0.tgz",
+							},
+							[leaf]: {
+								version: installedVersion,
+								resolved: `git+ssh://git@github.com/owner/leaf.git#${"c".repeat(40)}`,
+							},
+						},
+					}),
+				);
+				const planning = resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				);
+				if (installedVersion === "2.0.0")
+					expect(
+						(await planning).find(({ name }) => name === "leaf"),
+					).toMatchObject({ localDirectory: join(root, leaf) });
+				else await expect(planning).rejects.toThrow(/"leaf"/);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("keeps the archive base of an owner whose archive was rebuilt since npm recorded it", async () => {
 		const workspace = await realpath(
@@ -2621,6 +2631,113 @@ describe("runtime dependency regressions", () => {
 			});
 		} finally {
 			await rm(workspace, { recursive: true, force: true });
+		}
+	});
+
+	it("takes the tarball URL from a public row that the current digest confirms", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-confirmed-public-url-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { ms: "2.1.3" } },
+				"node_modules/ms": { name: "ms", version: "2.1.3" },
+			});
+			const integrity = "sha512-aW5zdGFsbGVk";
+			await writeFile(
+				join(root, "package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"": { name: "app" },
+						"node_modules/ms": {
+							version: "2.1.3",
+							resolved:
+								"https://mirror.example.test/ms-2.1.3.tgz",
+							integrity,
+						},
+					},
+				}),
+			);
+			const before = new Date(Date.now() - 60_000);
+			await utimes(
+				join(root, "node_modules/ms"),
+				before,
+				before,
+			);
+			// The current row omits the URL with omit-lockfile-registry-resolved.
+			await writeFile(
+				join(root, "node_modules/.package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"node_modules/ms": { version: "2.1.3", integrity },
+					},
+				}),
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["ms"]),
+				{
+					resolve: () =>
+						Promise.reject(
+							new Error("the configured registry has no ms"),
+						),
+				},
+			);
+			expect(
+				graph.find(({ name }) => name === "ms"),
+			).toMatchObject({
+				resolved: "https://mirror.example.test/ms-2.1.3.tgz",
+				integrity,
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("rejects pnpm's registry copy for an installed npm owner's required file: child", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-npm-owner-pnpm-registry-"),
+			),
+		);
+		try {
+			const app = join(root, "app");
+			// npm installed carrier in the app; pnpm hoisted a registry leaf at the root.
+			await writeManifests(root, {
+				app: {
+					name: "app",
+					version: "1.0.0",
+					dependencies: { carrier: "1.0.0" },
+				},
+				"app/node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					dependencies: { leaf: "file:./leaf.tgz" },
+				},
+				"node_modules/leaf": { name: "leaf", version: "1.0.0" },
+			});
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: {
+						"leaf@1.0.0": ["node_modules/leaf"],
+					},
+				}),
+			);
+			await expect(
+				resolveWithLocalSources(
+					pathToFileURL(`${app}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				),
+			).rejects.toThrow(/"leaf"/);
+		} finally {
+			await rm(root, { recursive: true, force: true });
 		}
 	});
 
@@ -3783,7 +3900,15 @@ describe("runtime dependency regressions", () => {
 				const planning = resolveWithLocalSources(
 					pathToFileURL(`${app}/`),
 					new Set(["top"]),
-					registryStub(),
+					{
+						// A registry leaf would lose the Git source.
+						resolve: (name, range) =>
+							name === "leaf"
+								? Promise.reject(
+										new Error("leaf must stay installed"),
+									)
+								: registryStub().resolve(name, range),
+					},
 				);
 				if (
 					requested === "installed" ||
@@ -3791,7 +3916,10 @@ describe("runtime dependency regressions", () => {
 				)
 					expect(
 						(await planning).find(({ name }) => name === "leaf"),
-					).toMatchObject({ version: "1.0.0" });
+					).toMatchObject({
+						version: "1.0.0",
+						localDirectory: store,
+					});
 				else await expect(planning).rejects.toThrow(/"leaf"/);
 			} finally {
 				await rm(root, { recursive: true, force: true });
@@ -3879,12 +4007,23 @@ describe("runtime dependency regressions", () => {
 				const planning = resolveWithLocalSources(
 					pathToFileURL(`${app}/`),
 					new Set(["carrier"]),
-					registryStub(),
+					{
+						// A registry leaf would lose the Git source.
+						resolve: (name, range) =>
+							name === "leaf"
+								? Promise.reject(
+										new Error("leaf must stay installed"),
+									)
+								: registryStub().resolve(name, range),
+					},
 				);
 				if (requested === "installed")
 					expect(
 						(await planning).find(({ name }) => name === "leaf"),
-					).toMatchObject({ version: "1.0.0" });
+					).toMatchObject({
+						version: "1.0.0",
+						localDirectory: store,
+					});
 				// An optional edge leaves the other commit out.
 				else if (edge === "optional")
 					expect(

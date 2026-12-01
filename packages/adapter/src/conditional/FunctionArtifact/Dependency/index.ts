@@ -421,7 +421,11 @@ export async function resolvePinnedRuntimeDependencies(
 			git &&
 			(await npmOrigin(installed.location, installed.manifest));
 		if (git && recordedGit)
-			return satisfiesGitRequest(git, recordedGit.resolved);
+			return satisfiesGitRequest(
+				git,
+				recordedGit.resolved,
+				installed.version,
+			);
 		// npm's rows say nothing about a pnpm slot: pnpm's own record names a
 		// Git commit, and only its contents can show a local source supplied it.
 		const installation = installedAt(installed.location);
@@ -432,7 +436,7 @@ export async function resolvePinnedRuntimeDependencies(
 				).gitOrigin(installed.directory, installed.location);
 				return (
 					origin !== undefined &&
-					satisfiesGitRequest(git, origin)
+					satisfiesGitRequest(git, origin, installed.version)
 				);
 			}
 			return (
@@ -480,27 +484,45 @@ export async function resolvePinnedRuntimeDependencies(
 							)
 						)?.resolved;
 			if (recordedGit === undefined) return "none";
-			return satisfiesGitRequest(git, recordedGit)
+			return satisfiesGitRequest(
+				git,
+				recordedGit,
+				installed.version,
+			)
 				? "agrees"
 				: "contradicts";
 		}
-		const current =
-			request &&
-			(await npmOrigin(installed.location, installed.manifest));
 		if (!request) return "none";
+		// pnpm's record of a registry copy refutes a local request.
+		const pnpm = installedAt(installed.location);
+		if (
+			pnpm?.manager === "pnpm" &&
+			(await pnpmLocalBindings(pnpm.directory)).registryInstall(
+				installed.directory,
+				installed.location,
+			)
+		)
+			return "contradicts";
+		const current = await npmOrigin(
+			installed.location,
+			installed.manifest,
+		);
 		// Without a current record, an existing requested archive or folder
 		// must have supplied the copy: by link, or by its packed contents.
 		if (!current) {
 			const source = await existingRealPath(request.path);
 			if (source === undefined) return "none";
-			return source === installed.directory ||
-				(await sourceMatches(
-					request.path,
-					request.type,
-					installed.directory,
-				))
-				? "agrees"
-				: "contradicts";
+			if (source === installed.directory) return "agrees";
+			const matches = await sourceMatches(
+				request.path,
+				request.type,
+				installed.directory,
+			);
+			return matches === undefined
+				? "none"
+				: matches
+					? "agrees"
+					: "contradicts";
 		}
 		const recorded =
 			current.entry.link === true
@@ -685,10 +707,26 @@ export async function resolvePinnedRuntimeDependencies(
 						: undefined;
 				// A current registry row without its URL leaves the pin to the registry.
 				// A copy planned from the registry never takes a local row's origin.
+				// A public registry row with the current row's digest still names
+				// the tarball that the current row leaves out.
+				const confirmedPublic =
+					current?.resolved === "" &&
+					locked?.resolved &&
+					!hasLocalLockOrigin(locked) &&
+					locked.version === source.version &&
+					(locked.name ?? packageName) ===
+						(source.registryName ?? packageName) &&
+					typeof locked.integrity === "string" &&
+					typeof current.entry.integrity === "string" &&
+					ssri
+						.parse(current.entry.integrity)
+						.match(locked.integrity)
+						? locked
+						: undefined;
 				const entry = current
 					? current.resolved === "" ||
 						current.resolved.startsWith("file:")
-						? undefined
+						? confirmedPublic
 						: (current.entry as LockedPackage)
 					: locked && !source.local && hasLocalLockOrigin(locked)
 						? undefined
@@ -1823,10 +1861,9 @@ async function sourceMatches(
 		ssri.checkData(bytes, recordedIntegrity) === false
 	)
 		return undefined;
-	return (
-		bytes !== undefined &&
-		(await installedFromArchive(bytes, installedDirectory))
-	);
+	// A source that disappeared before it was read says nothing.
+	if (bytes === undefined) return undefined;
+	return installedFromArchive(bytes, installedDirectory);
 }
 
 async function existingRealPath(
@@ -1954,7 +1991,12 @@ async function ownsLockOnlyLocalChild(
 				)) !== false)
 		);
 	const git = gitRequest(name, requirement);
-	if (git) return satisfiesGitRequest(git, entry.resolved);
+	if (git)
+		return satisfiesGitRequest(
+			git,
+			entry.resolved,
+			installed.version,
+		);
 	return (
 		!/^(file|link|workspace):/.test(requirement) &&
 		entry.resolved === requirement
@@ -2001,7 +2043,11 @@ async function matchesOptionalLocalRequest(
 		git &&
 		(await npmOrigin(installed.location, installed.manifest));
 	if (git && recordedGit)
-		return satisfiesGitRequest(git, recordedGit.resolved);
+		return satisfiesGitRequest(
+			git,
+			recordedGit.resolved,
+			installed.version,
+		);
 	// package-lock.json can predate a --no-package-lock run; the fresh hidden
 	// lockfile above records the current install. An older row that does not
 	// establish this copy leaves a local request to its contents below.
@@ -2056,6 +2102,7 @@ type HostedRepository = {
 function satisfiesGitRequest(
 	request: npa.Result,
 	resolved: string,
+	version: string,
 ): boolean {
 	let locked: npa.Result;
 	try {
@@ -2078,9 +2125,15 @@ function satisfiesGitRequest(
 		(!/^[a-fA-F0-9]{40}$/.test(commit) ||
 			(locked.gitCommittish ?? "").toLowerCase() ===
 				commit.toLowerCase());
-	// npm matches a semver: range against the repository's tags, which the
-	// recorded commit does not name; the manifest version cannot refute it.
-	return sameRepository;
+	// npm's dep-valid checks an installed Git binding's manifest version
+	// against a #semver: range, whatever tag a fresh fetch would choose.
+	return (
+		sameRepository &&
+		(!request.gitRange ||
+			semver.satisfies(version, request.gitRange, {
+				loose: true,
+			}))
+	);
 }
 
 interface LockedSelection {

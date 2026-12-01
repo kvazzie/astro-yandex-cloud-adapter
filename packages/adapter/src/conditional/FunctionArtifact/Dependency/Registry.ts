@@ -381,10 +381,18 @@ async function selectRegistryVersion(
 	requirement: string,
 	appRoot?: URL,
 ): Promise<string | undefined> {
+	// The configured tag's name is read once and only when a selection uses it.
+	let name: Promise<string | undefined> | undefined;
+	const tagName = () => (name ??= configuredTagName(appRoot));
 	// Fresh reads usually see one registry state again after a tag moved.
 	for (let attempt = 1; ; attempt++) {
 		try {
-			return await selectOnce(packageName, requirement, appRoot);
+			return await selectOnce(
+				packageName,
+				requirement,
+				tagName,
+				appRoot,
+			);
 		} catch (cause) {
 			if (!(cause instanceof RegistryChanged) || attempt === 3)
 				throw cause;
@@ -406,8 +414,13 @@ function usable(row: PublishedVersion): boolean {
 async function selectOnce(
 	packageName: string,
 	requirement: string,
+	tagName: () => Promise<string | undefined>,
 	appRoot?: URL,
 ): Promise<string | undefined> {
+	const name =
+		requirement !== "*" && isRegistryTag(requirement)
+			? undefined
+			: await tagName();
 	const read = (request: string) =>
 		requestMetadata<unknown>(
 			packageName,
@@ -447,8 +460,8 @@ async function selectOnce(
 		configured: ConfiguredTag | undefined,
 	) => {
 		if (
-			(await configuredTag(packageName, appRoot))?.version !==
-			configured?.version
+			(await configuredTag(packageName, name, appRoot))
+				?.version !== configured?.version
 		)
 			throw changed();
 	};
@@ -461,7 +474,11 @@ async function selectOnce(
 				await read(requirement),
 				undefined,
 			);
-		const configured = await configuredTag(packageName, appRoot);
+		const configured = await configuredTag(
+			packageName,
+			name,
+			appRoot,
+		);
 		const versions = await read(requirement);
 		await unchanged(configured);
 		return npmSelection(
@@ -477,10 +494,10 @@ async function selectOnce(
 	const row = versions?.length === 1 ? versions[0] : undefined;
 	const configured =
 		versions === undefined
-			? await configuredTag(packageName, appRoot)
+			? await configuredTag(packageName, name, appRoot)
 			: row?.version === undefined
 				? undefined
-				: configuredFrom(row.version, row["dist-tags"]);
+				: configuredFrom(row.version, row["dist-tags"], name);
 	const head = configured?.version;
 	// npm view omits prereleases from >=0.0.0, so a prerelease tag target is
 	// requested beside the stable rows; semver collapses ">=0.0.0 || x" to "*".
@@ -528,16 +545,51 @@ interface ConfiguredTag {
 	names: string[];
 }
 
+/**
+ * The configured tag behind the version npm view reported. With npm's
+ * configured tag name, only that dist-tag counts, and a name that is no
+ * dist-tag, such as a range-like 1.2, selects nothing: npm install then picks
+ * from the requested range. Without a name that agrees with npm view, every
+ * dist-tag naming the version may be the configured one.
+ */
 function configuredFrom(
 	version: string,
 	tags: Record<string, string> | undefined,
-): ConfiguredTag {
+	name?: string,
+): ConfiguredTag | undefined {
+	if (name !== undefined && tags) {
+		if (tags[name] === version)
+			return { version, names: [name] };
+		if (!Object.hasOwn(tags, name)) return undefined;
+	}
 	return {
 		version,
 		names: Object.entries(tags ?? {})
 			.filter(([, value]) => value === version)
-			.map(([name]) => name),
+			.map(([tag]) => tag),
 	};
+}
+
+/**
+ * npm's configured tag name, as npm config reports it for the project. Some
+ * workspace configurations reject npm config at the root; the selection then
+ * infers the tag from npm view alone.
+ */
+async function configuredTagName(
+	appRoot?: URL,
+): Promise<string | undefined> {
+	try {
+		const { stdout } = await runNpm(
+			["config", "get", "tag"],
+			appRoot,
+		);
+		const name = stdout.trim();
+		return name !== "" && encodeURIComponent(name) === name
+			? name
+			: undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 /** npm view --json unwraps rows to a bare value when the first row has one field. */
@@ -558,6 +610,7 @@ function selectionRows(value: unknown): PublishedVersion[] {
  */
 async function configuredTag(
 	packageName: string,
+	name: string | undefined,
 	appRoot?: URL,
 ): Promise<ConfiguredTag | undefined> {
 	let stdout: string;
@@ -609,7 +662,7 @@ async function configuredTag(
 		throw new Error(
 			`The "install" dependency strategy cannot read the configured npm tag of "${packageName}". Check npm configuration and network access and try again.`,
 		);
-	return configuredFrom(version, tags);
+	return configuredFrom(version, tags, name);
 }
 
 async function requestMetadata<T>(
