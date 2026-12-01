@@ -577,6 +577,26 @@ function pnpmStoreName(key: string, maxLength: number): string {
 		: name;
 }
 
+/**
+ * Whether pnpm patched the package a lockfile key names: a patch_hash group
+ * of its own, not one inside a peer's suffix.
+ */
+export function pnpmPatched(key: string): boolean {
+	let depth = 0;
+	let start = -1;
+	for (let index = 0; index < key.length; index++) {
+		if (key[index] === "(") {
+			if (depth === 0) start = index + 1;
+			depth++;
+		} else if (key[index] === ")") {
+			depth--;
+			if (depth === 0 && key.startsWith("patch_hash=", start))
+				return true;
+		}
+	}
+	return false;
+}
+
 /** Removes a lockfile key's peer suffix, as pnpm's dependency-path does. */
 export function withoutPeers(key: string): string {
 	let depth = 0;
@@ -707,8 +727,8 @@ export async function readPnpmLocalBindings(modules: string) {
 						() => undefined,
 					);
 					if (real === undefined) continue;
-					// A link restored to another version's folder is not the
-					// locked key's.
+					// A link restored to another package's or version's folder is
+					// not the locked key's.
 					const locked = withoutPeers(key);
 					const lockedVersion = locked.slice(
 						locked.indexOf("@", 1) + 1,
@@ -720,14 +740,18 @@ export async function readPnpmLocalBindings(modules: string) {
 						)
 							.then(
 								(text) =>
-									(
-										JSON.parse(stripJsonBom(text)) as {
-											version?: unknown;
-										}
-									).version,
+									JSON.parse(stripJsonBom(text)) as {
+										name?: unknown;
+										version?: unknown;
+									},
 							)
 							.catch(() => undefined);
-						if (installed !== lockedVersion) continue;
+						if (
+							installed?.name !==
+								locked.slice(0, locked.indexOf("@", 1)) ||
+							installed.version !== lockedVersion
+						)
+							continue;
 					}
 					const entry = dirname(storeModules(real));
 					if (entries.has(entry)) continue;
@@ -897,8 +921,7 @@ export async function readPnpmLocalBindings(modules: string) {
 	): boolean => {
 		const key = locator(directory, location);
 		// A patched install is pnpm's own contents, not the registry copy.
-		if (key === undefined || key.includes("(patch_hash="))
-			return false;
+		if (key === undefined || pnpmPatched(key)) return false;
 		const name = withoutPeers(key);
 		return (
 			semver.valid(name.slice(name.indexOf("@", 1) + 1)) !== null

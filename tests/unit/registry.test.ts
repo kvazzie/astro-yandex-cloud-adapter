@@ -682,6 +682,27 @@ describe("install registry metadata", () => {
 		expect(wildcardReads).toBeGreaterThanOrEqual(2);
 	});
 
+	it("keeps a usable wildcard tag whose engines.node is empty when the other candidates cannot be read", async () => {
+		command.mockImplementation(
+			(_file: string, args: string[]) =>
+				args.includes("child@>=0.0.0")
+					? Promise.reject(new Error("ETIMEDOUT"))
+					: Promise.resolve({
+							stdout: JSON.stringify({
+								version: "2.0.0",
+								// npm-install-checks reads "" as no constraint.
+								engines: { node: "" },
+								"dist-tags": { latest: "2.0.0" },
+							}),
+						}),
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({
+			version: "2.0.0",
+		});
+	});
+
 	it("does not choose a deprecated wildcard tag if the other candidates cannot be read", async () => {
 		command.mockImplementation(
 			(_file: string, args: string[]) => {
@@ -758,9 +779,18 @@ describe("install registry metadata", () => {
 										},
 									),
 								);
+					// npm view reads dist-tags from the packument for every row.
 					const rows = ["1.0.0", "1.1.0", "1.2.0"].map(
 						(entry) => ({
 							version: entry,
+							...(answer === "1.0.0"
+								? {
+										"dist-tags": {
+											lts: "1.0.0",
+											latest: "1.2.0",
+										},
+									}
+								: {}),
 						}),
 					);
 					const specifier = args[args.indexOf("--") + 1];

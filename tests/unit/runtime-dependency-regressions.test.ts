@@ -32,6 +32,7 @@ import {
 } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
 import {
 	createNpmOriginReader,
+	pnpmPatched,
 	readInstallationManagers,
 	readPnpmHoistedLocators,
 	readPnpmLocalBindings,
@@ -3258,6 +3259,56 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
+	it("reads a pnpm patch of the package itself, not of a peer", () => {
+		expect(
+			pnpmPatched("dep@1.0.0(patch_hash=abc)(peer@1.0.0)"),
+		).toBe(true);
+		expect(
+			pnpmPatched("carrier@1.0.0(peer@2.0.0(patch_hash=abc))"),
+		).toBe(false);
+		expect(pnpmPatched("dep@1.0.0")).toBe(false);
+	});
+
+	it("keeps a package whose peer pnpm patched as its registry copy", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-pnpm-peer-patched-")),
+		);
+		try {
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { carrier: "1.0.0" } },
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+				},
+			});
+			// Only the peer carries the patch; carrier's own contents are the registry's.
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: {
+						"carrier@1.0.0(peer@2.0.0(patch_hash=abc123))": [
+							"node_modules/carrier",
+						],
+					},
+				}),
+			);
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "carrier"),
+			).toMatchObject({
+				resolved:
+					"https://registry.example.test/carrier-1.0.0.tgz",
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("assigns a pnpm store inside an npm node_modules to pnpm", async () => {
 		const root = await realpath(
 			await mkdtemp(join(tmpdir(), "yandex-nested-pnpm-store-")),
@@ -3653,66 +3704,69 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
-	it("does not take pnpm's global-store key for a folder of another version", async () => {
-		const root = await realpath(
-			await mkdtemp(
-				join(tmpdir(), "yandex-pnpm-global-version-"),
-			),
-		);
-		try {
-			const store = join(
-				root,
-				"store/v10/links/@/leaf/1.0.0/hash/node_modules",
+	it.each([
+		{ name: "leaf", version: "2.0.0" },
+		{ name: "other", version: "1.0.0" },
+	])(
+		"does not take pnpm's global-store key for a folder of another package ($name@$version)",
+		async (restored) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-pnpm-global-version-"),
+				),
 			);
-			// A partial restore linked the slot to a 2.0.0 folder.
-			await writeManifests(root, {
-				"": { name: "app", dependencies: { leaf: "1.0.0" } },
-				[relative(root, join(store, "leaf"))]: {
-					name: "leaf",
-					version: "2.0.0",
-				},
-			});
-			await mkdir(join(root, "node_modules/.pnpm"), {
-				recursive: true,
-			});
-			await symlink(
-				join(store, "leaf"),
-				join(root, "node_modules/leaf"),
-				"dir",
-			);
-			await writeFile(
-				join(root, "node_modules/.modules.yaml"),
-				JSON.stringify({
-					virtualStoreDir: "../store/v10/links",
-				}),
-			);
-			await writeFile(
-				join(root, "node_modules/.pnpm/lock.yaml"),
-				JSON.stringify({
-					importers: {
-						".": { dependencies: { leaf: "1.0.0" } },
-					},
-					packages: {
-						"leaf@1.0.0": {
-							resolution: { integrity: "sha512-x" },
-						},
-					},
-					snapshots: { "leaf@1.0.0": {} },
-				}),
-			);
-			const bindings = await readPnpmLocalBindings(
-				join(root, "node_modules"),
-			);
-			expect(
-				bindings.keyOf(
+			try {
+				const store = join(
+					root,
+					"store/v10/links/@/leaf/1.0.0/hash/node_modules",
+				);
+				// A partial restore linked the slot to a 2.0.0 folder.
+				await writeManifests(root, {
+					"": { name: "app", dependencies: { leaf: "1.0.0" } },
+					[relative(root, join(store, "leaf"))]: restored,
+				});
+				await mkdir(join(root, "node_modules/.pnpm"), {
+					recursive: true,
+				});
+				await symlink(
 					join(store, "leaf"),
 					join(root, "node_modules/leaf"),
-				),
-			).toBeUndefined();
-		} finally {
-			await rm(root, { recursive: true, force: true });
-		}
-	});
+					"dir",
+				);
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						virtualStoreDir: "../store/v10/links",
+					}),
+				);
+				await writeFile(
+					join(root, "node_modules/.pnpm/lock.yaml"),
+					JSON.stringify({
+						importers: {
+							".": { dependencies: { leaf: "1.0.0" } },
+						},
+						packages: {
+							"leaf@1.0.0": {
+								resolution: { integrity: "sha512-x" },
+							},
+						},
+						snapshots: { "leaf@1.0.0": {} },
+					}),
+				);
+				const bindings = await readPnpmLocalBindings(
+					join(root, "node_modules"),
+				);
+				expect(
+					bindings.keyOf(
+						join(store, "leaf"),
+						join(root, "node_modules/leaf"),
+					),
+				).toBeUndefined();
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("does not take a copy whose file links outside it as its local tarball's", async () => {
 		const root = await realpath(
@@ -4109,7 +4163,7 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
-	it.each(["same", "other"] as const)(
+	it.each(["same", "other", "registry record"] as const)(
 		"proves a lock-only owner's pnpm-installed file: child by its contents (%s)",
 		async (contents) => {
 			const root = await realpath(
@@ -4144,7 +4198,7 @@ describe("runtime dependency regressions", () => {
 				);
 				await writeFile(
 					join(root, "node_modules/leaf/index.js"),
-					contents === "same"
+					contents !== "other"
 						? "module.exports = 'fork';"
 						: "module.exports = 'pnpm';",
 				);
@@ -4153,9 +4207,17 @@ describe("runtime dependency regressions", () => {
 					join(root, "vendor/leaf.tgz"),
 					await packed(join(root, "fork")),
 				);
+				// pnpm can record the slot as a registry install of the same bytes.
 				await writeFile(
 					join(root, "node_modules/.modules.yaml"),
-					"layoutVersion: 5\n",
+					contents === "registry record"
+						? JSON.stringify({
+								nodeLinker: "hoisted",
+								hoistedLocations: {
+									"leaf@1.0.0": ["node_modules/leaf"],
+								},
+							})
+						: "layoutVersion: 5\n",
 				);
 				// The app's npm lock still has a row for the pnpm slot.
 				await writeFile(

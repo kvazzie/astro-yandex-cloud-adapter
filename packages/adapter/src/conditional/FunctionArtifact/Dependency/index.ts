@@ -24,6 +24,7 @@ import {
 	readInstalledSource,
 	readInstalledProvenance,
 	readInstallationManagers,
+	pnpmPatched,
 	readPnpmLocalBindings,
 	readPnpmHoistedLocators,
 	withoutPeers,
@@ -283,7 +284,8 @@ export async function resolvePinnedRuntimeDependencies(
 				await realpath(location).catch(() => location),
 				location,
 			);
-			if (bound?.includes("(patch_hash=")) return "local";
+			if (bound !== undefined && pnpmPatched(bound))
+				return "local";
 			const key = (await locators).get(location);
 			if (key === undefined) return undefined;
 			const reference = withoutPeers(key).slice(
@@ -449,6 +451,16 @@ export async function resolvePinnedRuntimeDependencies(
 					satisfiesGitRequest(git, origin, installed.version)
 				);
 			}
+			// pnpm's record of a registry copy refutes a local request.
+			if (
+				(
+					await pnpmLocalBindings(installation.directory)
+				).registryInstall(
+					installed.directory,
+					installed.location,
+				)
+			)
+				return false;
 			return (
 				request !== undefined &&
 				(await sourceMatches(
