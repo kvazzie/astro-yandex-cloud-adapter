@@ -154,7 +154,10 @@ export function externalBundledPeers(
 /** Packs exact local package files without lifecycle scripts or artifact writes. */
 export async function planLocalArchives(
 	graph: ResolvedRuntimeDependency[],
-	trace: Pick<RuntimeTrace, "files" | "parents" | "requests">,
+	trace: Pick<
+		RuntimeTrace,
+		"files" | "parents" | "requests" | "assets"
+	>,
 ): Promise<{
 	dependencies: ResolvedRuntimeDependency[];
 	files: PlannedFile[];
@@ -249,7 +252,11 @@ async function verifyTracedFilesArePacked(
 		files,
 		parents,
 		requests,
-	}: Pick<RuntimeTrace, "files" | "parents" | "requests">,
+		assets,
+	}: Pick<
+		RuntimeTrace,
+		"files" | "parents" | "requests" | "assets"
+	>,
 	packages: readonly PlannedPackage[],
 ): Promise<void> {
 	const archived = packedFiles(bytes);
@@ -295,53 +302,64 @@ async function verifyTracedFilesArePacked(
 			for (const parent of (parents.get(file) ?? []).filter(
 				inside,
 			)) {
-				const request = requests
-					.get(real)
-					?.get(await realpath(parent).catch(() => parent));
-				if (request && "name" in request) {
-					const found = (from: string) =>
-						owners.some(
-							(owner) =>
-								emittedBinding(locations, from, request.name) ===
-								owner.location,
-						);
-					if (!emittedAt.every(found))
-						throw new Error(
-							`The local runtime package at ${directory} imports "${request.name}", but the artifact places ${file} where that import cannot reach it.`,
-						);
-					continue;
-				}
-				// nft adds an owner's manifest for Node's package lookup, not a path load.
+				const recorded =
+					requests
+						.get(real)
+						?.get(await realpath(parent).catch(() => parent)) ??
+					[];
+				// nft adds an owner's manifest for Node's package lookup; only an
+				// asset read of it is a path load.
 				if (
-					!request &&
+					recorded.length === 0 &&
+					!assets.has(file) &&
 					owners.some(({ inner }) => inner === "package.json")
 				)
 					continue;
 				// Assets have no module request; they are read by path too.
-				const requested = request?.path ?? file;
-				if (inside(requested)) {
-					// npm pack omits links, so a path through one is not delivered.
-					const archivedPath = toPosix(
-						relative(directory, requested),
-					);
-					if (!archived.has(archivedPath))
-						throw new Error(
-							`The npm archive of the local runtime package at ${directory} omits ${archivedPath}. Include this file in the package.`,
+				for (const request of recorded.length
+					? recorded
+					: [{ path: file }]) {
+					if ("name" in request) {
+						const found = (from: string) =>
+							owners.some(
+								(owner) =>
+									emittedBinding(
+										locations,
+										from,
+										request.name,
+									) === owner.location,
+							);
+						if (!emittedAt.every(found))
+							throw new Error(
+								`The local runtime package at ${directory} imports "${request.name}", but the artifact places ${file} where that import cannot reach it.`,
+							);
+						continue;
+					}
+					const requested = request.path;
+					if (inside(requested)) {
+						// npm pack omits links, so a path through one is not delivered.
+						const archivedPath = toPosix(
+							relative(directory, requested),
 						);
-					continue;
+						if (!archived.has(archivedPath))
+							throw new Error(
+								`The npm archive of the local runtime package at ${directory} omits ${archivedPath}. Include this file in the package.`,
+							);
+						continue;
+					}
+					const kept = (from: string) =>
+						owners.some(
+							(owner) =>
+								posix.join(
+									from,
+									toPosix(relative(directory, requested)),
+								) === posix.join(owner.location, owner.inner),
+						);
+					if (!emittedAt.every(kept))
+						throw new Error(
+							`The local runtime package at ${directory} loads ${file}, but the artifact places its package where that load cannot reach it. Depend on that package by name instead of a relative path.`,
+						);
 				}
-				const kept = (from: string) =>
-					owners.some(
-						(owner) =>
-							posix.join(
-								from,
-								toPosix(relative(directory, requested)),
-							) === posix.join(owner.location, owner.inner),
-					);
-				if (!emittedAt.every(kept))
-					throw new Error(
-						`The local runtime package at ${directory} loads ${file}, but the artifact places its package where that load cannot reach it. Depend on that package by name instead of a relative path.`,
-					);
 			}
 			continue;
 		}

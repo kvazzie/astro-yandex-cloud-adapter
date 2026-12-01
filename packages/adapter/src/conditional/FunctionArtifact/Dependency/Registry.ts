@@ -380,11 +380,35 @@ async function selectRegistryVersion(
 		]?.[tag];
 		// npm view omits prereleases from >=0.0.0, so a prerelease tag target is
 		// requested beside the stable rows; semver collapses ">=0.0.0 || x" to "*".
-		const stable = await read(
-			head && semver.prerelease(head)
-				? `>=0.0.0-0 || ${head}`
-				: ">=0.0.0",
-		);
+		let stable: PublishedVersion[];
+		try {
+			stable = await read(
+				head && semver.prerelease(head)
+					? `>=0.0.0-0 || ${head}`
+					: ">=0.0.0",
+			);
+		} catch (cause) {
+			// npm-pick-manifest takes a usable configured tag without reading
+			// other versions: not deprecated, with engines the runtime satisfies.
+			const row = versions.find(
+				({ version }) => version === head,
+			);
+			if (
+				head &&
+				row &&
+				!row.deprecated &&
+				(row.engines?.node === undefined ||
+					semver.satisfies(
+						FUNCTION_NODE_VERSION,
+						row.engines.node,
+						{
+							includePrerelease: true,
+						},
+					))
+			)
+				return head;
+			throw cause;
+		}
 		// Tags and manifests come from this read alone, never merged with the first.
 		const tagged = stable.find((entry) => entry["dist-tags"])?.[
 			"dist-tags"
@@ -418,16 +442,26 @@ async function configuredTag(appRoot?: URL): Promise<string> {
 		// npm passes settings that differ from its defaults to the commands it runs,
 		// after loading project and workspace configuration as npm view does.
 		// Unlike npm prefix and npm config, npm exec accepts a configured workspace.
+		// A setting npm read from the environment stays under its original key,
+		// whose case npm ignores; the last one npm reads wins.
 		const { stdout } = await runNpm(
-			["exec", "--call", "node -p process.env.npm_config_tag"],
+			[
+				"exec",
+				"--call",
+				`node -p "JSON.stringify(Object.entries(process.env).filter(e => e[0].toLowerCase() == 'npm_config_tag').map(e => e[1]).pop() ?? null)"`,
+			],
 			appRoot,
 		);
 		// Each selected workspace prints the same project setting.
-		const tag = stdout
+		const line = stdout
 			.split(/\r?\n/)
-			.map((line) => line.trim())
+			.map((entry) => entry.trim())
 			.find(Boolean);
-		return !tag || tag === "undefined" ? "latest" : tag;
+		const tag =
+			line === undefined ? null : (JSON.parse(line) as unknown);
+		if (tag !== null && typeof tag !== "string")
+			throw new TypeError("Unexpected npm tag output");
+		return tag || "latest";
 	} catch {
 		throw new Error(
 			'The "install" dependency strategy cannot read the configured npm tag. Check npm configuration and try again.',

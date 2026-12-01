@@ -32,7 +32,12 @@ export interface RuntimeTrace {
    * How each parent requested a module, both by canonical path: a package name
    * for a bare or imports-map load, or the requested path for a path load.
    */
-  readonly requests: ReadonlyMap<string, ReadonlyMap<string, ModuleRequest>>;
+  readonly requests: ReadonlyMap<
+    string,
+    ReadonlyMap<string, readonly ModuleRequest[]>
+  >;
+  /** Traced files that a parent reads as an asset, by path. */
+  readonly assets: ReadonlySet<string>;
 }
 
 export type ModuleRequest = { name: string } | { path: string };
@@ -92,6 +97,42 @@ export async function traceRuntimeDependencies(
       !local.startsWith(`..${sep}`) &&
       !isAbsolute(local)
     );
+  };
+  // Node's PACKAGE_IMPORTS_RESOLVE target for a "#" specifier, from the
+  // importing file's package scope, which may be a planned server file.
+  const importsTarget = async (
+    specifier: string,
+    parent: string,
+    cjs: boolean,
+  ): Promise<string | undefined> => {
+    for (let directory = dirname(parent); ; directory = dirname(directory)) {
+      if (basename(directory) === "node_modules") return undefined;
+      const path = join(directory, "package.json");
+      const file = planned.get(path);
+      const text =
+        file?.contents ??
+        (await readFile(file?.from ?? path, "utf8").catch(() => undefined));
+      if (text !== undefined) {
+        try {
+          const { imports } = JSON.parse(text.replace(/^\uFEFF/, "")) as {
+            imports?: unknown;
+          };
+          return selectImport(
+            imports,
+            specifier,
+            new Set([
+              "node",
+              "node-addons",
+              cjs ? "require" : "import",
+              "default",
+            ]),
+          );
+        } catch {
+          return undefined;
+        }
+      }
+      if (dirname(directory) === directory) return undefined;
+    }
   };
   const emittedName = (() => {
     const contents = planned.get(join(server, "package.json"))?.contents;
@@ -179,11 +220,17 @@ export async function traceRuntimeDependencies(
         // nft resolves a package that an imports map selects without calling this
         // hook again and returns its canonical path, so name the binding that
         // Node's lookup from the importing file reaches it through.
-        if (specifier.startsWith("#") && !inServer(target))
-          for (const binding of await installedBindings(target, parent)) {
+        if (specifier.startsWith("#") && !inServer(target)) {
+          const selected = barePackageName(
+            (await importsTarget(specifier, parent, cjsResolve)) ?? "",
+          );
+          for (const binding of selected
+            ? [selected]
+            : await installedBindings(target, parent)) {
             if (inServer(parent)) imports.push({ name: binding, parent });
             loads.push({ parent, target, request: { name: binding } });
           }
+        }
       }
       return resolved;
     },
@@ -245,15 +292,78 @@ export async function traceRuntimeDependencies(
   const packages = new Set(
     imports.filter(({ parent }) => modules.has(parent)).map(({ name }) => name),
   );
-  const requests = new Map<string, Map<string, ModuleRequest>>();
+  const requests = new Map<string, Map<string, ModuleRequest[]>>();
   for (const { parent, target, request } of loads) {
     const [file, from] = await Promise.all([canonical(target), canonical(parent)]);
     let byParent = requests.get(file);
     if (!byParent)
-      requests.set(file, (byParent = new Map<string, ModuleRequest>()));
-    byParent.set(from, request);
+      requests.set(file, (byParent = new Map<string, ModuleRequest[]>()));
+    // One parent can reach a file by name and by path; each is checked.
+    const known = byParent.get(from) ?? [];
+    if (!known.some((entry) => JSON.stringify(entry) === JSON.stringify(request)))
+      byParent.set(from, [...known, request]);
   }
-  return { packages, files: traced, parents: parentsOf, requests };
+  const assets = new Set(
+    [...fileList]
+      .filter((path) => reasons.get(path)?.type.includes("asset"))
+      .map(absolute),
+  );
+  return { packages, files: traced, parents: parentsOf, requests, assets };
+}
+
+/** Selects an imports-map target string under the given conditions. */
+function selectImport(
+  imports: unknown,
+  specifier: string,
+  conditions: ReadonlySet<string>,
+): string | undefined {
+  if (!imports || typeof imports !== "object" || Array.isArray(imports))
+    return undefined;
+  const map = imports as Record<string, unknown>;
+  let key: string | undefined = Object.hasOwn(map, specifier)
+    ? specifier
+    : undefined;
+  let match = "";
+  if (key === undefined) {
+    // Node prefers the longest prefix before "*", then the longest key.
+    for (const candidate of Object.keys(map)) {
+      const star = candidate.indexOf("*");
+      if (star === -1 || candidate.indexOf("*", star + 1) !== -1) continue;
+      const suffix = candidate.slice(star + 1);
+      if (
+        specifier.length < candidate.length ||
+        !specifier.startsWith(candidate.slice(0, star)) ||
+        !specifier.endsWith(suffix)
+      )
+        continue;
+      if (
+        key !== undefined &&
+        (key.indexOf("*") > star ||
+          (key.indexOf("*") === star && key.length >= candidate.length))
+      )
+        continue;
+      key = candidate;
+      match = specifier.slice(star, specifier.length - suffix.length);
+    }
+  }
+  const pick = (value: unknown): string | undefined => {
+    if (typeof value === "string") return value.replaceAll("*", match);
+    if (Array.isArray(value)) {
+      for (const entry of value) {
+        const selected = pick(entry);
+        if (selected !== undefined) return selected;
+      }
+      return undefined;
+    }
+    if (value && typeof value === "object")
+      for (const [condition, entry] of Object.entries(value))
+        if (conditions.has(condition)) {
+          const selected = pick(entry);
+          if (selected !== undefined) return selected;
+        }
+    return undefined;
+  };
+  return key === undefined ? undefined : pick(map[key]);
 }
 
 /**

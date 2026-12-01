@@ -570,9 +570,14 @@ export async function readInstalledProvenance(
 	developmentFirst: (installedLocation: string) => boolean,
 	overrides: ApplicationOverrides,
 	inPublishedShrinkwrap: (directory: string) => Promise<boolean>,
-	recordedLocalOrigin: (
+	recordedOrigin: (
 		location: string,
 		manifest: PackageJson,
+	) => Promise<"local" | "other" | undefined>,
+	localSourceExists: (
+		name: string,
+		requirement: string,
+		directory: string,
 	) => Promise<boolean>,
 ): Promise<ReadonlyMap<string, BindingProvenance>> {
 	const applicationDirectory = fileURLToPath(applicationRoot);
@@ -581,6 +586,9 @@ export async function readInstalledProvenance(
 	// edges can supply that slot through hoisting as well as by owning it.
 	const registryOwned = new Set<string>();
 	const inheritedLocal = new Set<string>();
+	// Without an install record, a range alone cannot show that a hoisted copy
+	// is registry code while the local source it may come from is present.
+	const presentLocal = new Set<string>();
 	const visited = new Set<string>();
 	const manifests = new Map<
 		string,
@@ -692,17 +700,25 @@ export async function readInstalledProvenance(
 				const owned =
 					installed.location ===
 					join(directory, "node_modules", name);
-				if (local && !owned) inheritedLocal.add(selected);
-				else if (local) provenance.local = true;
+				const origin = await recordedOrigin(
+					installed.location,
+					installed.manifest,
+				);
+				if (local && !owned) {
+					inheritedLocal.add(selected);
+					if (
+						origin === undefined &&
+						(await localSourceExists(
+							name,
+							requirement,
+							directory,
+						))
+					)
+						presentLocal.add(selected);
+				} else if (local) provenance.local = true;
 				// A package manager's record of a local copy outranks a registry
 				// edge, even one in its own slot: Node loads the local contents.
-				else if (
-					await recordedLocalOrigin(
-						installed.location,
-						installed.manifest,
-					)
-				)
-					provenance.local = true;
+				else if (origin === "local") provenance.local = true;
 				else if (
 					owned ||
 					(typeof installed.manifest.version === "string" &&
@@ -732,7 +748,10 @@ export async function readInstalledProvenance(
 		true,
 	);
 	for (const selected of inheritedLocal)
-		if (!registryOwned.has(selected))
+		if (
+			!registryOwned.has(selected) ||
+			presentLocal.has(selected)
+		)
 			bindings.get(selected)!.local = true;
 	return bindings;
 }

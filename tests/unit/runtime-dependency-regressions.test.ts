@@ -612,7 +612,11 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
-	it.each(["hidden", "package-lock"] as const)(
+	it.each([
+		"hidden",
+		"package-lock",
+		"stale package-lock",
+	] as const)(
 		"resolves an archive-installed package's optional tarball beside its archive (%s)",
 		async (record) => {
 			const workspace = await realpath(
@@ -664,7 +668,7 @@ describe("runtime dependency regressions", () => {
 						packages,
 					}),
 				);
-				if (record === "package-lock")
+				if (record !== "hidden")
 					await writeFile(
 						join(root, "package-lock.json"),
 						JSON.stringify({
@@ -681,6 +685,16 @@ describe("runtime dependency regressions", () => {
 									},
 								},
 								...packages,
+								// An older lock can still name the previous archive.
+								...(record === "stale package-lock"
+									? {
+											"node_modules/carrier": {
+												...packages["node_modules/carrier"],
+												resolved:
+													"file:../vendor/old/carrier-1.0.0.tgz",
+											},
+										}
+									: {}),
 							},
 						}),
 					);
@@ -986,6 +1000,183 @@ describe("runtime dependency regressions", () => {
 			}
 		},
 	);
+
+	it.each([true, false])(
+		"delivers an unrecorded hoisted copy whose local source is present (present=%s)",
+		async (present) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-unrecorded-local-copy-"),
+				),
+			);
+			try {
+				await writeManifests(root, {
+					"": {
+						dependencies: {
+							carrier: "^1.0.0",
+							provider: "^1.0.0",
+						},
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						optionalDependencies: {
+							leaf: "file:../vendor/leaf.tgz",
+						},
+					},
+					"node_modules/provider": {
+						name: "provider",
+						version: "1.0.0",
+						dependencies: { leaf: "^1.0.0" },
+					},
+					"node_modules/leaf": {
+						name: "leaf",
+						version: "1.0.0",
+					},
+				});
+				// No npm or pnpm install record describes node_modules/leaf.
+				if (present) {
+					await mkdir(join(root, "node_modules/vendor"));
+					await writeFile(
+						join(root, "node_modules/vendor/leaf.tgz"),
+						"",
+					);
+				}
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["provider"]),
+					registryStub(),
+				);
+				const leaf = graph.find(({ name }) => name === "leaf");
+				if (present)
+					expect(leaf).toMatchObject({
+						localDirectory: join(root, "node_modules/leaf"),
+					});
+				else
+					expect(leaf).toMatchObject({
+						resolved:
+							"https://registry.example.test/leaf-1.0.0.tgz",
+					});
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each([true, false])(
+		"checks a hoisted optional Git dependency against npm's recorded commit (matching=%s)",
+		async (matching) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-hoisted-git-optional-"),
+				),
+			);
+			try {
+				const commit =
+					"0123456789abcdef0123456789abcdef01234567";
+				const other = "89abcdef0123456789abcdef0123456789abcdef";
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						version: "1.0.0",
+						dependencies: { carrier: "1.0.0" },
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						optionalDependencies: {
+							leaf: `github:owner/leaf#${commit}`,
+						},
+					},
+					"node_modules/leaf": {
+						name: "leaf",
+						version: "1.0.0",
+					},
+				});
+				await writeFile(
+					join(root, "node_modules/.package-lock.json"),
+					JSON.stringify({
+						lockfileVersion: 3,
+						requires: true,
+						packages: {
+							"node_modules/carrier": {
+								version: "1.0.0",
+								resolved:
+									"https://registry.example.test/carrier-1.0.0.tgz",
+							},
+							"node_modules/leaf": {
+								version: "1.0.0",
+								resolved: `git+ssh://git@github.com/owner/leaf.git#${matching ? commit : other}`,
+								optional: true,
+							},
+						},
+					}),
+				);
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				);
+				const leaf = graph.find(({ name }) => name === "leaf");
+				if (matching)
+					expect(leaf).toMatchObject({
+						localDirectory: join(root, "node_modules/leaf"),
+						optional: true,
+					});
+				else expect(leaf).toBeUndefined();
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("applies an override to a pnpm-installed target that ships npm-shrinkwrap.json", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-pnpm-shrinkwrap-target-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": {
+					name: "app",
+					version: "1.0.0",
+					dependencies: { carrier: "1.0.0" },
+					overrides: { leaf: "2.0.0" },
+				},
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					dependencies: { leaf: "1.0.0" },
+				},
+				"node_modules/leaf": { name: "leaf", version: "2.0.0" },
+			});
+			// pnpm does not read a dependency's npm-shrinkwrap.json.
+			await writeFile(
+				join(root, "node_modules/leaf/npm-shrinkwrap.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: { "": { name: "leaf", version: "2.0.0" } },
+				}),
+			);
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				"layoutVersion: 5\n",
+			);
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier"]),
+				{ resolve: () => Promise.resolve({}) },
+			);
+			expect(
+				graph.find(({ name }) => name === "leaf"),
+			).toMatchObject({
+				version: "2.0.0",
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 
 	it("does not attribute a hoisted registry package to an omitted optional local fork", async () => {
 		const root = await mkdtemp(
@@ -1443,9 +1634,13 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
-	it.each([true, false])(
-		"keeps a pnpm workspace member's optional workspace link (linked=%s)",
-		async (linked) => {
+	it.each([
+		{ linked: true, spec: "workspace:*" },
+		{ linked: true, spec: "workspace:../leaf" },
+		{ linked: false, spec: "workspace:*" },
+	])(
+		"keeps a pnpm workspace member's optional workspace link ($spec, linked=$linked)",
+		async ({ linked, spec }) => {
 			const root = await realpath(
 				await mkdtemp(
 					join(tmpdir(), "yandex-pnpm-workspace-optional-"),
@@ -1464,7 +1659,7 @@ describe("runtime dependency regressions", () => {
 					"packages/a": {
 						name: "a",
 						version: "1.0.0",
-						optionalDependencies: { leaf: "workspace:*" },
+						optionalDependencies: { leaf: spec },
 					},
 					"packages/leaf": { name: "leaf", version: "1.0.0" },
 					...(linked
@@ -1512,7 +1707,7 @@ describe("runtime dependency regressions", () => {
 							"packages/a": {
 								optionalDependencies: {
 									leaf: {
-										specifier: "workspace:*",
+										specifier: spec,
 										version: "link:../leaf",
 									},
 								},
@@ -2281,6 +2476,221 @@ describe("runtime dependency regressions", () => {
 					trace,
 				),
 			).rejects.toThrow(/omits bridge\/index\.cjs/);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each([
+		{
+			load: "both",
+			code: "require('b'); require('./bridge/index.cjs');",
+			// npm pack omits the bridge link that this path goes through.
+			error: /omits bridge/,
+		},
+		{
+			load: "extension",
+			code: "require('./link');",
+			error: /omits link\.js/,
+		},
+		{
+			load: "dirname",
+			code: "require(require('path').join(__dirname, '../b/index.cjs'));",
+			error: undefined,
+		},
+	] as const)(
+		"checks every way a local archive loads a sibling: $load",
+		async ({ load, code, error }) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-archive-loads-")),
+			);
+			try {
+				const localDirectory = join(root, "node_modules/local");
+				const owner = join(root, "node_modules/b");
+				await writeManifests(root, {
+					"node_modules/local": {
+						name: "local",
+						version: "1.0.0",
+						main: "index.cjs",
+					},
+					"node_modules/b": {
+						name: "b",
+						version: "1.0.0",
+						main: "index.cjs",
+					},
+				});
+				await writeFile(join(localDirectory, "index.cjs"), code);
+				await writeFile(
+					join(owner, "index.cjs"),
+					"module.exports = 1;",
+				);
+				if (load === "both")
+					await symlink(
+						owner,
+						join(localDirectory, "bridge"),
+						"dir",
+					);
+				if (load === "extension")
+					await symlink(
+						join(owner, "index.cjs"),
+						join(localDirectory, "link.js"),
+					);
+				const output = join(root, "server");
+				await mkdir(output);
+				const trace = await traceRuntimeDependencies(
+					[{ path: "index.cjs", contents: "require('local');" }],
+					pathToFileURL(`${output}/`),
+				);
+				const result = planLocalArchives(
+					[
+						{
+							name: "local",
+							version: "1.0.0",
+							location: "node_modules/local",
+							localDirectory,
+						},
+						{
+							name: "b",
+							version: "1.0.0",
+							location: "node_modules/b",
+							installedDirectory: owner,
+						},
+					],
+					trace,
+				);
+				// A __dirname path keeps its layout relative to the package at runtime.
+				if (error) await expect(result).rejects.toThrow(error);
+				else await expect(result).resolves.toBeDefined();
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each([
+		{ emitted: "node_modules/b", accepted: true },
+		{
+			emitted: "node_modules/other/node_modules/b",
+			accepted: false,
+		},
+	])(
+		"keeps an asset read of a sibling manifest at its path ($emitted)",
+		async ({ emitted, accepted }) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-archive-manifest-asset-"),
+				),
+			);
+			try {
+				const localDirectory = join(root, "node_modules/local");
+				const owner = join(root, "node_modules/b");
+				await writeManifests(root, {
+					"node_modules/local": {
+						name: "local",
+						version: "1.0.0",
+						exports: "./index.mjs",
+					},
+					"node_modules/b": { name: "b", version: "1.0.0" },
+				});
+				// nft traces this read as an asset of the manifest.
+				await writeFile(
+					join(localDirectory, "index.mjs"),
+					"import { readFileSync } from 'node:fs'; readFileSync(new URL('../b/package.json', import.meta.url));",
+				);
+				const output = join(root, "server");
+				await mkdir(output);
+				const trace = await traceRuntimeDependencies(
+					[{ path: "index.mjs", contents: "import 'local';" }],
+					pathToFileURL(`${output}/`),
+				);
+				const result = planLocalArchives(
+					[
+						{
+							name: "local",
+							version: "1.0.0",
+							location: "node_modules/local",
+							localDirectory,
+						},
+						{
+							name: "b",
+							version: "1.0.0",
+							location: emitted,
+							installedDirectory: owner,
+						},
+					],
+					trace,
+				);
+				if (accepted)
+					await expect(result).resolves.toBeDefined();
+				else
+					await expect(result).rejects.toThrow(
+						/places its package where that load cannot reach it/,
+					);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("names the package an imports map selects when links share its folder", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-imports-map-name-")),
+		);
+		try {
+			const localDirectory = join(root, "node_modules/local");
+			const dep = join(root, "packages/dep");
+			await writeManifests(root, {
+				"node_modules/local": {
+					name: "local",
+					version: "1.0.0",
+					main: "index.cjs",
+					imports: { "#dep": "dep" },
+				},
+				"packages/dep": {
+					name: "dep",
+					version: "1.0.0",
+					main: "index.cjs",
+				},
+			});
+			await writeFile(
+				join(localDirectory, "index.cjs"),
+				"require('#dep');",
+			);
+			await writeFile(
+				join(dep, "index.cjs"),
+				"module.exports = 1;",
+			);
+			await symlink(dep, join(root, "node_modules/dep"), "dir");
+			await symlink(
+				dep,
+				join(root, "node_modules/z-alias"),
+				"dir",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[{ path: "index.cjs", contents: "require('local');" }],
+				pathToFileURL(`${output}/`),
+			);
+			await expect(
+				planLocalArchives(
+					[
+						{
+							name: "local",
+							version: "1.0.0",
+							location: "node_modules/local",
+							localDirectory,
+						},
+						{
+							name: "dep",
+							version: "1.0.0",
+							location: "node_modules/dep",
+							localDirectory: dep,
+						},
+					],
+					trace,
+				),
+			).resolves.toBeDefined();
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}

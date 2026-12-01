@@ -103,17 +103,20 @@ export async function resolvePinnedRuntimeDependencies(
 		packageName: string,
 	): Promise<string> => {
 		if (!source.location) return source.directory;
+		// npm's fresh hidden lockfile describes the installed tree; package-lock.json
+		// can predate it.
 		const locked = activeLockEntry(source.location);
 		const origin =
-			lock && locked?.resolved
+			(await npmOrigin(source.location, {
+				name: source.registryName ?? packageName,
+				version: source.version,
+			})) ??
+			(lock && locked?.resolved
 				? {
 						resolved: locked.resolved,
 						directory: lock.directory,
 					}
-				: await npmOrigin(source.location, {
-						name: source.registryName ?? packageName,
-						version: source.version,
-					});
+				: undefined);
 		const archive =
 			origin &&
 			localRequestPath(
@@ -175,12 +178,15 @@ export async function resolvePinnedRuntimeDependencies(
 	};
 	// npm's Edge.satisfiedBy checks the raw request when the target has its own
 	// published shrinkwrap or sits inside one.
+	// pnpm does not read the npm-shrinkwrap.json files of the packages it installs.
 	const usesRawRequest = async (
 		directory: string,
 	): Promise<boolean> =>
-		(await existingRealPath(
+		installationManager(directory) !== "pnpm" &&
+		((await existingRealPath(
 			join(directory, "npm-shrinkwrap.json"),
-		)) !== undefined || inPublishedShrinkwrap(directory);
+		)) !== undefined ||
+			(await inPublishedShrinkwrap(directory)));
 	// pnpm never reads package-lock.json, so an npm lock beside its installation is stale.
 	const activeLockEntry = (location: string) =>
 		lock && installationManager(location) !== "pnpm"
@@ -206,10 +212,10 @@ export async function resolvePinnedRuntimeDependencies(
 	>();
 	// The installing package manager records whether a folder holds a local copy:
 	// pnpm's hoisted linker can serve a registry range from a file: package.
-	const recordedLocalOrigin = async (
+	const recordedOrigin = async (
 		location: string,
 		manifest: PackageJson,
-	): Promise<boolean> => {
+	): Promise<"local" | "other" | undefined> => {
 		const installation = installedAt(location);
 		if (installation?.manager === "pnpm") {
 			let locators = pnpmLocators.get(installation.directory);
@@ -220,22 +226,42 @@ export async function resolvePinnedRuntimeDependencies(
 				pnpmLocators.set(installation.directory, locators);
 			}
 			const key = (await locators).get(location);
-			return (
-				key !== undefined &&
-				/^(?:file|link):/.test(
-					key.slice(key.indexOf("@", 1) + 1),
-				)
-			);
+			if (key === undefined) return undefined;
+			return /^(?:file|link):/.test(
+				key.slice(key.indexOf("@", 1) + 1),
+			)
+				? "local"
+				: "other";
 		}
 		const origin = await npmOrigin(location, manifest);
-		return origin?.resolved.startsWith("file:") === true;
+		if (!origin) return undefined;
+		return origin.resolved.startsWith("file:")
+			? "local"
+			: "other";
+	};
+	// A local file or directory request whose source is present on disk.
+	const localSourceExists = async (
+		name: string,
+		requirement: string,
+		directory: string,
+	): Promise<boolean> => {
+		const request = localRequestPath(
+			name,
+			requirement,
+			directory,
+		);
+		return (
+			request !== undefined &&
+			(await existingRealPath(request.path)) !== undefined
+		);
 	};
 	const provenance = await readInstalledProvenance(
 		appRoot,
 		developmentFirst,
 		overrides,
 		usesRawRequest,
-		recordedLocalOrigin,
+		recordedOrigin,
+		localSourceExists,
 	);
 	const findInstalledPackage = async (
 		base: string,
@@ -1520,6 +1546,17 @@ async function matchesOptionalLocalRequest(
 			origin.resolved.startsWith("file:") &&
 			localRequestPath(name, origin.resolved, origin.directory)
 				?.path === request.path
+		);
+	// npm also records the resolved commit of a hoisted Git dependency there.
+	const git = request ? undefined : gitRequest(name, spec);
+	const recordedGit =
+		git &&
+		(await npmOrigin(installed.location, installed.manifest));
+	if (git && recordedGit)
+		return satisfiesGitRequest(
+			git,
+			recordedGit.resolved,
+			installed.version,
 		);
 	// package-lock.json can predate a --no-package-lock run; the fresh hidden
 	// lockfile above records the current install.

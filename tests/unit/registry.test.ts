@@ -41,7 +41,9 @@ function metadata(value: unknown, tag = "latest") {
 	command.mockImplementation((_file: string, args: string[]) =>
 		Promise.resolve({
 			stdout:
-				args[0] === "exec" ? `${tag}\n` : JSON.stringify(value),
+				args[0] === "exec"
+					? `${JSON.stringify(tag)}\n`
+					: JSON.stringify(value),
 			stderr: "",
 		}),
 	);
@@ -54,7 +56,10 @@ function views(
 ) {
 	command.mockImplementation((_file: string, args: string[]) => {
 		if (args[0] === "exec")
-			return Promise.resolve({ stdout: `${tag}\n`, stderr: "" });
+			return Promise.resolve({
+				stdout: `${JSON.stringify(tag)}\n`,
+				stderr: "",
+			});
 		const spec = args[args.indexOf("--") + 1]!;
 		const request = spec.slice(spec.lastIndexOf("@") + 1);
 		const exact = Object.values(byRequest)
@@ -326,11 +331,41 @@ describe("install registry metadata", () => {
 		});
 	});
 
+	it("keeps a usable wildcard tag when the other candidates cannot be read", async () => {
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "exec")
+					return Promise.resolve({ stdout: '"latest"\n' });
+				if (args.includes("child@>=0.0.0"))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version: "2.0.0",
+						"dist-tags": { latest: "2.0.0" },
+						...(args.includes("child@2.0.0")
+							? {
+									dist: {
+										tarball:
+											"https://registry.example.test/child-2.0.0.tgz",
+									},
+								}
+							: {}),
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({
+			version: "2.0.0",
+		});
+	});
+
 	it("does not choose a deprecated wildcard tag if the other candidates cannot be read", async () => {
 		command.mockImplementation(
 			(_file: string, args: string[]) => {
 				if (args[0] === "exec")
-					return Promise.resolve({ stdout: "latest\n" });
+					return Promise.resolve({ stdout: '"latest"\n' });
 				if (args.includes("child@>=0.0.0"))
 					return Promise.reject(
 						new Error("private npm diagnostics"),
@@ -358,11 +393,13 @@ describe("install registry metadata", () => {
 	});
 
 	it.each([
-		{ printed: "lts\n", version: "1.0.0" },
+		{ printed: '"lts"\n', version: "1.0.0" },
 		// npm exec prints once per workspace selected by workspaces=true.
-		{ printed: "lts\nlts\n", version: "1.0.0" },
+		{ printed: '"lts"\n"lts"\n', version: "1.0.0" },
 		// npm exports only settings that differ from its defaults.
-		{ printed: "undefined\n", version: "1.2.0" },
+		{ printed: "null\n", version: "1.2.0" },
+		// "undefined" is a valid dist-tag name, not an unset setting.
+		{ printed: '"undefined"\n', version: "1.1.0" },
 		{ printed: undefined, version: undefined },
 	])(
 		"reads npm's effective tag through npm exec in the project ($printed)",
@@ -377,7 +414,11 @@ describe("install registry metadata", () => {
 								)
 							: Promise.resolve({ stdout: printed });
 					// The configured tag selects a lower version than the highest match.
-					const tags = { latest: "1.2.0", lts: "1.0.0" };
+					const tags = {
+						latest: "1.2.0",
+						lts: "1.0.0",
+						undefined: "1.1.0",
+					};
 					const rows = ["1.0.0", "1.1.0", "1.2.0"].map(
 						(entry) => ({
 							version: entry,
@@ -413,7 +454,7 @@ describe("install registry metadata", () => {
 			// npm discovers the project from the application's own directory.
 			expect(command).toHaveBeenCalledWith(
 				expect.any(String),
-				["exec", "--call", "node -p process.env.npm_config_tag"],
+				expect.arrayContaining(["exec", "--call"]),
 				expect.objectContaining({ cwd: member }),
 			);
 			for (const [, args] of command.mock.calls)
@@ -506,7 +547,7 @@ describe("install registry metadata", () => {
 			(_file: string, args: string[]) => {
 				if (args[0] === "exec")
 					return Promise.resolve({
-						stdout: "next\n",
+						stdout: '"next"\n',
 						stderr: "",
 					});
 				// npm view child@* fails when the configured tag is missing.
