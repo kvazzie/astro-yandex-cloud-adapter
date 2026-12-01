@@ -1382,6 +1382,140 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
+	it.each(["current", "stale"] as const)(
+		"checks a lock-only owner's Git child against npm's hidden lockfile (requests the %s commit)",
+		async (requested) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-lock-only-git-")),
+			);
+			try {
+				const stale = "1".repeat(40);
+				const current = "2".repeat(40);
+				const commit = requested === "current" ? current : stale;
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						version: "1.0.0",
+						dependencies: { top: "1.0.0" },
+					},
+					"node_modules/top": {
+						name: "top",
+						version: "1.0.0",
+						optionalDependencies: { carrier: "1.0.0" },
+					},
+					"node_modules/leaf": {
+						name: "leaf",
+						version: "1.0.0",
+					},
+				});
+				const row = (sha: string) => ({
+					version: "1.0.0",
+					resolved: `git+ssh://git@github.com/owner/leaf.git#${sha}`,
+				});
+				const packages = {
+					"": { name: "app", version: "1.0.0" },
+					"node_modules/top": {
+						version: "1.0.0",
+						resolved:
+							"https://registry.example.test/top-1.0.0.tgz",
+						optionalDependencies: { carrier: "1.0.0" },
+					},
+					// carrier is only locked: an optional package npm did not install.
+					"node_modules/carrier": {
+						version: "1.0.0",
+						resolved:
+							"https://registry.example.test/carrier-1.0.0.tgz",
+						optional: true,
+						dependencies: {
+							leaf: `github:owner/leaf#${commit}`,
+						},
+					},
+				};
+				// package-lock.json predates an npm install --no-package-lock run.
+				await writeFile(
+					join(root, "package-lock.json"),
+					JSON.stringify({
+						lockfileVersion: 3,
+						packages: {
+							...packages,
+							"node_modules/leaf": row(stale),
+						},
+					}),
+				);
+				const before = new Date(Date.now() - 60_000);
+				await utimes(
+					join(root, "node_modules/leaf"),
+					before,
+					before,
+				);
+				await writeFile(
+					join(root, "node_modules/.package-lock.json"),
+					JSON.stringify({
+						lockfileVersion: 3,
+						packages: {
+							...packages,
+							"node_modules/leaf": row(current),
+						},
+					}),
+				);
+				const planning = resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["top"]),
+					registryStub(),
+				);
+				if (requested === "current")
+					expect(
+						(await planning).find(({ name }) => name === "leaf"),
+					).toMatchObject({ version: "1.0.0" });
+				else await expect(planning).rejects.toThrow(/"leaf"/);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("reports a local source that cannot be packed instead of skipping it", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-unpackable-source-")),
+		);
+		try {
+			await writeManifests(root, {
+				"": {
+					dependencies: {
+						carrier: "^1.0.0",
+						provider: "^1.0.0",
+					},
+				},
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: { leaf: "file:../../fork" },
+				},
+				"node_modules/provider": {
+					name: "provider",
+					version: "1.0.0",
+					dependencies: { leaf: "^1.0.0" },
+				},
+				"node_modules/leaf": { name: "leaf", version: "1.0.0" },
+				fork: {},
+			});
+			// The source folder exists, but npm cannot pack it.
+			await writeFile(
+				join(root, "fork/package.json"),
+				"{ invalid",
+			);
+			await expect(
+				resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["provider"]),
+					registryStub(),
+				),
+			).rejects.toThrow(/package\.json/);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("does not take a copy whose file links outside it as its local tarball's", async () => {
 		const root = await realpath(
 			await mkdtemp(

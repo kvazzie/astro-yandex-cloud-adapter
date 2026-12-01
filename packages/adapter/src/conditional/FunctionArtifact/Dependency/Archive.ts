@@ -99,8 +99,10 @@ function packedFiles(bytes: Buffer): Map<string, Buffer> {
 }
 
 /**
- * Whether an installed folder holds exactly the files of an npm archive,
- * byte for byte: evidence that the archive supplied it.
+ * Whether an installed folder holds every file of an npm archive, byte for
+ * byte: evidence that the archive supplied it. Files the folder adds, such as
+ * install outputs, are delivered by packing the folder itself. The caller
+ * passes the folder's real path, so a linked folder compares as its source.
  */
 export async function installedFromArchive(
 	bytes: Buffer,

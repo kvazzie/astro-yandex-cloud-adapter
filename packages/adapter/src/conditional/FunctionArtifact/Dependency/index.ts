@@ -367,6 +367,17 @@ export async function resolvePinnedRuntimeDependencies(
 					current.directory,
 				)?.path === request.path
 			);
+		// npm's hidden lockfile also records a Git dependency's current commit.
+		const git = request ? undefined : gitRequest(name, spec);
+		const recordedGit =
+			git &&
+			(await npmOrigin(installed.location, installed.manifest));
+		if (git && recordedGit)
+			return satisfiesGitRequest(
+				git,
+				recordedGit.resolved,
+				installed.version,
+			);
 		// npm's rows say nothing about a pnpm slot; only its contents can show
 		// that the requested source supplied it.
 		if (installationManager(installed.location) === "pnpm")
@@ -1511,18 +1522,28 @@ function localRequestPath(
 
 /**
  * Whether a local tarball or folder supplied an installed copy: the copy
- * holds exactly the files npm packs from it. Name and version alone cannot
- * tell a fork from the registry package it forks.
+ * holds every file npm packs from it, byte for byte. Name and version alone
+ * cannot tell a fork from the registry package it forks.
  */
 async function sourceMatches(
 	path: string,
 	type: "file" | "directory",
 	installedDirectory: string,
 ): Promise<boolean> {
+	// Only an absent source is no evidence; an unreadable one is an error.
+	const absent = (cause: unknown) => {
+		if (
+			["ENOENT", "ENOTDIR", "EISDIR"].includes(
+				(cause as NodeJS.ErrnoException).code ?? "",
+			)
+		)
+			return undefined;
+		throw cause;
+	};
 	const bytes =
 		type === "directory"
-			? await packLocalDirectory(path).catch(() => undefined)
-			: await readFile(path).catch(() => undefined);
+			? await packLocalDirectory(path).catch(absent)
+			: await readFile(path).catch(absent);
 	return (
 		bytes !== undefined &&
 		(await installedFromArchive(bytes, installedDirectory))
