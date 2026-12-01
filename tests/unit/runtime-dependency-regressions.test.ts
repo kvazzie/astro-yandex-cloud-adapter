@@ -10,6 +10,7 @@ import {
 } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
+import { gzipSync } from "node:zlib";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
@@ -17,7 +18,10 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { resolvePinnedRuntimeDependencies } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency";
-import { planLocalArchives } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Archive.ts";
+import {
+	planLocalArchives,
+	readPackedManifest,
+} from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Archive.ts";
 import { formatNpmLockfile } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Metadata.ts";
 import type { RegistryVersionMetadata } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
 import {
@@ -1493,8 +1497,10 @@ describe("runtime dependency regressions", () => {
 					packages: {
 						"node_modules/ms": {
 							version: "2.1.3",
+							// npm installed this copy from a mirror the registry stub does not use.
 							resolved:
-								"https://registry.example.test/ms-2.1.3.tgz",
+								"https://mirror.example.test/ms-2.1.3.tgz",
+							integrity: "sha512-mirror",
 						},
 					},
 				}),
@@ -1506,9 +1512,10 @@ describe("runtime dependency regressions", () => {
 			);
 			const ms = graph.find(({ name }) => name === "ms");
 			expect(ms?.localDirectory).toBeUndefined();
-			expect(ms?.resolved).toBe(
-				"https://registry.example.test/ms-2.1.3.tgz",
-			);
+			expect(ms).toMatchObject({
+				resolved: "https://mirror.example.test/ms-2.1.3.tgz",
+				integrity: "sha512-mirror",
+			});
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}
@@ -1654,6 +1661,93 @@ describe("runtime dependency regressions", () => {
 				requirement: "2.0.0",
 			});
 		}
+	});
+
+	it("keeps a recorded registry copy that an omitted optional file edge reaches", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-recorded-registry-inherited-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": {
+					name: "app",
+					private: true,
+					workspaces: ["packages/*"],
+					dependencies: { a: "1.0.0" },
+				},
+				// a's optional fork was omitted; npm hoisted registry leaf for another
+				// package outside the scanned manifests.
+				"packages/a": {
+					name: "a",
+					version: "1.0.0",
+					optionalDependencies: {
+						leaf: "file:./vendor/leaf.tgz",
+					},
+				},
+				"node_modules/leaf": { name: "leaf", version: "1.0.0" },
+			});
+			await symlink(
+				join(root, "packages/a"),
+				join(root, "node_modules/a"),
+				"dir",
+			);
+			await writeFile(
+				join(root, "node_modules/.package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					requires: true,
+					packages: {
+						"node_modules/a": {
+							resolved: "packages/a",
+							link: true,
+						},
+						"node_modules/leaf": {
+							version: "1.0.0",
+							resolved:
+								"https://registry.example.test/leaf-1.0.0.tgz",
+						},
+					},
+				}),
+			);
+			// The server imports leaf by name.
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/`),
+				new Set(["leaf"]),
+				registryStub(),
+			);
+			const leaf = graph.find(({ name }) => name === "leaf");
+			expect(leaf?.localDirectory).toBeUndefined();
+			expect(leaf).toMatchObject({
+				resolved: "https://registry.example.test/leaf-1.0.0.tgz",
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("reads no package from an npm archive whose manifest is not an object", () => {
+		// A one-entry tarball: package/package.json containing JSON null.
+		const contents = Buffer.from("null");
+		const header = Buffer.alloc(512);
+		header.write("package/package.json", 0);
+		header.write("0000644\0", 100);
+		header.write(
+			`${contents.length.toString(8).padStart(11, "0")}\0`,
+			124,
+		);
+		header.write("0", 156);
+		header.fill(" ", 148, 156);
+		let sum = 0;
+		for (const byte of header) sum += byte;
+		header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
+		const body = Buffer.alloc(512);
+		contents.copy(body);
+		const archive = gzipSync(
+			Buffer.concat([header, body, Buffer.alloc(1024)]),
+		);
+		expect(readPackedManifest(archive)).toBeUndefined();
 	});
 
 	it("does not attribute a hoisted registry package to an omitted optional local fork", async () => {
@@ -3511,41 +3605,175 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
-	it("records a static JavaScript read only as a module load, as the pinned tracer does", async () => {
+	it.each([
+		{ emitted: "node_modules/b", accepted: true },
+		{
+			emitted: "node_modules/local/node_modules/b",
+			accepted: false,
+		},
+	])(
+		"checks a static JavaScript read beside an import of the same file ($emitted)",
+		async ({ emitted, accepted }) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-trace-js-read-")),
+			);
+			try {
+				const localDirectory = join(root, "node_modules/local");
+				const owner = join(root, "node_modules/b");
+				await writeManifests(root, {
+					"node_modules/local": {
+						name: "local",
+						version: "1.0.0",
+						exports: "./index.mjs",
+					},
+					"node_modules/b": { name: "b", version: "1.0.0" },
+				});
+				await writeFile(
+					join(owner, "index.js"),
+					"module.exports = 1;",
+				);
+				// nft emits a JavaScript read as a dependency; its analysis keeps the read.
+				await writeFile(
+					join(localDirectory, "index.mjs"),
+					"import 'b/index.js'; import { readFileSync } from 'node:fs'; readFileSync(new URL('../b/index.js', import.meta.url));",
+				);
+				const output = join(root, "server");
+				await mkdir(output);
+				const trace = await traceRuntimeDependencies(
+					[{ path: "index.mjs", contents: "import 'local';" }],
+					pathToFileURL(`${output}/`),
+				);
+				const result = planLocalArchives(
+					[
+						{
+							name: "local",
+							version: "1.0.0",
+							location: "node_modules/local",
+							localDirectory,
+						},
+						{
+							name: "b",
+							version: "1.0.0",
+							location: emitted,
+							installedDirectory: owner,
+						},
+					],
+					trace,
+				);
+				if (accepted)
+					await expect(result).resolves.toBeDefined();
+				else
+					await expect(result).rejects.toThrow(
+						/places its package where that load cannot reach it/,
+					);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("traces a local package's wildcard imports-map target that nft cannot resolve", async () => {
 		const root = await realpath(
-			await mkdtemp(join(tmpdir(), "yandex-trace-js-read-")),
+			await mkdtemp(
+				join(tmpdir(), "yandex-archive-imports-wildcard-"),
+			),
 		);
 		try {
+			const localDirectory = join(root, "node_modules/a");
+			const b = join(root, "node_modules/b");
 			await writeManifests(root, {
-				"node_modules/local": {
-					name: "local",
+				"node_modules/a": {
+					name: "a",
 					version: "1.0.0",
 					exports: "./index.mjs",
+					imports: { "#dep/*": "b/*" },
 				},
-				"node_modules/b": { name: "b", version: "1.0.0" },
+				// npm pack leaves dist.js out of b's archive.
+				"node_modules/b": {
+					name: "b",
+					version: "1.0.0",
+					files: ["index.js"],
+				},
 			});
 			await writeFile(
-				join(root, "node_modules/b/index.js"),
-				"module.exports = 1;",
+				join(localDirectory, "index.mjs"),
+				"import '#dep/dist.js';",
 			);
 			await writeFile(
-				join(root, "node_modules/local/index.mjs"),
-				"import 'b/index.js'; import { readFileSync } from 'node:fs'; readFileSync(new URL('../b/index.js', import.meta.url));",
+				join(b, "index.js"),
+				"module.exports = 1;",
 			);
+			await writeFile(join(b, "dist.js"), "module.exports = 2;");
 			const output = join(root, "server");
 			await mkdir(output);
 			const trace = await traceRuntimeDependencies(
-				[{ path: "index.mjs", contents: "import 'local';" }],
+				[{ path: "index.mjs", contents: "import 'a';" }],
 				pathToFileURL(`${output}/`),
 			);
-			// nft emits a JavaScript asset as a dependency; ADR 0011 covers loads
-			// static analysis does not attribute.
-			expect(trace.files).toContain(
-				join(root, "node_modules/b/index.js"),
+			expect(trace.files).toContain(join(b, "dist.js"));
+			await expect(
+				planLocalArchives(
+					[
+						{
+							name: "a",
+							version: "1.0.0",
+							location: "node_modules/a",
+							localDirectory,
+						},
+						{
+							name: "b",
+							version: "1.0.0",
+							location: "node_modules/b",
+							localDirectory: b,
+						},
+					],
+					trace,
+				),
+			).rejects.toThrow(/omits dist\.js/);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("reads an imports map from a planned binary manifest, not the file it replaces", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-imports-binary-manifest-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"node_modules/b": { name: "b", version: "1.0.0" },
+				"node_modules/c": { name: "c", version: "1.0.0" },
+				// The file on disk that the planned manifest replaces.
+				server: { imports: { "#dep/*": "c/*" } },
+			});
+			for (const name of ["b", "c"])
+				await writeFile(
+					join(root, "node_modules", name, "feature.js"),
+					"module.exports = 1;",
+				);
+			const trace = await traceRuntimeDependencies(
+				[
+					{
+						path: "package.json",
+						binaryContents: Buffer.from(
+							JSON.stringify({ imports: { "#dep/*": "b/*" } }),
+						),
+						from: pathToFileURL(
+							join(root, "server/package.json"),
+						),
+					},
+					{
+						path: "index.mjs",
+						contents: "import '#dep/feature.js';",
+					},
+				] as unknown as Parameters<
+					typeof traceRuntimeDependencies
+				>[0],
+				pathToFileURL(`${root}/server/`),
 			);
-			expect(
-				trace.assets.has(join(root, "node_modules/b/index.js")),
-			).toBe(false);
+			expect(trace.packages).toEqual(new Set(["b"]));
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}

@@ -508,29 +508,26 @@ describe("install registry metadata", () => {
 	);
 
 	it.each([
-		{ current: "1.2.0", version: "1.2.0" },
-		{ current: "1.4.0", version: undefined },
+		{ moves: 1, version: "1.2.0" },
+		{ moves: 3, version: undefined },
 	])(
-		"asks npm again when tags that shared its version diverge ($current)",
-		async ({ current, version }) => {
+		"reads again when tags that shared npm's version diverge (moves=$moves)",
+		async ({ moves, version }) => {
+			let wildcardReads = 0;
 			command.mockImplementation(
 				(_file: string, args: string[]) => {
-					// npm's configured tag, read again after the candidates.
-					if (tagRead(args))
-						return Promise.resolve({
-							stdout: JSON.stringify({
-								version: current,
-								"dist-tags": { latest: current, next: "1.3.0" },
-							}),
-						});
+					// latest and next shared 1.2.0 until next moved; a still-changing
+					// registry keeps showing the shared state first.
 					if (args.includes("child@*"))
 						return Promise.resolve({
 							stdout: JSON.stringify({
 								version: "1.2.0",
-								"dist-tags": { latest: "1.2.0", next: "1.2.0" },
+								"dist-tags":
+									++wildcardReads <= moves
+										? { latest: "1.2.0", next: "1.2.0" }
+										: { latest: "1.2.0", next: "1.3.0" },
 							}),
 						});
-					// Only next moved before the candidates were read.
 					const tags = { latest: "1.2.0", next: "1.3.0" };
 					const rows = ["1.2.0", "1.3.0"].map((entry) => ({
 						version: entry,
@@ -560,6 +557,99 @@ describe("install registry metadata", () => {
 				);
 		},
 	);
+
+	it.each([
+		{ answer: "1.0.0", version: "1.0.0" },
+		{ answer: "E404", version: "2.0.0" },
+		{ answer: "ETIMEDOUT", version: undefined },
+	])(
+		"keeps npm's configured tag when the wildcard read fails ($answer)",
+		async ({ answer, version }) => {
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args.includes("child@*"))
+						return Promise.reject(
+							new Error("Command failed: npm view"),
+						);
+					if (tagRead(args))
+						return answer === "1.0.0"
+							? Promise.resolve({
+									stdout: JSON.stringify({
+										version: "1.0.0",
+										"dist-tags": { latest: "1.0.0" },
+									}),
+								})
+							: Promise.reject(
+									Object.assign(
+										new Error("Command failed: npm view"),
+										{
+											stdout: JSON.stringify({
+												error: { code: answer },
+											}),
+										},
+									),
+								);
+					// 2.0.0 is untagged; npm install prefers the configured 1.0.0.
+					const rows = [
+						{
+							version: "1.0.0",
+							"dist-tags": { latest: "1.0.0" },
+						},
+						{
+							version: "2.0.0",
+							"dist-tags": { latest: "1.0.0" },
+						},
+					];
+					const specifier = args[args.indexOf("--") + 1];
+					return Promise.resolve({
+						stdout: JSON.stringify(
+							specifier === "child@>=0.0.0"
+								? rows
+								: rows.find(
+										(row) =>
+											`child@${row.version}` === specifier,
+									),
+						),
+					});
+				},
+			);
+			const resolved = npmRegistry.resolve("child", "*");
+			if (version)
+				await expect(resolved).resolves.toMatchObject({
+					version,
+				});
+			else
+				await expect(resolved).rejects.toThrow(
+					"cannot read the configured npm tag",
+				);
+		},
+	);
+
+	it("does not read npm's configured tag for an explicit tag request", async () => {
+		const tags = { latest: "1.0.0", beta: "1.1.0" };
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (tagRead(args))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				const specifier = args[args.indexOf("--") + 1];
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version:
+							specifier === "child@beta" ||
+							specifier === "child@1.1.0"
+								? "1.1.0"
+								: "1.0.0",
+						"dist-tags": tags,
+					}),
+				});
+			},
+		);
+		expect(
+			await npmRegistry.resolve("child", "beta"),
+		).toMatchObject({
+			version: "1.1.0",
+		});
+	});
 
 	it("resolves an explicit tag request from the registry's own tags", async () => {
 		const tags = { latest: "1.0.0", beta: "1.1.0" };
@@ -655,9 +745,21 @@ describe("install registry metadata", () => {
 	it("selects a wildcard when the configured tag does not exist", async () => {
 		command.mockImplementation(
 			(_file: string, args: string[]) => {
-				// npm view child@* fails when the configured tag is missing.
+				// npm view child@* fails when the configured tag is missing, and
+				// npm view child reports that absence as E404.
 				if (args.includes("child@*"))
 					return Promise.reject(new Error("E404 no such tag"));
+				if (tagRead(args))
+					return Promise.reject(
+						Object.assign(
+							new Error("Command failed: npm view"),
+							{
+								stdout: JSON.stringify({
+									error: { code: "E404" },
+								}),
+							},
+						),
+					);
 				return Promise.resolve({
 					stdout: JSON.stringify([
 						{

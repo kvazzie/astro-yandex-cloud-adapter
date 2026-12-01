@@ -98,11 +98,14 @@ export function readPackedManifest(
 ): { name?: unknown; version?: unknown } | undefined {
 	try {
 		const manifest = packedFiles(bytes).get("package.json");
-		return manifest
-			? (JSON.parse(stripJsonBom(manifest.toString("utf8"))) as {
-					name?: unknown;
-					version?: unknown;
-				})
+		const parsed: unknown = manifest
+			? JSON.parse(stripJsonBom(manifest.toString("utf8")))
+			: undefined;
+		// A manifest is a JSON object; null or an array names no package.
+		return parsed !== null &&
+			typeof parsed === "object" &&
+			!Array.isArray(parsed)
+			? (parsed as { name?: unknown; version?: unknown })
 			: undefined;
 	} catch {
 		return undefined;
@@ -171,10 +174,7 @@ export function externalBundledPeers(
 /** Packs exact local package files without lifecycle scripts or artifact writes. */
 export async function planLocalArchives(
 	graph: ResolvedRuntimeDependency[],
-	trace: Pick<
-		RuntimeTrace,
-		"files" | "parents" | "requests" | "assets"
-	>,
+	trace: Pick<RuntimeTrace, "files" | "parents" | "requests">,
 ): Promise<{
 	dependencies: ResolvedRuntimeDependency[];
 	files: PlannedFile[];
@@ -269,11 +269,7 @@ async function verifyTracedFilesArePacked(
 		files,
 		parents,
 		requests,
-		assets,
-	}: Pick<
-		RuntimeTrace,
-		"files" | "parents" | "requests" | "assets"
-	>,
+	}: Pick<RuntimeTrace, "files" | "parents" | "requests">,
 	packages: readonly PlannedPackage[],
 ): Promise<void> {
 	const archived = packedFiles(bytes);
@@ -355,32 +351,21 @@ async function verifyTracedFilesArePacked(
 			requests
 				.get(real)
 				?.get(await realpath(parent).catch(() => parent)) ?? [];
-		// nft records an asset by file, not by reader: parents without a module
-		// request read it, unless every parent also imports it.
-		let requestless = false;
-		for (const parent of parents.get(file) ?? [])
-			if ((await recordedFor(parent)).length === 0)
-				requestless = true;
 		// Node reaches the file the way each loader asked for it: a package
 		// lookup must find its owner, and a path must keep its layout.
 		for (const parent of loaders) {
 			const recorded = await recordedFor(parent);
-			// nft adds an owner's manifest for Node's package lookup; only an
-			// asset read of it is a path load.
+			// nft adds an owner's manifest for Node's package lookup, with no
+			// request from the loader; an asset read of it is recorded by path.
 			if (
 				recorded.length === 0 &&
-				!assets.has(file) &&
 				owners.some(({ inner }) => inner === "package.json")
 			)
 				continue;
-			// An asset read goes by path even when the file is also imported.
-			const checks: ModuleRequest[] = [
-				...recorded,
-				...(recorded.length === 0 ||
-				(assets.has(file) && !requestless)
-					? [{ path: file }]
-					: []),
-			];
+			// A file nft emits without a recorded request is checked by path.
+			const checks: readonly ModuleRequest[] = recorded.length
+				? recorded
+				: [{ path: file }];
 			for (const request of checks) {
 				if ("name" in request) {
 					const found = (from: string) =>

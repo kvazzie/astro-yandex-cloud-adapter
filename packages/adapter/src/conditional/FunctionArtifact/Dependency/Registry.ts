@@ -363,8 +363,27 @@ async function fetchRegistryMetadata(
 	};
 }
 
+/** Signals tags and candidates read from different registry states. */
+class RegistryChanged extends Error {}
+
 /** Selects a range or tag from selection fields only. */
 async function selectRegistryVersion(
+	packageName: string,
+	requirement: string,
+	appRoot?: URL,
+): Promise<string | undefined> {
+	// Fresh reads usually see one registry state again after a tag moved.
+	for (let attempt = 1; ; attempt++) {
+		try {
+			return await selectOnce(packageName, requirement, appRoot);
+		} catch (cause) {
+			if (!(cause instanceof RegistryChanged) || attempt === 3)
+				throw cause;
+		}
+	}
+}
+
+async function selectOnce(
 	packageName: string,
 	requirement: string,
 	appRoot?: URL,
@@ -377,15 +396,15 @@ async function selectRegistryVersion(
 			SELECTION_FIELDS,
 		).then(selectionRows);
 	const changed = () =>
-		new Error(
+		new RegistryChanged(
 			`The npm registry changed while the "install" dependency strategy resolved ${packageName}@${requirement}. Run the build again.`,
 		);
 	// The tags that named npm's configured version, read again in the snapshot
 	// that supplies the candidates, so both come from one registry state.
-	const inSnapshot = async (
+	const inSnapshot = (
 		configured: ConfiguredTag | undefined,
 		rows: readonly PublishedVersion[],
-	): Promise<string | undefined> => {
+	): string | undefined => {
 		const tags = rows.find((entry) => entry["dist-tags"])?.[
 			"dist-tags"
 		];
@@ -394,38 +413,40 @@ async function selectRegistryVersion(
 		const values = new Set(
 			configured.names.map((name) => tags[name]),
 		);
-		if (values.size === 1) return [...values][0];
-		// Several tags named npm's version and have since diverged; npm's
-		// current answer tells which one is configured.
-		const current = (await configuredTag(packageName, appRoot))
-			?.version;
-		if (current === undefined || !values.has(current))
-			throw changed();
-		return current;
+		if (values.size !== 1) throw changed();
+		return [...values][0];
 	};
-	// npm view name@* reads the configured tag's version, and fails when the
-	// tag does not exist; the stable versions read below still give npm's
-	// selection.
-	const versions = await read(requirement).catch(
-		(cause: unknown) => {
-			if (requirement !== "*") throw cause;
-			return [];
-		},
-	);
-	if (requirement !== "*")
+	if (requirement !== "*") {
+		const versions = await read(requirement);
+		// An explicit tag names its version; npm's configured tag plays no part.
+		if (isRegistryTag(requirement))
+			return npmSelection(
+				packageName,
+				requirement,
+				versions,
+				undefined,
+			);
 		return npmSelection(
 			packageName,
 			requirement,
 			versions,
-			await inSnapshot(
+			inSnapshot(
 				await configuredTag(packageName, appRoot),
 				versions,
 			),
 		);
-	// npm install falls back to the other stable versions when the configured
-	// tag is deprecated or unusable.
-	const row = versions.length === 1 ? versions[0] : undefined;
-	const head = row?.version;
+	}
+	// npm view name@* reads the configured tag's version. When that read
+	// fails, npm view name tells an absent tag (E404) from another failure.
+	const versions = await read("*").catch(() => undefined);
+	const row = versions?.length === 1 ? versions[0] : undefined;
+	const configured =
+		versions === undefined
+			? await configuredTag(packageName, appRoot)
+			: row?.version === undefined
+				? undefined
+				: configuredFrom(row.version, row["dist-tags"]);
+	const head = configured?.version;
 	// npm view omits prereleases from >=0.0.0, so a prerelease tag target is
 	// requested beside the stable rows; semver collapses ">=0.0.0 || x" to "*".
 	let stable: PublishedVersion[];
@@ -454,12 +475,7 @@ async function selectRegistryVersion(
 			return head;
 		throw cause;
 	}
-	const tagged = await inSnapshot(
-		head === undefined
-			? undefined
-			: configuredFrom(head, row?.["dist-tags"]),
-		stable,
-	);
+	const tagged = inSnapshot(configured, stable);
 	if (
 		tagged !== undefined &&
 		!stable.some(({ version }) => version === tagged)

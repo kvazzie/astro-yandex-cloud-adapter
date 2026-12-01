@@ -24,6 +24,7 @@ import {
 	readInstallationManagers,
 	readPnpmLocalBindings,
 	readPnpmHoistedLocators,
+	withoutPeers,
 	createNpmOriginReader,
 	inspectInstalledSource,
 	readInstalledBindingPath,
@@ -226,7 +227,7 @@ export async function resolvePinnedRuntimeDependencies(
 	const recordedOrigin = async (
 		location: string,
 		manifest: PackageJson,
-	): Promise<"local" | "other" | undefined> => {
+	): Promise<"local" | "registry" | "other" | undefined> => {
 		const installation = installedAt(location);
 		if (installation?.manager === "pnpm") {
 			let locators = pnpmLocators.get(installation.directory);
@@ -238,17 +239,21 @@ export async function resolvePinnedRuntimeDependencies(
 			}
 			const key = (await locators).get(location);
 			if (key === undefined) return undefined;
-			return /^(?:file|link):/.test(
-				key.slice(key.indexOf("@", 1) + 1),
-			)
+			const reference = withoutPeers(key).slice(
+				key.indexOf("@", 1) + 1,
+			);
+			return /^(?:file|link):/.test(reference)
 				? "local"
-				: "other";
+				: semver.valid(reference)
+					? "registry"
+					: "other";
 		}
 		const origin = await npmOrigin(location, manifest);
 		if (!origin) return undefined;
-		return origin.resolved.startsWith("file:")
-			? "local"
-			: "other";
+		if (origin.resolved.startsWith("file:")) return "local";
+		return hasLocalLockOrigin({ resolved: origin.resolved })
+			? "other"
+			: "registry";
 	};
 	// A local tarball or folder whose package.json names the installed package
 	// and version: evidence, without install records, that it supplied the copy.
@@ -470,36 +475,20 @@ export async function resolvePinnedRuntimeDependencies(
 					: undefined;
 				// An older package-lock.json row must not describe a copy that
 				// npm's current hidden lockfile records from another origin.
+				// npm's fresh hidden lockfile row describes the installed copy and
+				// pins its tarball; an older package-lock.json row is a fallback.
 				const current =
-					locked?.resolved && source.location
+					source.directory && source.location
 						? await npmOrigin(source.location, {
 								name: source.registryName ?? packageName,
 								version: source.version,
 							})
 						: undefined;
-				const entry =
-					locked &&
-					(!current ||
-						current.resolved === locked.resolved ||
-						(lock !== undefined &&
-							locked.resolved !== undefined &&
-							localRequestPath(
-								packageName,
-								current.resolved,
-								current.directory,
-							)?.path ===
-								localRequestPath(
-									packageName,
-									locked.resolved,
-									lock.directory,
-								)?.path &&
-							localRequestPath(
-								packageName,
-								locked.resolved,
-								lock.directory,
-							) !== undefined))
-						? locked
-						: undefined;
+				const entry = current
+					? current.resolved.startsWith("file:")
+						? undefined
+						: (current.entry as LockedPackage)
+					: locked;
 				const selected =
 					(source.local || source.inBundle
 						? (local as RegistryVersionMetadata)

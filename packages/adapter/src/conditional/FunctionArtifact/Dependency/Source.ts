@@ -256,7 +256,12 @@ function slotName(location: string): string {
 export function createNpmOriginReader() {
 	type Entries = Record<
 		string,
-		{ name?: string; version?: string; resolved?: string }
+		{
+			name?: string;
+			version?: string;
+			resolved?: string;
+			[field: string]: unknown;
+		}
 	>;
 	const locks = new Map<
 		string,
@@ -301,7 +306,13 @@ export function createNpmOriginReader() {
 		location: string,
 		manifest: { name?: string; version?: string },
 	): Promise<
-		{ resolved: string; directory: string } | undefined
+		| {
+				resolved: string;
+				directory: string;
+				/** npm's full row for the installed package. */
+				entry: Record<string, unknown>;
+		  }
+		| undefined
 	> => {
 		let directory = dirname(location);
 		while (true) {
@@ -328,7 +339,7 @@ export function createNpmOriginReader() {
 					recordedName === manifest.name &&
 					entry.version === manifest.version &&
 					typeof entry.resolved === "string"
-					? { resolved: entry.resolved, directory }
+					? { resolved: entry.resolved, directory, entry }
 					: undefined;
 			}
 			const parent = dirname(directory);
@@ -376,7 +387,7 @@ function pnpmStoreName(key: string, maxLength: number): string {
 }
 
 /** Removes a lockfile key's peer suffix, as pnpm's dependency-path does. */
-function withoutPeers(key: string): string {
+export function withoutPeers(key: string): string {
 	let depth = 0;
 	for (let index = key.length - 1; index >= 0; index--) {
 		if (key[index] === ")") depth++;
@@ -623,7 +634,7 @@ export async function readInstalledProvenance(
 	recordedOrigin: (
 		location: string,
 		manifest: PackageJson,
-	) => Promise<"local" | "other" | undefined>,
+	) => Promise<"local" | "registry" | "other" | undefined>,
 	localSourceMatches: (
 		name: string,
 		requirement: string,
@@ -760,7 +771,10 @@ export async function readInstalledProvenance(
 					installed.manifest,
 				);
 				if (local && !owned) {
-					inheritedLocal.add(selected);
+					// A recorded registry copy in the inherited slot is not this edge's
+					// local package; the edge's own copy was not installed there.
+					if (origin !== "registry")
+						inheritedLocal.add(selected);
 					if (
 						origin === undefined &&
 						(await localSourceMatches(

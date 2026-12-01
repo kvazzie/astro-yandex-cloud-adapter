@@ -29,15 +29,14 @@ export interface RuntimeTrace {
   /** Absolute paths of the files that load each traced file. */
   readonly parents: ReadonlyMap<string, readonly string[]>;
   /**
-   * How each parent requested a module, both by canonical path: a package name
-   * for a bare or imports-map load, or the requested path for a path load.
+   * How each parent requested a file, both by canonical path: a package name
+   * for a bare or imports-map load, or the requested path for a path load or
+   * a static asset read.
    */
   readonly requests: ReadonlyMap<
     string,
     ReadonlyMap<string, readonly ModuleRequest[]>
   >;
-  /** Traced files that a parent reads as an asset, by path. */
-  readonly assets: ReadonlySet<string>;
 }
 
 export type ModuleRequest = { name: string } | { path: string };
@@ -104,20 +103,22 @@ export async function traceRuntimeDependencies(
     specifier: string,
     parent: string,
     cjs: boolean,
-  ): Promise<string | undefined> => {
+  ): Promise<{ target: string; scope: string } | undefined> => {
     for (let directory = dirname(parent); ; directory = dirname(directory)) {
       if (basename(directory) === "node_modules") return undefined;
       const path = join(directory, "package.json");
       const file = planned.get(path);
       const text =
         file?.contents ??
-        (await readFile(file?.from ?? path, "utf8").catch(() => undefined));
+        (file?.binaryContents === undefined
+          ? await readFile(file?.from ?? path, "utf8").catch(() => undefined)
+          : Buffer.from(file.binaryContents).toString("utf8"));
       if (text !== undefined) {
         try {
           const { imports } = JSON.parse(text.replace(/^\uFEFF/, "")) as {
             imports?: unknown;
           };
-          return selectImport(
+          const target = selectImport(
             imports,
             specifier,
             new Set([
@@ -128,6 +129,7 @@ export async function traceRuntimeDependencies(
               "default",
             ]),
           );
+          return target === undefined ? undefined : { target, scope: directory };
         } catch {
           return undefined;
         }
@@ -155,8 +157,14 @@ export async function traceRuntimeDependencies(
   const esmTargets = new Set<string>();
   const loads: { parent: string; target: string; request: ModuleRequest }[] = [];
   const entries = [...planned.keys()].filter((path) => javaScript.test(path));
+  // nft keeps each analyzed file's static asset reads, including JavaScript
+  // files it emits as dependencies, in its analysis cache.
+  const cache: {
+    analysisCache?: Map<string, { assets?: ReadonlySet<string> }>;
+  } = {};
   const { fileList, reasons } = await nodeFileTrace(entries, {
     base: root,
+    cache,
     // Node 22 also selects node-addons exports by default.
     // Node 22.12, the oldest function runtime, also selects module-sync.
     conditions: ["node", "node-addons", "module-sync"], // Planned files may differ from the files on disk or not exist yet.
@@ -177,11 +185,10 @@ export async function traceRuntimeDependencies(
       const record = name !== undefined && inServer(parent);
       // An imports map can name a fixed external package that nft cannot
       // resolve, such as a wildcard target; Node still loads that package.
-      const mapped = specifier.startsWith("#")
-        ? barePackageName(
-            (await importsTarget(specifier, parent, cjsResolve)) ?? "",
-          )
+      const selection = specifier.startsWith("#")
+        ? await importsTarget(specifier, parent, cjsResolve)
         : undefined;
+      const mapped = barePackageName(selection?.target ?? "");
       let resolved: Awaited<ReturnType<typeof resolve>>;
       // Node resolves a relative ES module specifier as a URL, so its query and
       // fragment name the module instance, not the file; nft reads them as path.
@@ -192,11 +199,25 @@ export async function traceRuntimeDependencies(
       try {
         resolved = await resolve(lookup, parent, job, cjsResolve);
       } catch (cause) {
-        // An import nft cannot resolve still names a package the artifact needs.
-        if (record && name) imports.push({ name, parent });
-        else if (mapped && inServer(parent))
-          imports.push({ name: mapped, parent });
-        throw cause;
+        // nft does not follow every external imports-map target, such as one
+        // behind a wildcard key; Node resolves it from the declaring package.
+        const fallback =
+          mapped && selection
+            ? await resolve(
+                selection.target,
+                join(selection.scope, "package.json"),
+                job,
+                cjsResolve,
+              ).catch(() => undefined)
+            : undefined;
+        if (fallback === undefined) {
+          // An import nft cannot resolve still names a package the artifact needs.
+          if (record && name) imports.push({ name, parent });
+          else if (mapped && inServer(parent))
+            imports.push({ name: mapped, parent });
+          throw cause;
+        }
+        resolved = fallback;
       }
       // Only a self-reference of the emitted package, which keeps its name and exports,
       // names no dependency; a linked external package can also resolve inside.
@@ -300,6 +321,9 @@ export async function traceRuntimeDependencies(
   const packages = new Set(
     imports.filter(({ parent }) => modules.has(parent)).map(({ name }) => name),
   );
+  for (const [parent, { assets = new Set<string>() }] of cache.analysisCache ?? [])
+    for (const asset of assets)
+      loads.push({ parent, target: asset, request: { path: asset } });
   const requests = new Map<string, Map<string, ModuleRequest[]>>();
   for (const { parent, target, request } of loads) {
     const [file, from] = await Promise.all([canonical(target), canonical(parent)]);
@@ -311,12 +335,7 @@ export async function traceRuntimeDependencies(
     if (!known.some((entry) => JSON.stringify(entry) === JSON.stringify(request)))
       byParent.set(from, [...known, request]);
   }
-  const assets = new Set(
-    [...fileList]
-      .filter((path) => reasons.get(path)?.type.includes("asset"))
-      .map(absolute),
-  );
-  return { packages, files: traced, parents: parentsOf, requests, assets };
+  return { packages, files: traced, parents: parentsOf, requests };
 }
 
 /** Selects an imports-map target string under the given conditions. */
