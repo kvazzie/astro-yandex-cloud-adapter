@@ -113,11 +113,13 @@ export async function resolvePinnedRuntimeDependencies(
 			: readNpmOrigin(location, manifest);
 	// npm resolves an archive-installed package's relative requests beside the
 	// archive, and a directory-installed package's requests from its folder.
-	const installedRequestBase = async (
+	// When only a package-lock.json row names an archive that no longer
+	// exists, either may hold: the child's own records decide between them.
+	const installedRequestBases = async (
 		source: DependencySource & { directory: string },
 		packageName: string,
-	): Promise<string> => {
-		if (!source.location) return source.directory;
+	): Promise<string[]> => {
+		if (!source.location) return [source.directory];
 		// npm's fresh hidden lockfile describes the installed tree; package-lock.json
 		// can predate it.
 		const locked = activeLockEntry(source.location);
@@ -146,17 +148,20 @@ export async function resolvePinnedRuntimeDependencies(
 				origin.resolved,
 				origin.directory,
 			);
-		if (archive?.type !== "file") return source.directory;
+		if (archive?.type !== "file") return [source.directory];
+		if (current) return [dirname(archive.path)];
 		// package-lock.json can predate the install, and a registry copy can
-		// share the locked archive's version: only matching contents prove it.
-		return current ||
-			(await sourceMatches(
-				archive.path,
-				"file",
-				source.directory,
-			))
-			? dirname(archive.path)
-			: source.directory;
+		// share the locked archive's version: an archive that still exists must
+		// hold the copy.
+		if ((await existingRealPath(archive.path)) === undefined)
+			return [dirname(archive.path), source.directory];
+		return (await sourceMatches(
+			archive.path,
+			"file",
+			source.directory,
+		))
+			? [dirname(archive.path)]
+			: [source.directory];
 	};
 	const pnpmBindings = new Map<
 		string,
@@ -450,6 +455,22 @@ export async function resolvePinnedRuntimeDependencies(
 		const request = specBase
 			? localRequestPath(name, spec, specBase)
 			: undefined;
+		// npm's current row also records a Git dependency's commit.
+		const git = request ? undefined : gitRequest(name, spec);
+		if (git) {
+			const recordedGit = await npmOrigin(
+				installed.location,
+				installed.manifest,
+			);
+			return (
+				recordedGit !== undefined &&
+				!satisfiesGitRequest(
+					git,
+					recordedGit.resolved,
+					installed.version,
+				)
+			);
+		}
 		const current =
 			request &&
 			(await npmOrigin(installed.location, installed.manifest));
@@ -668,19 +689,28 @@ export async function resolvePinnedRuntimeDependencies(
 					typeof current.entry.integrity === "string"
 						? current.entry.integrity
 						: undefined;
+				// Digests of a shared algorithm must agree; npm verifies the tarball
+				// against the installed digest, which stays the pin.
+				const served = selected.integrity
+					? ssri.parse(selected.integrity)
+					: undefined;
+				const recorded = installedIntegrity
+					? ssri.parse(installedIntegrity)
+					: undefined;
 				if (
-					installedIntegrity &&
-					selected.integrity &&
-					!ssri
-						.parse(installedIntegrity)
-						.match(selected.integrity)
+					served &&
+					recorded &&
+					Object.keys(recorded).some(
+						(algorithm) => algorithm in served,
+					) &&
+					!recorded.match(served)
 				)
 					throw new Error(
 						`The configured npm registry serves ${source.registryName ?? packageName}@${source.version} with other contents than the installed copy that npm recorded. Reinstall the dependency and build again.`,
 					);
 				const metadata = {
 					...selected,
-					...(installedIntegrity && !selected.integrity
+					...(installedIntegrity
 						? { integrity: installedIntegrity }
 						: {}),
 					// npm's hidden lockfile omits libc; the installed manifest keeps
@@ -852,14 +882,20 @@ export async function resolvePinnedRuntimeDependencies(
 						);
 
 					if (!inBundle && requirement.local) {
-						const specBase = useOverrideBase
-							? overrideDirectory
+						const specBases = useOverrideBase
+							? [overrideDirectory]
 							: source.directory
-								? await installedRequestBase(
+								? await installedRequestBases(
 										{ ...source, directory: source.directory },
 										packageName,
 									)
-								: localDependencyBase(lock, source, packageName);
+								: [
+										localDependencyBase(
+											lock,
+											source,
+											packageName,
+										),
+									];
 						if (optional) {
 							const candidate =
 								installed ??
@@ -892,16 +928,18 @@ export async function resolvePinnedRuntimeDependencies(
 							);
 							if (
 								pnpmBinding === undefined
-									? !(await matchesOptionalLocalRequest(
-											activeLockEntry(candidate.location)
-												? lock
-												: undefined,
-											specBase,
-											source.directory,
-											name,
-											edgeSpec,
-											installedSource,
-											npmOrigin,
+									? !(await someBase(specBases, (specBase) =>
+											matchesOptionalLocalRequest(
+												activeLockEntry(candidate.location)
+													? lock
+													: undefined,
+												specBase,
+												source.directory,
+												name,
+												edgeSpec,
+												installedSource,
+												npmOrigin,
+											),
 										))
 									: !pnpmBinding
 							)
@@ -914,19 +952,21 @@ export async function resolvePinnedRuntimeDependencies(
 						);
 						if (
 							selected &&
-							(source.directory
-								? await contradictsCurrentRecord(
-										specBase,
-										name,
-										edgeSpec,
-										selected,
-									)
-								: !(await ownsCurrentLocalChild(
-										specBase,
-										name,
-										edgeSpec,
-										selected,
-									)))
+							!(await someBase(specBases, async (specBase) =>
+								source.directory
+									? !(await contradictsCurrentRecord(
+											specBase,
+											name,
+											edgeSpec,
+											selected,
+										))
+									: ownsCurrentLocalChild(
+											specBase,
+											name,
+											edgeSpec,
+											selected,
+										),
+							))
 						)
 							throw unresolved(name, packageName, range, peer);
 						installed = selected;
@@ -1636,6 +1676,15 @@ function localRequestPath(
  * holds every file npm packs from it, byte for byte. Name and version alone
  * cannot tell a fork from the registry package it forks.
  */
+/** Whether any candidate request base satisfies the check, in order. */
+async function someBase(
+	bases: readonly (string | undefined)[],
+	check: (base: string | undefined) => Promise<boolean>,
+): Promise<boolean> {
+	for (const base of bases) if (await check(base)) return true;
+	return false;
+}
+
 async function sourceMatches(
 	path: string,
 	type: "file" | "directory",

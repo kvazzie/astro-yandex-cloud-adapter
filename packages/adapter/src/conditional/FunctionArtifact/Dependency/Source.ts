@@ -251,14 +251,37 @@ export async function readInstallationManagers(
 			!isAbsolute(path)
 		);
 	};
+	// The most specific folder decides: a pnpm store inside an npm
+	// node_modules holds pnpm's slots.
 	return (installedLocation) => {
+		let match:
+			| {
+					base: string;
+					directory: string;
+					manager: "npm" | "pnpm";
+			  }
+			| undefined;
+		const consider = (
+			base: string,
+			directory: string,
+			manager: "npm" | "pnpm",
+		) => {
+			if (
+				contains(base, installedLocation) &&
+				(match === undefined || base.length > match.base.length)
+			)
+				match = { base, directory, manager };
+		};
 		for (const [modules, manager] of inherited)
-			if (contains(modules, installedLocation))
-				return { directory: modules, manager };
+			consider(modules, modules, manager);
 		for (const [store, modules] of stores)
-			if (contains(store, installedLocation))
-				return { directory: modules, manager: "pnpm" };
-		return undefined;
+			consider(store, modules, "pnpm");
+		return (
+			match && {
+				directory: match.directory,
+				manager: match.manager,
+			}
+		);
 	};
 }
 
@@ -674,7 +697,8 @@ export async function readPnpmLocalBindings(modules: string) {
 	/**
 	 * The Git source pnpm recorded for an installed folder, as a resolved
 	 * specifier: a commit of a Git repository, or a GitHub codeload tarball,
-	 * as pnpm 10.34.9 records a hosted dependency.
+	 * as pnpm 10.34.9 records a hosted dependency. pnpm treats a codeload URL
+	 * as Git whether or not an older lockfile flags it gitHosted.
 	 */
 	const gitOrigin = (
 		directory: string,
@@ -693,12 +717,11 @@ export async function readPnpmLocalBindings(modules: string) {
 			resolution.commit
 		)
 			return `git+${resolution.repo.replace(/^git\+/, "")}#${resolution.commit}`;
-		const hosted =
-			resolution?.gitHosted && resolution.tarball
-				? /^https:\/\/codeload\.github\.com\/([^/]+)\/([^/]+)\/tar\.gz\/([0-9a-f]{40})$/i.exec(
-						resolution.tarball,
-					)
-				: null;
+		const hosted = resolution?.tarball
+			? /^https:\/\/codeload\.github\.com\/([^/]+)\/([^/]+)\/tar\.gz\/([0-9a-f]{40})$/i.exec(
+					resolution.tarball,
+				)
+			: null;
 		return hosted
 			? `github:${hosted[1]}/${hosted[2]}#${hosted[3]}`
 			: undefined;

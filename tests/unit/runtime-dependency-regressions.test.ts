@@ -28,6 +28,7 @@ import {
 	isRegistryAlias,
 	parseRegistryRequirement,
 } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
+import { readInstallationManagers } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Source.ts";
 import { traceRuntimeDependencies } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Trace.ts";
 
 /** Packs a package folder with npm, as a local tarball request names it. */
@@ -690,6 +691,7 @@ describe("runtime dependency regressions", () => {
 		"hidden",
 		"package-lock",
 		"stale package-lock",
+		"removed archive",
 	] as const)(
 		"resolves an archive-installed package's optional tarball beside its archive (%s)",
 		async (record) => {
@@ -720,12 +722,13 @@ describe("runtime dependency regressions", () => {
 						version: "1.0.0",
 					},
 				});
-				// The archive npm installed carrier from.
+				// The archive npm installed carrier from, possibly removed since.
 				await mkdir(join(workspace, "vendor"));
-				await writeFile(
-					join(workspace, "vendor/carrier-1.0.0.tgz"),
-					await packed(join(root, "node_modules/carrier")),
-				);
+				if (record !== "removed archive")
+					await writeFile(
+						join(workspace, "vendor/carrier-1.0.0.tgz"),
+						await packed(join(root, "node_modules/carrier")),
+					);
 				const packages = {
 					"node_modules/carrier": {
 						version: "1.0.0",
@@ -741,7 +744,10 @@ describe("runtime dependency regressions", () => {
 					},
 				};
 				// The package-lock case checks the public fallback on its own.
-				if (record !== "package-lock")
+				if (
+					record !== "package-lock" &&
+					record !== "removed archive"
+				)
 					await writeFile(
 						join(root, "node_modules/.package-lock.json"),
 						JSON.stringify({
@@ -1510,15 +1516,30 @@ describe("runtime dependency regressions", () => {
 	);
 
 	it.each([
-		{ served: undefined, integrity: "sha512-aW5zdGFsbGVk" },
 		{
+			recorded: "sha512-aW5zdGFsbGVk",
+			served: undefined,
+			integrity: "sha512-aW5zdGFsbGVk",
+		},
+		{
+			recorded: "sha512-aW5zdGFsbGVk",
 			served: "sha512-aW5zdGFsbGVk",
 			integrity: "sha512-aW5zdGFsbGVk",
 		},
-		{ served: "sha512-b3RoZXI=", integrity: undefined },
+		{
+			recorded: "sha512-aW5zdGFsbGVk",
+			served: "sha512-b3RoZXI=",
+			integrity: undefined,
+		},
+		// No shared algorithm: npm verifies the tarball against the pin.
+		{
+			recorded: "sha1-aW5zdGFsbGVk",
+			served: "sha512-b3RoZXI=",
+			integrity: "sha1-aW5zdGFsbGVk",
+		},
 	])(
 		"keeps the installed digest of a hidden registry row without its URL (registry serves $served)",
-		async ({ served, integrity }) => {
+		async ({ recorded, served, integrity }) => {
 			const root = await realpath(
 				await mkdtemp(
 					join(tmpdir(), "yandex-omitted-resolved-digest-"),
@@ -1542,7 +1563,7 @@ describe("runtime dependency regressions", () => {
 						packages: {
 							"node_modules/ms": {
 								version: "2.1.3",
-								integrity: "sha512-aW5zdGFsbGVk",
+								integrity: recorded,
 							},
 						},
 					}),
@@ -1902,6 +1923,118 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
+	it.each(["recorded", "other"] as const)(
+		"checks an installed owner's required Git child against npm's record (%s commit)",
+		async (requested) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-required-git-record-"),
+				),
+			);
+			try {
+				const recorded = "1".repeat(40);
+				const commit =
+					requested === "recorded" ? recorded : "2".repeat(40);
+				const leaf = "node_modules/carrier/node_modules/leaf";
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						dependencies: { carrier: "1.0.0" },
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						dependencies: {
+							leaf: `github:owner/leaf#${commit}`,
+						},
+					},
+					[leaf]: { name: "leaf", version: "1.0.0" },
+				});
+				const before = new Date(Date.now() - 60_000);
+				for (const folder of [
+					"node_modules",
+					"node_modules/carrier",
+					"node_modules/carrier/node_modules",
+					leaf,
+				])
+					await utimes(join(root, folder), before, before);
+				await writeFile(
+					join(root, "node_modules/.package-lock.json"),
+					JSON.stringify({
+						lockfileVersion: 3,
+						packages: {
+							"node_modules/carrier": {
+								version: "1.0.0",
+								resolved:
+									"https://registry.example.test/carrier-1.0.0.tgz",
+							},
+							[leaf]: {
+								version: "1.0.0",
+								resolved: `git+ssh://git@github.com/owner/leaf.git#${recorded}`,
+							},
+						},
+					}),
+				);
+				const planning = resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				);
+				if (requested === "recorded")
+					expect(
+						(await planning).find(({ name }) => name === "leaf"),
+					).toMatchObject({ version: "1.0.0" });
+				else await expect(planning).rejects.toThrow(/"leaf"/);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("keeps a registry pin when an optional file: folder is absent", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-absent-optional-folder-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": {
+					dependencies: {
+						carrier: "^1.0.0",
+						provider: "^1.0.0",
+					},
+				},
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: {
+						leaf: "file:../../vendor/leaf",
+					},
+				},
+				"node_modules/provider": {
+					name: "provider",
+					version: "1.0.0",
+					dependencies: { leaf: "^1.0.0" },
+				},
+				"node_modules/leaf": { name: "leaf", version: "1.0.0" },
+			});
+			// libnpmpack reports the missing folder as ENOENT: no evidence.
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["provider"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "leaf"),
+			).toMatchObject({
+				resolved: "https://registry.example.test/leaf-1.0.0.tgz",
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("keeps a local tarball's origin after npm install --package-lock-only", async () => {
 		const root = await realpath(
 			await mkdtemp(join(tmpdir(), "yandex-lock-only-origin-")),
@@ -2260,6 +2393,53 @@ describe("runtime dependency regressions", () => {
 			}
 		},
 	);
+
+	it("assigns a pnpm store inside an npm node_modules to pnpm", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-nested-pnpm-store-")),
+		);
+		try {
+			await writeManifests(root, {
+				"": { name: "repo" },
+				app: { name: "app" },
+			});
+			// npm installed /repo; app's pnpm store lives in /repo/node_modules.
+			await mkdir(join(root, "node_modules"));
+			await writeFile(
+				join(root, "node_modules/.package-lock.json"),
+				JSON.stringify({ lockfileVersion: 3, packages: {} }),
+			);
+			await mkdir(join(root, "app/node_modules"));
+			await writeFile(
+				join(root, "app/node_modules/.modules.yaml"),
+				JSON.stringify({
+					virtualStoreDir: "../../node_modules/app-store",
+				}),
+			);
+			const installedAt = await readInstallationManagers(
+				join(root, "app/package.json"),
+			);
+			expect(
+				installedAt(
+					join(
+						root,
+						"node_modules/app-store/leaf@1.0.0/node_modules/leaf",
+					),
+				),
+			).toEqual({
+				directory: join(root, "app/node_modules"),
+				manager: "pnpm",
+			});
+			expect(
+				installedAt(join(root, "node_modules/other")),
+			).toEqual({
+				directory: join(root, "node_modules"),
+				manager: "npm",
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 
 	it("does not take a copy whose file links outside it as its local tarball's", async () => {
 		const root = await realpath(
@@ -2751,7 +2931,12 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
-	it.each(["installed", "other", "subdirectory"] as const)(
+	it.each([
+		"installed",
+		"unflagged",
+		"other",
+		"subdirectory",
+	] as const)(
 		"follows pnpm's record of a lock-only owner's Git child (%s commit)",
 		async (requested) => {
 			const root = await realpath(
@@ -2808,7 +2993,10 @@ describe("runtime dependency regressions", () => {
 						packages: {
 							[key]: {
 								resolution: {
-									gitHosted: true,
+									// An older lockfile row lacks the flag pnpm backfills.
+									...(requested === "unflagged"
+										? {}
+										: { gitHosted: true }),
 									tarball: key.slice("leaf@".length),
 									// pnpm can install a repository subdirectory.
 									...(requested === "subdirectory"
@@ -2851,7 +3039,10 @@ describe("runtime dependency regressions", () => {
 					new Set(["top"]),
 					registryStub(),
 				);
-				if (requested === "installed")
+				if (
+					requested === "installed" ||
+					requested === "unflagged"
+				)
 					expect(
 						(await planning).find(({ name }) => name === "leaf"),
 					).toMatchObject({ version: "1.0.0" });
@@ -5802,6 +5993,54 @@ describe("runtime dependency regressions", () => {
 			}
 		},
 	);
+
+	it("moves past a condition object whose matching target Node rejects", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-imports-invalid-condition-"),
+			),
+		);
+		try {
+			for (const name of ["dep-a", "dep-b"]) {
+				await writeManifests(root, {
+					[`node_modules/${name}`]: {
+						name,
+						version: "1.0.0",
+						exports: "./index.mjs",
+					},
+				});
+				await writeFile(
+					join(root, "node_modules", name, "index.mjs"),
+					"export default 1;",
+				);
+			}
+			const output = join(root, "server");
+			await mkdir(output);
+			// Node 22.12 rejects the numeric node target and loads dep-b.
+			const trace = await traceRuntimeDependencies(
+				[
+					{
+						path: "package.json",
+						contents: JSON.stringify({
+							type: "module",
+							imports: {
+								"#entry": [
+									{ node: 42, default: "dep-a" },
+									"dep-b",
+								],
+							},
+						}),
+					},
+					{ path: "index.mjs", contents: "import '#entry';" },
+				],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.packages.has("dep-b")).toBe(true);
+			expect(trace.packages.has("dep-a")).toBe(false);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 
 	it("keeps a literal * in an exact imports-map key's package target", async () => {
 		const root = await realpath(

@@ -417,7 +417,9 @@ function selectImport(
       }
       return blocked ? null : undefined;
     }
-    if (value && typeof value === "object")
+    // Node rejects any other primitive target the same way.
+    if (typeof value !== "object") return null;
+    if (value)
       for (const [condition, entry] of Object.entries(value))
         if (conditions.has(condition)) {
           const selected = pick(entry);

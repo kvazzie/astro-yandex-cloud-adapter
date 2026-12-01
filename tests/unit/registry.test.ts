@@ -433,8 +433,8 @@ describe("install registry metadata", () => {
 		).rejects.toThrow('"child@>=0.0.0"');
 	});
 
-	it.each(["", "*"])(
-		"selects the configured tag for the empty requirement %j like *",
+	it.each(["", "*", " * "])(
+		"selects the configured tag for the requirement %j like *",
 		async (requirement) => {
 			// The configured tag is below the highest candidate.
 			const tags = { latest: "1.0.0" };
@@ -602,9 +602,9 @@ describe("install registry metadata", () => {
 
 	it.each([
 		{ moves: 1, version: "1.2.0" },
-		{ moves: 3, version: "1.2.0" },
+		{ moves: 3, version: undefined },
 	])(
-		"keeps npm's version when another tag that shared it moves (moves=$moves)",
+		"reads again when tags that shared npm's version diverge (moves=$moves)",
 		async ({ moves, version }) => {
 			let wildcardReads = 0;
 			command.mockImplementation(
@@ -647,9 +647,16 @@ describe("install registry metadata", () => {
 					});
 				},
 			);
-			await expect(
-				npmRegistry.resolve("child", "*"),
-			).resolves.toMatchObject({ version });
+			// npm does not report which of the shared tags is configured.
+			const resolved = npmRegistry.resolve("child", "*");
+			if (version)
+				await expect(resolved).resolves.toMatchObject({
+					version,
+				});
+			else
+				await expect(resolved).rejects.toThrow(
+					/registry changed/,
+				);
 		},
 	);
 
@@ -990,6 +997,22 @@ describe("install registry metadata", () => {
 		expect(
 			await npmRegistry.resolve("child", "*"),
 		).toMatchObject({ version: "2.0.0-beta.1" });
+	});
+
+	it("selects a prerelease configured tag for a padded wildcard", async () => {
+		const tags = { latest: "2.0.0-beta.1" };
+		const stable = [{ version: "1.0.0", "dist-tags": tags }];
+		views({
+			"*": { version: "2.0.0-beta.1", "dist-tags": tags },
+			">=0.0.0": stable,
+			">=0.0.0-0 || 2.0.0-beta.1": [
+				...stable,
+				{ version: "2.0.0-beta.1", "dist-tags": tags },
+			],
+		});
+		await expect(
+			npmRegistry.resolve("child", " * "),
+		).resolves.toMatchObject({ version: "2.0.0-beta.1" });
 	});
 
 	it("rejects a wildcard when the prerelease tag moved between reads", async () => {

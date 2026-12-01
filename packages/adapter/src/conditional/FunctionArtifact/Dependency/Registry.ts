@@ -304,8 +304,9 @@ async function fetchRegistryMetadata(
 	requirement: string,
 	appRoot?: URL,
 ): Promise<RegistryVersionMetadata> {
-	// npm-pick-manifest selects an empty range like "*".
-	if (requirement.trim() === "") requirement = "*";
+	// npm-package-arg trims a requirement, and npm-pick-manifest selects an
+	// empty one like "*".
+	requirement = requirement.trim() || "*";
 	// npm-package-arg reads a loose version such as =1.2.3 or v1.2.3 as an
 	// exact version, which npm-pick-manifest takes without any tag.
 	const exact = semver.valid(requirement, { loose: true });
@@ -426,11 +427,12 @@ async function selectOnce(
 		];
 		if (!configured || configured.names.length === 0 || !tags)
 			return configured?.version;
-		// Both tag reads agree. npm names only the version, not which of its
-		// tags it took, so the snapshot is stale only when none still names it.
+		// Both tag reads agree. npm names only the version, not which of the
+		// tags that shared it is configured, so each must still name it in the
+		// snapshot; a tag that moved in between makes the reads run again.
 		if (
-			!configured.names.some(
-				(name) => tags[name] === configured.version,
+			configured.names.some(
+				(name) => tags[name] !== configured.version,
 			)
 		)
 			throw changed();
