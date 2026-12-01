@@ -619,6 +619,8 @@ async function hasDirectoryIndex(
 
 interface BindingProvenance {
 	local: boolean;
+	/** A package manager recorded this copy as registry code. */
+	registry?: true;
 	rootRequirements: Record<string, string>;
 }
 
@@ -639,7 +641,7 @@ export async function readInstalledProvenance(
 		name: string,
 		requirement: string,
 		directory: string,
-		manifest: PackageJson,
+		installedDirectory: string,
 	) => Promise<boolean>,
 ): Promise<ReadonlyMap<string, BindingProvenance>> {
 	const applicationDirectory = fileURLToPath(applicationRoot);
@@ -781,21 +783,27 @@ export async function readInstalledProvenance(
 							name,
 							requirement,
 							directory,
-							installed.manifest,
+							installed.directory,
 						))
 					)
 						presentLocal.add(selected);
-				} else if (local) provenance.local = true;
+				}
+				// A recorded registry copy is not a declared local package, even
+				// in the declaring package's own slot.
+				if (origin === "registry") provenance.registry = true;
+				else if (local && owned) provenance.local = true;
 				// A package manager's record of a local copy outranks a registry
 				// edge, even one in its own slot: Node loads the local contents.
-				else if (origin === "local") provenance.local = true;
+				else if (!local && origin === "local")
+					provenance.local = true;
 				else if (
-					owned ||
-					(typeof installed.manifest.version === "string" &&
-						satisfiesRequirement(name, requirement, {
-							name: installed.manifest.name,
-							version: installed.manifest.version,
-						}))
+					!local &&
+					(owned ||
+						(typeof installed.manifest.version === "string" &&
+							satisfiesRequirement(name, requirement, {
+								name: installed.manifest.name,
+								version: installed.manifest.version,
+							})))
 				)
 					registryOwned.add(selected);
 				if (root)
@@ -867,7 +875,9 @@ export async function inspectInstalledSource(
 	// Registry-managed virtual stores still end in node_modules/name (or @scope/name).
 	const local =
 		basename(container) !== "node_modules" ||
-		(typeof effectiveRequirement === "string" &&
+		// A local declaration does not make a recorded registry copy local.
+		(binding?.registry !== true &&
+			typeof effectiveRequirement === "string" &&
 			parseRuntimeRequirement(name, effectiveRequirement)
 				.local) ||
 		binding?.local === true;

@@ -416,24 +416,34 @@ async function selectOnce(
 		if (values.size !== 1) throw changed();
 		return [...values][0];
 	};
+	// npm's configured tag, read again after the candidates: a tag that moved,
+	// appeared or disappeared in between makes the reads incoherent.
+	const unchanged = async (
+		configured: ConfiguredTag | undefined,
+	) => {
+		if (
+			(await configuredTag(packageName, appRoot))?.version !==
+			configured?.version
+		)
+			throw changed();
+	};
 	if (requirement !== "*") {
-		const versions = await read(requirement);
 		// An explicit tag names its version; npm's configured tag plays no part.
 		if (isRegistryTag(requirement))
 			return npmSelection(
 				packageName,
 				requirement,
-				versions,
+				await read(requirement),
 				undefined,
 			);
+		const configured = await configuredTag(packageName, appRoot);
+		const versions = await read(requirement);
+		await unchanged(configured);
 		return npmSelection(
 			packageName,
 			requirement,
 			versions,
-			inSnapshot(
-				await configuredTag(packageName, appRoot),
-				versions,
-			),
+			inSnapshot(configured, versions),
 		);
 	}
 	// npm view name@* reads the configured tag's version. When that read
@@ -475,6 +485,7 @@ async function selectOnce(
 			return head;
 		throw cause;
 	}
+	await unchanged(configured);
 	const tagged = inSnapshot(configured, stable);
 	if (
 		tagged !== undefined &&

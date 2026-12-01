@@ -516,6 +516,14 @@ describe("install registry metadata", () => {
 			let wildcardReads = 0;
 			command.mockImplementation(
 				(_file: string, args: string[]) => {
+					// npm's configured tag, read again after the candidates.
+					if (tagRead(args))
+						return Promise.resolve({
+							stdout: JSON.stringify({
+								version: "1.2.0",
+								"dist-tags": { latest: "1.2.0", next: "1.3.0" },
+							}),
+						});
 					// latest and next shared 1.2.0 until next moved; a still-changing
 					// registry keeps showing the shared state first.
 					if (args.includes("child@*"))
@@ -649,6 +657,11 @@ describe("install registry metadata", () => {
 		).toMatchObject({
 			version: "1.1.0",
 		});
+		expect(
+			command.mock.calls.some(([, args]) =>
+				tagRead(args as string[]),
+			),
+		).toBe(false);
 	});
 
 	it("resolves an explicit tag request from the registry's own tags", async () => {
@@ -661,6 +674,53 @@ describe("install registry metadata", () => {
 			await npmRegistry.resolve("child", "beta"),
 		).toMatchObject({
 			version: "1.1.0",
+		});
+	});
+
+	it("reads again when npm's configured tag appears between the reads", async () => {
+		let tagReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				// beta did not exist at the first tag read; then beta and 2.0.0 appeared.
+				if (tagRead(args))
+					return ++tagReads === 1
+						? Promise.reject(
+								Object.assign(
+									new Error("Command failed: npm view"),
+									{
+										stdout: JSON.stringify({
+											error: { code: "E404" },
+										}),
+									},
+								),
+							)
+						: Promise.resolve({
+								stdout: JSON.stringify({
+									version: "1.0.0",
+									"dist-tags": { beta: "1.0.0" },
+								}),
+							});
+				const tags = { beta: "1.0.0" };
+				const rows = ["1.0.0", "2.0.0"].map((entry) => ({
+					version: entry,
+					"dist-tags": tags,
+				}));
+				const specifier = args[args.indexOf("--") + 1];
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						specifier === "child@>=1"
+							? rows
+							: rows.find(
+									(row) => `child@${row.version}` === specifier,
+								),
+					),
+				});
+			},
+		);
+		expect(
+			await npmRegistry.resolve("child", ">=1"),
+		).toMatchObject({
+			version: "1.0.0",
 		});
 	});
 

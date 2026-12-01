@@ -1029,7 +1029,13 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
-	it.each(["matching", "different", "empty", "absent"] as const)(
+	it.each([
+		"matching",
+		"different",
+		"other contents",
+		"empty",
+		"absent",
+	] as const)(
 		"delivers an unrecorded hoisted copy only from a matching local source (%s)",
 		async (source) => {
 			const root = await realpath(
@@ -1067,6 +1073,17 @@ describe("runtime dependency regressions", () => {
 						version: source === "different" ? "1.1.0" : "1.0.0",
 					},
 				});
+				// The fork and the installed registry copy differ only in their code.
+				await writeFile(
+					join(root, "node_modules/leaf/index.js"),
+					"module.exports = 'registry';",
+				);
+				await writeFile(
+					join(root, "fork/index.js"),
+					source === "other contents"
+						? "module.exports = 'fork';"
+						: "module.exports = 'registry';",
+				);
 				// No npm or pnpm install record describes node_modules/leaf.
 				const tarball = join(
 					root,
@@ -1474,7 +1491,12 @@ describe("runtime dependency regressions", () => {
 					version: "1.0.0",
 					dependencies: { ms: "^2.1.0" },
 				},
-				"node_modules/ms": { name: "ms", version: "2.1.3" },
+				// npm's hidden lockfile does not record libc.
+				"node_modules/ms": {
+					name: "ms",
+					version: "2.1.3",
+					libc: ["musl"],
+				},
 			});
 			await writeFile(
 				join(root, "package-lock.json"),
@@ -1515,6 +1537,7 @@ describe("runtime dependency regressions", () => {
 			expect(ms).toMatchObject({
 				resolved: "https://mirror.example.test/ms-2.1.3.tgz",
 				integrity: "sha512-mirror",
+				libc: ["musl"],
 			});
 		} finally {
 			await rm(root, { recursive: true, force: true });
@@ -1748,6 +1771,104 @@ describe("runtime dependency regressions", () => {
 			Buffer.concat([header, body, Buffer.alloc(1024)]),
 		);
 		expect(readPackedManifest(archive)).toBeUndefined();
+	});
+
+	it("keeps a workspace app's recorded registry copy when its optional file dependency is missing", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-app-missing-optional-file-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": {
+					name: "root",
+					private: true,
+					workspaces: ["packages/*"],
+				},
+				// The app's own optional fork was not installed.
+				"packages/site": {
+					name: "site",
+					version: "1.0.0",
+					optionalDependencies: {
+						leaf: "file:./vendor/leaf.tgz",
+					},
+				},
+				"node_modules/leaf": { name: "leaf", version: "1.0.0" },
+			});
+			await writeFile(
+				join(root, "node_modules/.package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					requires: true,
+					packages: {
+						"node_modules/leaf": {
+							version: "1.0.0",
+							resolved:
+								"https://registry.example.test/leaf-1.0.0.tgz",
+						},
+					},
+				}),
+			);
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/packages/site/`),
+				new Set(["leaf"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "leaf"),
+			).toMatchObject({
+				resolved: "https://registry.example.test/leaf-1.0.0.tgz",
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("ignores a leftover npm hidden lockfile beside a pnpm installation", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-pnpm-leftover-hidden-lock-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": {
+					name: "app",
+					version: "1.0.0",
+					dependencies: { ms: "^2.1.0" },
+				},
+				"node_modules/ms": { name: "ms", version: "2.1.3" },
+			});
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				"layoutVersion: 5\n",
+			);
+			// Left over from an earlier npm install of a local fork.
+			await writeFile(
+				join(root, "node_modules/.package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					requires: true,
+					packages: {
+						"node_modules/ms": {
+							version: "2.1.3",
+							resolved: "file:fork.tgz",
+						},
+					},
+				}),
+			);
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/`),
+				new Set(["ms"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "ms")?.localDirectory,
+			).toBeUndefined();
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
 	});
 
 	it("does not attribute a hoisted registry package to an omitted optional local fork", async () => {
@@ -3774,6 +3895,141 @@ describe("runtime dependency regressions", () => {
 				pathToFileURL(`${root}/server/`),
 			);
 			expect(trace.packages).toEqual(new Set(["b"]));
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("resolves an imports-map target from the declaring package, not a nested copy", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-imports-declaring-scope-"),
+			),
+		);
+		try {
+			const a = join(root, "node_modules/a");
+			await writeManifests(root, {
+				"node_modules/a": {
+					name: "a",
+					version: "1.0.0",
+					exports: "./sub/entry.mjs",
+					imports: { "#dep": "dep" },
+				},
+				"node_modules/a/node_modules/dep": {
+					name: "dep",
+					version: "1.0.0",
+					main: "index.js",
+				},
+				// A copy beside the importing file that Node's imports map ignores.
+				"node_modules/a/sub/node_modules/dep": {
+					name: "dep",
+					version: "2.0.0",
+					main: "index.js",
+				},
+			});
+			await writeFile(
+				join(a, "sub/entry.mjs"),
+				"import '#dep';",
+			);
+			for (const copy of [
+				"node_modules/dep",
+				"sub/node_modules/dep",
+			])
+				await writeFile(
+					join(a, copy, "index.js"),
+					"module.exports = 1;",
+				);
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[{ path: "index.mjs", contents: "import 'a';" }],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.files).toContain(
+				join(a, "node_modules/dep/index.js"),
+			);
+			expect(trace.files).not.toContain(
+				join(a, "sub/node_modules/dep/index.js"),
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps dollar signs in an imports-map wildcard capture", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-imports-dollar-capture-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"node_modules/dep": { name: "dep", version: "1.0.0" },
+			});
+			await writeFile(
+				join(root, "node_modules/dep/a$$b.js"),
+				"module.exports = 1;",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[
+					{
+						path: "package.json",
+						contents: JSON.stringify({
+							imports: { "#dep/*": "dep/*" },
+						}),
+					},
+					{
+						path: "index.mjs",
+						contents: "import '#dep/a$$b.js';",
+					},
+				],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.files).toContain(
+				join(root, "node_modules/dep/a$$b.js"),
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not record a package behind a null imports-map condition", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-imports-null-condition-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"node_modules/dep": { name: "dep", version: "1.0.0" },
+			});
+			await writeFile(
+				join(root, "node_modules/dep/feature.js"),
+				"module.exports = 1;",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			// Node stops at "node": null and never reaches default.
+			const trace = await traceRuntimeDependencies(
+				[
+					{
+						path: "package.json",
+						contents: JSON.stringify({
+							imports: {
+								"#dep/*": { node: null, default: "dep/*" },
+							},
+						}),
+					},
+					{
+						path: "index.mjs",
+						contents: "import '#dep/feature.js';",
+					},
+				],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.packages.has("dep")).toBe(false);
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}

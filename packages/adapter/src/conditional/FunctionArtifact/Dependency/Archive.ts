@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
-import { isAbsolute, posix, relative, sep } from "node:path";
-import { realpath } from "node:fs/promises";
+import {
+	isAbsolute,
+	join,
+	posix,
+	relative,
+	sep,
+} from "node:path";
+import { readFile, realpath } from "node:fs/promises";
 import { gunzipSync } from "node:zlib";
 
 import pack from "libnpmpack";
@@ -90,6 +96,37 @@ function packedFiles(bytes: Buffer): Map<string, Buffer> {
 			files.set(name.slice("package/".length), contents);
 	}
 	throw new Error("Invalid npm tarball end marker.");
+}
+
+/**
+ * Whether an installed folder holds exactly the files of an npm archive,
+ * byte for byte: evidence that the archive supplied it.
+ */
+export async function installedFromArchive(
+	bytes: Buffer,
+	directory: string,
+): Promise<boolean> {
+	let files: Map<string, Buffer>;
+	try {
+		files = packedFiles(bytes);
+	} catch {
+		return false;
+	}
+	if (!files.has("package.json")) return false;
+	for (const [path, contents] of files) {
+		const installed = await readFile(
+			join(directory, path),
+		).catch(() => undefined);
+		if (!installed?.equals(contents)) return false;
+	}
+	return true;
+}
+
+/** Packs a local folder as npm does when it installs a copy of it. */
+export function packLocalDirectory(
+	directory: string,
+): Promise<Buffer> {
+	return pack(directory, { ignoreScripts: true });
 }
 
 /** Reads the package.json of an npm tarball without extracting it. */

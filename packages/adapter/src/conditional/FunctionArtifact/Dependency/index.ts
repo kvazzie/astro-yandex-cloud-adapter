@@ -16,7 +16,8 @@ import npa from "npm-package-arg";
 import semver from "semver";
 import {
 	externalBundledPeers,
-	readPackedManifest,
+	installedFromArchive,
+	packLocalDirectory,
 } from "./Archive.ts";
 import {
 	readInstalledSource,
@@ -99,7 +100,16 @@ export async function resolvePinnedRuntimeDependencies(
 		await readInstallationManagers(appManifestPath);
 	const installationManager = (location: string) =>
 		installedAt(location)?.manager;
-	const npmOrigin = createNpmOriginReader();
+	// npm's hidden lockfile describes only npm installations; a leftover one
+	// beside a pnpm slot says nothing about it.
+	const readNpmOrigin = createNpmOriginReader();
+	const npmOrigin: typeof readNpmOrigin = (
+		location,
+		manifest,
+	) =>
+		installationManager(location) === "pnpm"
+			? Promise.resolve(undefined)
+			: readNpmOrigin(location, manifest);
 	// npm resolves an archive-installed package's relative requests beside the
 	// archive, and a directory-installed package's requests from its folder.
 	const installedRequestBase = async (
@@ -261,7 +271,7 @@ export async function resolvePinnedRuntimeDependencies(
 		name: string,
 		requirement: string,
 		directory: string,
-		manifest: PackageJson,
+		installedDirectory: string,
 	): Promise<boolean> => {
 		const request = localRequestPath(
 			name,
@@ -270,7 +280,11 @@ export async function resolvePinnedRuntimeDependencies(
 		);
 		return (
 			request !== undefined &&
-			(await sourceMatches(request.path, request.type, manifest))
+			(await sourceMatches(
+				request.path,
+				request.type,
+				installedDirectory,
+			))
 		);
 	};
 	const provenance = await readInstalledProvenance(
@@ -320,6 +334,37 @@ export async function resolvePinnedRuntimeDependencies(
 		if (!includeLocal && (compatible?.(installed) ?? true))
 			throw localRuntimeSourceRequired(name);
 		return { ...installed, local: true };
+	};
+	// npm's fresh hidden lockfile decides a lock-only owner's child before an
+	// older package-lock.json row does.
+	const ownsCurrentLocalChild = async (
+		specBase: string | undefined,
+		name: string,
+		spec: string,
+		installed: InstalledSource,
+	): Promise<boolean> => {
+		const request = specBase
+			? localRequestPath(name, spec, specBase)
+			: undefined;
+		const current =
+			request &&
+			(await npmOrigin(installed.location, installed.manifest));
+		if (request && current)
+			return (
+				current.resolved.startsWith("file:") &&
+				localRequestPath(
+					name,
+					current.resolved,
+					current.directory,
+				)?.path === request.path
+			);
+		return ownsLockOnlyLocalChild(
+			lock,
+			specBase,
+			name,
+			spec,
+			installed,
+		);
 	};
 	const lockedInstallation = async (
 		locked: LockedSelection,
@@ -505,6 +550,11 @@ export async function resolvePinnedRuntimeDependencies(
 							));
 				const metadata = {
 					...selected,
+					// npm's hidden lockfile omits libc; the installed manifest keeps it.
+					...(selected.libc === undefined &&
+					local?.libc !== undefined
+						? { libc: local.libc as string[] }
+						: {}),
 					bin: normalizePackageBin(
 						source.registryName ?? packageName,
 						local?.bin === undefined ? selected.bin : local.bin,
@@ -729,8 +779,7 @@ export async function resolvePinnedRuntimeDependencies(
 						if (
 							!source.directory &&
 							selected &&
-							!(await ownsLockOnlyLocalChild(
-								lock,
+							!(await ownsCurrentLocalChild(
 								specBase,
 								name,
 								edgeSpec,
@@ -1440,25 +1489,23 @@ function localRequestPath(
 	return undefined;
 }
 
-/** Whether a local tarball or folder's package.json names a package and version. */
+/**
+ * Whether a local tarball or folder supplied an installed copy: the copy
+ * holds exactly the files npm packs from it. Name and version alone cannot
+ * tell a fork from the registry package it forks.
+ */
 async function sourceMatches(
 	path: string,
 	type: "file" | "directory",
-	manifest: PackageJson,
+	installedDirectory: string,
 ): Promise<boolean> {
-	const source =
+	const bytes =
 		type === "directory"
-			? await readJsonFile<PackageJson>(
-					join(path, "package.json"),
-				)
-			: await readFile(path).then(
-					readPackedManifest,
-					() => undefined,
-				);
+			? await packLocalDirectory(path).catch(() => undefined)
+			: await readFile(path).catch(() => undefined);
 	return (
-		source !== undefined &&
-		source.name === manifest.name &&
-		source.version === manifest.version
+		bytes !== undefined &&
+		(await installedFromArchive(bytes, installedDirectory))
 	);
 }
 
@@ -1655,7 +1702,7 @@ async function matchesOptionalLocalRequest(
 		(await sourceMatches(
 			request.path,
 			request.type,
-			installed.manifest,
+			installed.directory,
 		))
 	);
 }

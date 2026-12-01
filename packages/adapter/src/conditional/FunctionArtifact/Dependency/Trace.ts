@@ -196,28 +196,25 @@ export async function traceRuntimeDependencies(
         !cjsResolve && /^\.{0,2}\//.test(specifier) && /[?#]/.test(specifier)
           ? fileURLToPath(new URL(specifier, pathToFileURL(parent)))
           : specifier;
+      // Node resolves an external imports-map target from the declaring
+      // package, not from the importing file; nft may not follow it at all.
+      const scoped =
+        mapped && selection
+          ? await resolve(
+              selection.target,
+              join(selection.scope, "package.json"),
+              job,
+              cjsResolve,
+            ).catch(() => undefined)
+          : undefined;
       try {
-        resolved = await resolve(lookup, parent, job, cjsResolve);
+        resolved = scoped ?? (await resolve(lookup, parent, job, cjsResolve));
       } catch (cause) {
-        // nft does not follow every external imports-map target, such as one
-        // behind a wildcard key; Node resolves it from the declaring package.
-        const fallback =
-          mapped && selection
-            ? await resolve(
-                selection.target,
-                join(selection.scope, "package.json"),
-                job,
-                cjsResolve,
-              ).catch(() => undefined)
-            : undefined;
-        if (fallback === undefined) {
-          // An import nft cannot resolve still names a package the artifact needs.
-          if (record && name) imports.push({ name, parent });
-          else if (mapped && inServer(parent))
-            imports.push({ name: mapped, parent });
-          throw cause;
-        }
-        resolved = fallback;
+        // An import nft cannot resolve still names a package the artifact needs.
+        if (record && name) imports.push({ name, parent });
+        else if (mapped && inServer(parent))
+          imports.push({ name: mapped, parent });
+        throw cause;
       }
       // Only a self-reference of the emitted package, which keeps its name and exports,
       // names no dependency; a linked external package can also resolve inside.
@@ -373,12 +370,16 @@ function selectImport(
       match = specifier.slice(star, specifier.length - suffix.length);
     }
   }
-  const pick = (value: unknown): string | undefined => {
-    if (typeof value === "string") return value.replaceAll("*", match);
+  // null blocks a target: a matching condition stops Node's selection, while
+  // an array moves on to its next entry.
+  const pick = (value: unknown): string | null | undefined => {
+    if (value === null) return null;
+    // Node inserts the capture literally, "$" included.
+    if (typeof value === "string") return value.replaceAll("*", () => match);
     if (Array.isArray(value)) {
       for (const entry of value) {
         const selected = pick(entry);
-        if (selected !== undefined) return selected;
+        if (typeof selected === "string") return selected;
       }
       return undefined;
     }
@@ -390,7 +391,7 @@ function selectImport(
         }
     return undefined;
   };
-  return key === undefined ? undefined : pick(map[key]);
+  return key === undefined ? undefined : (pick(map[key]) ?? undefined);
 }
 
 /**
