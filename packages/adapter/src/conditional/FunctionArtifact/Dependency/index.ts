@@ -9,7 +9,7 @@ import {
 	sep,
 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { readFile, realpath } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 
 import type { PackageJson } from "pkg-types";
 import npa from "npm-package-arg";
@@ -444,14 +444,14 @@ export async function resolvePinnedRuntimeDependencies(
 			installed,
 		);
 	};
-	// npm's current record of an installed owner's local child must name the
-	// requested source; without a record, the installed lookup decides.
-	const contradictsCurrentRecord = async (
+	// What npm's current record, or the existing requested source, says about
+	// an installed owner's local child: it agrees, contradicts, or says nothing.
+	const localChildEvidence = async (
 		specBase: string | undefined,
 		name: string,
 		spec: string,
 		installed: InstalledSource,
-	): Promise<boolean> => {
+	): Promise<"agrees" | "contradicts" | "none"> => {
 		const request = specBase
 			? localRequestPath(name, spec, specBase)
 			: undefined;
@@ -462,32 +462,32 @@ export async function resolvePinnedRuntimeDependencies(
 				installed.location,
 				installed.manifest,
 			);
-			return (
-				recordedGit !== undefined &&
-				!satisfiesGitRequest(
-					git,
-					recordedGit.resolved,
-					installed.version,
-				)
-			);
+			if (recordedGit === undefined) return "none";
+			return satisfiesGitRequest(
+				git,
+				recordedGit.resolved,
+				installed.version,
+			)
+				? "agrees"
+				: "contradicts";
 		}
 		const current =
 			request &&
 			(await npmOrigin(installed.location, installed.manifest));
-		if (!request) return false;
+		if (!request) return "none";
 		// Without a current record, an existing requested archive or folder
 		// must have supplied the copy: by link, or by its packed contents.
 		if (!current) {
 			const source = await existingRealPath(request.path);
-			return (
-				source !== undefined &&
-				source !== installed.directory &&
-				!(await sourceMatches(
+			if (source === undefined) return "none";
+			return source === installed.directory ||
+				(await sourceMatches(
 					request.path,
 					request.type,
 					installed.directory,
 				))
-			);
+				? "agrees"
+				: "contradicts";
 		}
 		const recorded =
 			current.entry.link === true
@@ -499,13 +499,13 @@ export async function resolvePinnedRuntimeDependencies(
 							current.directory,
 						)?.path
 					: undefined;
-		return (
-			recorded === undefined ||
-			(recorded !== request.path &&
-				((await existingRealPath(recorded)) ?? recorded) !==
+		return recorded !== undefined &&
+			(recorded === request.path ||
+				((await existingRealPath(recorded)) ?? recorded) ===
 					((await existingRealPath(request.path)) ??
 						request.path))
-		);
+			? "agrees"
+			: "contradicts";
 	};
 	const lockedInstallation = async (
 		locked: LockedSelection,
@@ -981,21 +981,25 @@ export async function resolvePinnedRuntimeDependencies(
 						if (
 							selected &&
 							pnpmBinding === undefined &&
-							!(await someBase(specBases, async (specBase) =>
-								source.directory
-									? !(await contradictsCurrentRecord(
-											specBase,
-											name,
-											edgeSpec,
-											selected,
-										))
-									: ownsCurrentLocalChild(
+							(source.directory
+								? await contradictedForEveryBase(
+										specBases,
+										(specBase) =>
+											localChildEvidence(
+												specBase,
+												name,
+												edgeSpec,
+												selected,
+											),
+									)
+								: !(await someBase(specBases, (specBase) =>
+										ownsCurrentLocalChild(
 											specBase,
 											name,
 											edgeSpec,
 											selected,
 										),
-							))
+									)))
 						)
 							throw unresolved(name, packageName, range, peer);
 						installed = selected;
@@ -1705,6 +1709,26 @@ function localRequestPath(
  * holds every file npm packs from it, byte for byte. Name and version alone
  * cannot tell a fork from the registry package it forks.
  */
+/**
+ * Whether the evidence rejects every candidate request base: any agreeing
+ * base accepts, and a base without evidence decides only when no other base
+ * has any.
+ */
+async function contradictedForEveryBase(
+	bases: readonly (string | undefined)[],
+	evidence: (
+		base: string | undefined,
+	) => Promise<"agrees" | "contradicts" | "none">,
+): Promise<boolean> {
+	let contradicted = false;
+	for (const base of bases) {
+		const found = await evidence(base);
+		if (found === "agrees") return false;
+		if (found === "contradicts") contradicted = true;
+	}
+	return contradicted;
+}
+
 /** Whether any candidate request base satisfies the check, in order. */
 async function someBase(
 	bases: readonly (string | undefined)[],
@@ -1729,6 +1753,15 @@ async function sourceMatches(
 			return undefined;
 		throw cause;
 	};
+	// A pipe at the archive's path would block the read; it is no archive.
+	if (
+		type === "file" &&
+		!(await stat(path).then(
+			(entry) => entry.isFile(),
+			(cause: unknown) => absent(cause) ?? true,
+		))
+	)
+		return false;
 	const bytes =
 		type === "directory"
 			? await packLocalDirectory(path).catch(absent)

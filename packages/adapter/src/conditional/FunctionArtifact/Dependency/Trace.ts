@@ -197,8 +197,9 @@ export async function traceRuntimeDependencies(
       let resolved: Awaited<ReturnType<typeof resolve>>;
       // Node resolves a relative ES module specifier as a URL, so its query and
       // fragment name the module instance, not the file; nft reads them as path.
+      // Its percent-encoded characters are decoded the same way.
       const lookup =
-        !cjsResolve && /^\.{0,2}\//.test(specifier) && /[?#]/.test(specifier)
+        !cjsResolve && /^\.{0,2}\//.test(specifier) && /[?#%]/.test(specifier)
           ? fileURLToPath(new URL(specifier, pathToFileURL(parent)))
           : specifier;
       // Node resolves an external imports-map target from the declaring
@@ -235,6 +236,15 @@ export async function traceRuntimeDependencies(
         !(name === emittedName && [resolved].flat().every(inServer))
       )
         imports.push({ name, parent });
+      // An imports map naming a package needs that package's binding, even
+      // when its installed folder links into the server output.
+      if (
+        mapped &&
+        inServer(parent) &&
+        [resolved].flat().every(inServer) &&
+        mapped !== emittedName
+      )
+        imports.push({ name: mapped, parent });
       // Publish the parent's edge set before any await, so sibling resolutions
       // of the same parent add to it instead of replacing it.
       let targets = moduleEdges.get(parent);

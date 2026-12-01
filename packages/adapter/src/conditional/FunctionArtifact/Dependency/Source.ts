@@ -220,9 +220,10 @@ export async function readInstallationManagers(
 					continue;
 				inherited.set(modules, manager);
 				if (manager === "pnpm") {
-					const { virtualStoreDir } = (parseYaml(
-						await readFile(join(modules, marker), "utf8"),
-					) ?? {}) as { virtualStoreDir?: unknown };
+					// Unreadable metadata names no store; it still marks pnpm.
+					const { virtualStoreDir } = ((await readModulesYaml(
+						modules,
+					)) ?? {}) as { virtualStoreDir?: unknown };
 					const store =
 						typeof virtualStoreDir === "string"
 							? resolve(modules, virtualStoreDir)
@@ -478,13 +479,38 @@ export function createNpmOriginReader() {
 	};
 }
 
+/**
+ * pnpm's .modules.yaml metadata. A file pnpm did not finish writing, or one
+ * edited by hand, describes nothing, as when it is absent.
+ */
+async function readModulesYaml(
+	modules: string,
+): Promise<unknown> {
+	let text: string;
+	try {
+		text = await readFile(
+			join(modules, ".modules.yaml"),
+			"utf8",
+		);
+	} catch (cause) {
+		if ((cause as NodeJS.ErrnoException).code === "ENOENT")
+			return undefined;
+		throw cause;
+	}
+	try {
+		return parseYaml(text);
+	} catch {
+		return undefined;
+	}
+}
+
 /** Maps pnpm's hoisted folders to the lockfile keys installed in them. */
 export async function readPnpmHoistedLocators(
 	modules: string,
 ): Promise<ReadonlyMap<string, string>> {
-	const metadata = parseYaml(
-		await readFile(join(modules, ".modules.yaml"), "utf8"),
-	) as { hoistedLocations?: Record<string, string[]> } | null;
+	const metadata = (await readModulesYaml(modules)) as {
+		hoistedLocations?: Record<string, string[]>;
+	} | null;
 	return new Map(
 		Object.entries(metadata?.hoistedLocations ?? {}).flatMap(
 			([key, locations]) =>
@@ -531,9 +557,7 @@ export function withoutPeers(key: string): string {
 
 /** Reads the installed pnpm tree's ownership evidence for optional local edges. */
 export async function readPnpmLocalBindings(modules: string) {
-	const metadata = parseYaml(
-		await readFile(join(modules, ".modules.yaml"), "utf8"),
-	) as {
+	const metadata = (await readModulesYaml(modules)) as {
 		nodeLinker?: string;
 		virtualStoreDir?: string;
 		virtualStoreDirMaxLength?: number | string;

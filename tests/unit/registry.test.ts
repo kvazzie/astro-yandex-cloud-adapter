@@ -825,13 +825,22 @@ describe("install registry metadata", () => {
 	});
 
 	it("reads again when npm's configured tag appears between the reads", async () => {
-		let tagReads = 0;
+		const calls: string[] = [];
+		let candidatesRead = false;
 		command.mockImplementation(
 			(_file: string, args: string[]) => {
-				// beta did not exist at the first tag read; then beta and 2.0.0 appeared.
+				const specifier = args[args.indexOf("--") + 1]!;
+				calls.push(tagRead(args) ? "tag" : specifier);
+				// beta and 2.0.0 appear once the first candidate read has run.
 				if (tagRead(args))
-					return ++tagReads === 1
-						? Promise.reject(
+					return candidatesRead
+						? Promise.resolve({
+								stdout: JSON.stringify({
+									version: "1.0.0",
+									"dist-tags": { beta: "1.0.0" },
+								}),
+							})
+						: Promise.reject(
 								Object.assign(
 									new Error("Command failed: npm view"),
 									{
@@ -840,19 +849,13 @@ describe("install registry metadata", () => {
 										}),
 									},
 								),
-							)
-						: Promise.resolve({
-								stdout: JSON.stringify({
-									version: "1.0.0",
-									"dist-tags": { beta: "1.0.0" },
-								}),
-							});
+							);
+				if (specifier === "child@>=1") candidatesRead = true;
 				const tags = { beta: "1.0.0" };
 				const rows = ["1.0.0", "2.0.0"].map((entry) => ({
 					version: entry,
 					"dist-tags": tags,
 				}));
-				const specifier = args[args.indexOf("--") + 1];
 				return Promise.resolve({
 					stdout: JSON.stringify(
 						specifier === "child@>=1"
@@ -869,8 +872,10 @@ describe("install registry metadata", () => {
 		).toMatchObject({
 			version: "1.0.0",
 		});
-		// beta is confirmed as configured by a read after the candidates.
-		expect(tagReads).toBeGreaterThanOrEqual(3);
+		// A configured-tag read after a candidate read found beta.
+		expect(
+			calls.slice(calls.indexOf("child@>=1")).includes("tag"),
+		).toBe(true);
 	});
 
 	it("keeps npm's configured tag when selecting *", async () => {

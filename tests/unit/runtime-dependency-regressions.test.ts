@@ -2043,7 +2043,11 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
-	it.each(["archive", "registry"] as const)(
+	it.each([
+		"archive",
+		"registry",
+		"registry beside a stale owner row",
+	] as const)(
 		"checks an installed owner's required archive child without npm's record (installed %s)",
 		async (installed) => {
 			const root = await realpath(
@@ -2072,12 +2076,28 @@ describe("runtime dependency regressions", () => {
 				);
 				await writeFile(
 					join(root, leaf, "index.js"),
-					`module.exports = '${installed}';`,
+					`module.exports = '${installed === "archive" ? "archive" : "registry"}';`,
 				);
 				await writeFile(
 					join(root, "node_modules/carrier/new.tgz"),
 					await packed(join(root, "source")),
 				);
+				// An older lock names a removed archive for carrier: its base has no
+				// evidence, and the existing new.tgz beside the copy still decides.
+				if (installed === "registry beside a stale owner row")
+					await writeFile(
+						join(root, "package-lock.json"),
+						JSON.stringify({
+							lockfileVersion: 3,
+							packages: {
+								"": { name: "app" },
+								"node_modules/carrier": {
+									version: "1.0.0",
+									resolved: "file:old/carrier-1.0.0.tgz",
+								},
+							},
+						}),
+					);
 				// No hidden lockfile records how leaf was installed.
 				const planning = resolveWithLocalSources(
 					pathToFileURL(`${root}/`),
@@ -2094,6 +2114,79 @@ describe("runtime dependency regressions", () => {
 			}
 		},
 	);
+
+	it("plans registry dependencies beside unreadable pnpm metadata", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-malformed-modules-yaml-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { ms: "2.1.3" } },
+				"node_modules/ms": { name: "ms", version: "2.1.3" },
+			});
+			// A truncated .modules.yaml still marks pnpm but names no store.
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				"nodeLinker: [isolated\n",
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["ms"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "ms"),
+			).toMatchObject({
+				resolved: "https://registry.example.test/ms-2.1.3.tgz",
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not read a pipe where package-lock.json names an archive", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-lock-archive-pipe-")),
+		);
+		try {
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { ms: "2.1.3" } },
+				"node_modules/ms": { name: "ms", version: "2.1.3" },
+			});
+			await mkdir(join(root, "fork"));
+			// A pipe with no writer at the archive's path.
+			await promisify(execFile)("mkfifo", [
+				join(root, "fork/ms-2.1.3.tgz"),
+			]);
+			await writeFile(
+				join(root, "package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"": { name: "app" },
+						"node_modules/ms": {
+							version: "2.1.3",
+							resolved: "file:fork/ms-2.1.3.tgz",
+						},
+					},
+				}),
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["ms"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "ms"),
+			).toMatchObject({
+				resolved: "https://registry.example.test/ms-2.1.3.tgz",
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	}, 10_000);
 
 	it("keeps a local tarball's origin after npm install --package-lock-only", async () => {
 		const root = await realpath(
@@ -6305,6 +6398,89 @@ describe("runtime dependency regressions", () => {
 			).rejects.toThrow(
 				/loads .*vendor\/b\/index\.mjs, but the artifact places its package/,
 			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("traces a percent-encoded relative import as Node decodes it", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-encoded-relative-")),
+		);
+		try {
+			const local = join(root, "node_modules/local");
+			await writeManifests(root, {
+				"node_modules/local": {
+					name: "local",
+					version: "1.0.0",
+					type: "module",
+					exports: "./index.mjs",
+				},
+			});
+			// Node 22.12 resolves the ES module specifier as a URL.
+			await writeFile(
+				join(local, "index.mjs"),
+				"import './config%20prod.mjs';",
+			);
+			await writeFile(
+				join(local, "config prod.mjs"),
+				"export default 1;",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[{ path: "index.mjs", contents: "import 'local';" }],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.files).toContain(
+				join(local, "config prod.mjs"),
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("names an imports-map package whose installed folder links into the server output", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-imports-linked-server-"),
+			),
+		);
+		try {
+			const output = join(root, "server");
+			const vendored = join(output, "vendor/runtime");
+			await writeManifests(root, {
+				"server/vendor/runtime": {
+					name: "runtime-link",
+					version: "1.0.0",
+					exports: "./index.mjs",
+				},
+			});
+			await writeFile(
+				join(vendored, "index.mjs"),
+				"export default 1;",
+			);
+			await mkdir(join(root, "node_modules"));
+			await symlink(
+				vendored,
+				join(root, "node_modules/runtime-link"),
+				"dir",
+			);
+			// Node resolves the mapped name as a package from node_modules.
+			const trace = await traceRuntimeDependencies(
+				[
+					{
+						path: "package.json",
+						contents: JSON.stringify({
+							type: "module",
+							imports: { "#runtime": "runtime-link" },
+						}),
+					},
+					{ path: "index.mjs", contents: "import '#runtime';" },
+				],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.packages.has("runtime-link")).toBe(true);
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}
