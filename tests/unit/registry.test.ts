@@ -71,7 +71,15 @@ function tagVersion(rows: unknown, tag: string) {
 	// npm 10.9 prints nothing for a package without a latest tag.
 	if (version === undefined && tag === "latest")
 		return Promise.resolve({ stdout: "", stderr: "" });
-	return version === undefined
+	// npm 10.9 reports a tag whose version has no manifest as E404.
+	const published = [rows]
+		.flat()
+		.some(
+			(row) =>
+				(row as { version?: string } | undefined)?.version ===
+				version,
+		);
+	return version === undefined || !published
 		? Promise.reject(
 				Object.assign(new Error("Command failed: npm view"), {
 					stdout: JSON.stringify({ error: { code: "E404" } }),
@@ -646,6 +654,39 @@ describe("install registry metadata", () => {
 		await expect(
 			npmRegistry.resolve("child", "^1.0.0"),
 		).resolves.toMatchObject({ version: "1.1.0" });
+	});
+
+	it("does not prefer a version no dist-tag names when npm config is unavailable", async () => {
+		// npm view read a range-like tag such as 1.2 and reported its single
+		// match; no dist-tag names 1.2.3.
+		const tags = { latest: "1.3.0" };
+		const rows = ["1.2.3", "1.3.0"].map((version) => ({
+			version,
+			"dist-tags": tags,
+		}));
+		command.mockImplementation(
+			(_file: string, args: string[]) =>
+				args[0] === "config"
+					? Promise.reject(
+							new Error("Command failed: npm config"),
+						)
+					: Promise.resolve({
+							stdout: JSON.stringify(
+								tagRead(args)
+									? { version: "1.2.3", "dist-tags": tags }
+									: args.includes("child@^1")
+										? rows
+										: rows.find((row) =>
+												args.includes(`child@${row.version}`),
+											),
+							),
+						}),
+		);
+		await expect(
+			npmRegistry.resolve("child", "^1"),
+		).resolves.toMatchObject({
+			version: "1.3.0",
+		});
 	});
 
 	it("prefers npm's configured tag inside a loose range like 01.x", async () => {

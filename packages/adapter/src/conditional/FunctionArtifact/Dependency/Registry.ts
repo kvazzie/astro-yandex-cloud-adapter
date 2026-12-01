@@ -582,12 +582,14 @@ function configuredFrom(
 			return { version, names: [name] };
 		if (!Object.hasOwn(tags, name)) return undefined;
 	}
-	return {
-		version,
-		names: Object.entries(tags ?? {})
-			.filter(([, value]) => value === version)
-			.map(([tag]) => tag),
-	};
+	const names = Object.entries(tags ?? {})
+		.filter(([, value]) => value === version)
+		.map(([tag]) => tag);
+	// A version no dist-tag names came from npm view reading a range-like tag
+	// such as 1.2; npm install finds no dist-tag by that name.
+	if (names.length === 0 && tags && Object.keys(tags).length > 0)
+		return undefined;
+	return { version, names };
 }
 
 /**

@@ -2743,6 +2743,138 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
+	it("does not take an archive with a corrupt header as the copy's source", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-corrupt-tar-header-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": {
+					dependencies: {
+						carrier: "^1.0.0",
+						provider: "^1.0.0",
+					},
+				},
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: {
+						leaf: "file:../../vendor/leaf.tar",
+					},
+				},
+				"node_modules/provider": {
+					name: "provider",
+					version: "1.0.0",
+					dependencies: { leaf: "^1.0.0" },
+				},
+			});
+			await mkdir(join(root, "node_modules/leaf"));
+			await writeFile(
+				join(root, "node_modules/leaf/package.json"),
+				'{"name":"leaf","version":"1.0.0"}',
+			);
+			const archive = tarball(
+				[
+					[
+						"package/package.json",
+						'{"name":"leaf","version":"1.0.0"}',
+					],
+				],
+				false,
+			);
+			// node-tar skips an entry whose header checksum does not match.
+			archive[148] = archive[148] === 0x37 ? 0x36 : 0x37;
+			await mkdir(join(root, "vendor"));
+			await writeFile(join(root, "vendor/leaf.tar"), archive);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["provider"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "leaf"),
+			).toMatchObject({
+				resolved: "https://registry.example.test/leaf-1.0.0.tgz",
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps a required local child whose archive was rebuilt since npm recorded it", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-required-rebuilt-archive-"),
+			),
+		);
+		try {
+			const leaf = "node_modules/carrier/node_modules/leaf";
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { carrier: "1.0.0" } },
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					dependencies: { leaf: "file:./new.tgz" },
+				},
+				[leaf]: { name: "leaf", version: "1.0.0" },
+				source: { name: "leaf", version: "1.0.0" },
+			});
+			await writeFile(
+				join(root, "source/index.js"),
+				"module.exports = 'v1';",
+			);
+			await writeFile(
+				join(root, leaf, "index.js"),
+				"module.exports = 'v1';",
+			);
+			// npm installed this archive and recorded its digest.
+			const installed = await packed(join(root, "source"));
+			const integrity = `sha512-${createHash("sha512").update(installed).digest("base64")}`;
+			// The developer rebuilt the archive afterwards.
+			await writeFile(
+				join(root, "source/index.js"),
+				"module.exports = 'v2';",
+			);
+			await writeFile(
+				join(root, "node_modules/carrier/new.tgz"),
+				await packed(join(root, "source")),
+			);
+			await writeFile(
+				join(root, "package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"": { name: "app" },
+						"node_modules/carrier": {
+							version: "1.0.0",
+							resolved:
+								"https://registry.example.test/carrier-1.0.0.tgz",
+						},
+						[leaf]: {
+							version: "1.0.0",
+							resolved: "file:node_modules/carrier/new.tgz",
+							integrity,
+						},
+					},
+				}),
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "leaf"),
+			).toMatchObject({
+				localDirectory: join(root, leaf),
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("keeps a local tarball's origin after npm install --package-lock-only", async () => {
 		const root = await realpath(
 			await mkdtemp(join(tmpdir(), "yandex-lock-only-origin-")),
@@ -3304,6 +3436,47 @@ describe("runtime dependency regressions", () => {
 				resolved:
 					"https://registry.example.test/carrier-1.0.0.tgz",
 			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not read stale pnpm hoisted metadata as the folder's registry install", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-pnpm-stale-hoisted-"),
+			),
+		);
+		try {
+			await mkdir(join(root, "node_modules/.pnpm"), {
+				recursive: true,
+			});
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: {
+						"widget@1.0.0": ["node_modules/widget"],
+					},
+				}),
+			);
+			const bindings = await readPnpmLocalBindings(
+				join(root, "node_modules"),
+			);
+			const slot = join(root, "node_modules/widget");
+			// widget@2.0.0 replaced the recorded 1.0.0 without pnpm.
+			expect(
+				bindings.registryInstall(slot, slot, {
+					name: "widget",
+					version: "2.0.0",
+				}),
+			).toBe(false);
+			expect(
+				bindings.registryInstall(slot, slot, {
+					name: "widget",
+					version: "1.0.0",
+				}),
+			).toBe(true);
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}
@@ -7917,6 +8090,40 @@ describe("runtime dependency regressions", () => {
 				.get(join(embedded, "index.mjs"))
 				?.get(join(local, "index.mjs"));
 			expect(requests).toContainEqual({ name: "b" });
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not name the emitted package itself from a byte-planned manifest", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-imports-self-binary-"),
+			),
+		);
+		try {
+			const output = join(root, "server");
+			await mkdir(output);
+			// Node resolves #self to the emitted package by its own name.
+			const trace = await traceRuntimeDependencies(
+				[
+					{
+						path: "package.json",
+						binaryContents: new TextEncoder().encode(
+							JSON.stringify({
+								name: "app",
+								type: "module",
+								exports: "./lib.mjs",
+								imports: { "#self": "app" },
+							}),
+						),
+					},
+					{ path: "lib.mjs", contents: "export default 1;" },
+					{ path: "index.mjs", contents: "import '#self';" },
+				],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.packages.has("app")).toBe(false);
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}

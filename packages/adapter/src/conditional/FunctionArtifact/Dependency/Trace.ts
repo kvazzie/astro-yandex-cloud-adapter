@@ -137,8 +137,16 @@ export async function traceRuntimeDependencies(
       if (dirname(directory) === directory) return undefined;
     }
   };
-  const emittedName = (() => {
-    const contents = planned.get(join(server, "package.json"))?.contents;
+  // The emitted manifest can be planned as text, bytes or a file to copy.
+  const emittedName = await (async () => {
+    const file = planned.get(join(server, "package.json"));
+    const contents =
+      file?.contents ??
+      (file?.binaryContents !== undefined
+        ? Buffer.from(file.binaryContents).toString("utf8")
+        : file?.from
+          ? await readFile(file.from, "utf8").catch(() => undefined)
+          : undefined);
     if (contents === undefined) return undefined;
     try {
       const { name } = JSON.parse(contents.replace(/^\uFEFF/, "")) as {

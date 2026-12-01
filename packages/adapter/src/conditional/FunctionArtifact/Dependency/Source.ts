@@ -918,13 +918,20 @@ export async function readPnpmLocalBindings(modules: string) {
 	const registryInstall = (
 		directory: string,
 		location: string,
+		manifest: { name?: unknown; version?: unknown },
 	): boolean => {
 		const key = locator(directory, location);
 		// A patched install is pnpm's own contents, not the registry copy.
 		if (key === undefined || pnpmPatched(key)) return false;
 		const name = withoutPeers(key);
+		const version = name.slice(name.indexOf("@", 1) + 1);
+		// Metadata left from an earlier install names another package or
+		// version than the folder holds now, and says nothing about it.
 		return (
-			semver.valid(name.slice(name.indexOf("@", 1) + 1)) !== null
+			semver.valid(version) !== null &&
+			manifest.version === version &&
+			(manifest.name === name.slice(0, name.indexOf("@", 1)) ||
+				manifest.name === undefined)
 		);
 	};
 	return Object.assign(binding, {

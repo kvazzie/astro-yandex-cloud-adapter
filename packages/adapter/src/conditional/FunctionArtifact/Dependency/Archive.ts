@@ -40,6 +40,17 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 	for (let offset = 0; offset + 512 <= tar.length;) {
 		const header = tar.subarray(offset, offset + 512);
 		if (header.every((byte) => byte === 0)) return files;
+		// node-tar rejects a header whose checksum does not match, counting the
+		// checksum field itself as spaces.
+		const recorded = Number.parseInt(
+			readString(header.subarray(148, 156)).trim(),
+			8,
+		);
+		let sum = 0;
+		for (let index = 0; index < 512; index++)
+			sum += index >= 148 && index < 156 ? 32 : header[index]!;
+		if (recorded !== sum)
+			throw new Error("Invalid npm tarball header checksum.");
 		const sizeField = readString(
 			header.subarray(124, 136),
 		).trim();

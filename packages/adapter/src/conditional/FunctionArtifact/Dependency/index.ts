@@ -9,7 +9,13 @@ import {
 	sep,
 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { readFile, realpath, stat } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import {
+	constants,
+	open,
+	readFile,
+	realpath,
+} from "node:fs/promises";
 
 import type { PackageJson } from "pkg-types";
 import npa from "npm-package-arg";
@@ -256,6 +262,10 @@ export async function resolvePinnedRuntimeDependencies(
 					directory,
 					name,
 					(location) => installationManager(location) !== "pnpm",
+					// Node binds an installed pnpm slot before any farther one.
+					(location) =>
+						installationManager(location) === "pnpm" &&
+						existsSync(join(location, "package.json")),
 				)
 			: undefined;
 	const pnpmLocators = new Map<
@@ -458,6 +468,7 @@ export async function resolvePinnedRuntimeDependencies(
 				).registryInstall(
 					installed.directory,
 					installed.location,
+					installed.manifest,
 				)
 			)
 				return false;
@@ -522,6 +533,7 @@ export async function resolvePinnedRuntimeDependencies(
 			(await pnpmLocalBindings(pnpm.directory)).registryInstall(
 				installed.directory,
 				installed.location,
+				installed.manifest,
 			)
 		)
 			return "contradicts";
@@ -535,10 +547,24 @@ export async function resolvePinnedRuntimeDependencies(
 			const source = await existingRealPath(request.path);
 			if (source === undefined) return "none";
 			if (source === installed.directory) return "agrees";
+			// A lock row for this archive keeps its digest: a rebuilt archive
+			// no longer shows what npm installed.
+			const row = activeLockEntry(installed.location);
+			const integrity =
+				lock &&
+				row?.resolved &&
+				(await samePath(
+					localRequestPath(name, row.resolved, lock.directory)
+						?.path,
+					request.path,
+				))
+					? row.integrity
+					: undefined;
 			const matches = await sourceMatches(
 				request.path,
 				request.type,
 				installed.directory,
+				integrity,
 			);
 			return matches === undefined
 				? "none"
@@ -1861,19 +1887,29 @@ async function sourceMatches(
 			return undefined;
 		throw cause;
 	};
-	// A pipe at the archive's path would block the read; it is no archive.
-	if (
-		type === "file" &&
-		!(await stat(path).then(
-			(entry) => entry.isFile(),
-			(cause: unknown) => absent(cause) ?? true,
-		))
-	)
-		return false;
-	const bytes =
+	// One non-blocking handle reads a regular archive; a pipe or device at the
+	// path, even one swapped in after a check, is no archive.
+	const readArchive = async (): Promise<
+		Buffer | false | undefined
+	> => {
+		const handle = await open(
+			path,
+			constants.O_RDONLY | (constants.O_NONBLOCK ?? 0),
+		).catch(absent);
+		if (!handle) return undefined;
+		try {
+			if (!(await handle.stat()).isFile()) return false;
+			return await handle.readFile();
+		} finally {
+			await handle.close();
+		}
+	};
+	const read =
 		type === "directory"
 			? await packLocalDirectory(path).catch(absent)
-			: await readFile(path).catch(absent);
+			: await readArchive();
+	if (read === false) return false;
+	const bytes = read;
 	// One read decides both: an archive that no longer has the digest a lock
 	// row recorded was rebuilt, and says nothing about the installed copy.
 	if (
@@ -2168,11 +2204,13 @@ function findLockedPackage(
 	directory: string,
 	name: string,
 	active: (location: string) => boolean = () => true,
+	binds: (location: string) => boolean = () => false,
 ): LockedSelection | undefined {
 	for (const modules of createRequire(
 		join(directory, "package.json"),
 	).resolve.paths(`${name}/package.json`) ?? []) {
 		const location = join(modules, name);
+		if (binds(location)) return undefined;
 		if (!active(location)) continue;
 		const metadata = lock.packages?.[lockKey(lock, location)];
 		if (metadata?.version)
