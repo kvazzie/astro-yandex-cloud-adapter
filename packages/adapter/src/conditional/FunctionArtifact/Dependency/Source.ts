@@ -423,13 +423,24 @@ export async function readPnpmLocalBindings(modules: string) {
 		const reference =
 			ownerKey &&
 			snapshots[ownerKey]?.optionalDependencies?.[slot];
+		if (!reference || !childKey) return false;
+		// An aliased edge records the package's full key; others record only
+		// its version reference.
+		const packageName =
+			typeof child.manifest.name === "string"
+				? child.manifest.name
+				: (child.registryName ?? slot);
+		const aliased =
+			childKey === reference &&
+			reference.startsWith(`${packageName}@`);
+		const spec = aliased
+			? reference.slice(packageName.length + 1)
+			: reference;
 		if (
-			!reference ||
-			!childKey ||
-			!parseRuntimeRequirement(slot, reference).local ||
-			(childKey !== `${slot}@${reference}` &&
-				childKey !==
-					`${child.registryName ?? slot}@${reference}`)
+			!parseRuntimeRequirement(slot, spec).local ||
+			(!aliased &&
+				childKey !== `${slot}@${reference}` &&
+				childKey !== `${packageName}@${reference}`)
 		)
 			return false;
 		// A private symlink under the owner's virtual store entry records the
@@ -439,7 +450,7 @@ export async function readPnpmLocalBindings(modules: string) {
 			child.location !== join(storeModules(owner), slot)
 		)
 			return false;
-		if (!reference.startsWith("file:")) return true;
+		if (!spec.startsWith("file:")) return true;
 		// The lock may predate an edit to the owner's manifest. Its archive is
 		// current only when the declared file still resolves to it.
 		// Package metadata is keyed without the snapshot's peer suffix.
@@ -450,7 +461,10 @@ export async function readPnpmLocalBindings(modules: string) {
 		const requested =
 			ownerDirectory !== undefined &&
 			fileRequest(resolve(lockRoot, ownerDirectory));
-		return requested === resolve(lockRoot, reference.slice(5));
+		return (
+			requested ===
+			resolve(lockRoot, withoutPeers(spec).slice("file:".length))
+		);
 	};
 }
 

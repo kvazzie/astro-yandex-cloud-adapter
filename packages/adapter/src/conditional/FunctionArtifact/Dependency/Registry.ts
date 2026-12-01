@@ -426,7 +426,24 @@ async function configuredTag(appRoot?: URL): Promise<string> {
 		// Discover the project as npm view does, then read config at that cwd.
 		// Passing --prefix would change npm's default global config path.
 		const prefix = (
-			await runNpm(["prefix"], appRoot)
+			await runNpm(["prefix"], appRoot).catch(
+				(cause: unknown) => {
+					// npm prefix has no workspace support. An explicit workspaces=true
+					// setting makes it fail at a workspace root, which is the project.
+					const { stderr } = cause as { stderr?: unknown };
+					if (
+						!(typeof stderr === "string" ? stderr : "").includes(
+							"ENOWORKSPACES",
+						) &&
+						!String(cause).includes("ENOWORKSPACES")
+					)
+						throw cause;
+					return runNpm(
+						["prefix", "--workspaces=false"],
+						appRoot,
+					);
+				},
+			)
 		).stdout.trim();
 		if (!isAbsolute(prefix))
 			throw new Error("Invalid npm project prefix");

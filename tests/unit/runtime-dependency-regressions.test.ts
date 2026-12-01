@@ -636,6 +636,145 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
+	it.each(["isolated", "hoisted"] as const)(
+		"keeps aliased and peer-resolved optional pnpm tarballs (%s)",
+		async (linker) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-pnpm-alias-peer-")),
+			);
+			try {
+				// Keys, references and directories written by pnpm 10.34.9.
+				const carrierKey = "carrier@file:../carrier";
+				const childKey = "child@file:../carrier/child-1.0.0.tgz";
+				const leafReference =
+					"file:../carrier/leaf-1.0.0.tgz(peer@file:../peer)";
+				const leafKey = `leaf@${leafReference}`;
+				const store = "node_modules/.pnpm";
+				const isolated = linker === "isolated";
+				const carrier = isolated
+					? `${store}/carrier@file+..+carrier/node_modules/carrier`
+					: "node_modules/carrier";
+				const child = isolated
+					? `${store}/child@file+..+carrier+child-1.0.0.tgz/node_modules/child`
+					: "node_modules/alias";
+				const leaf = isolated
+					? `${store}/leaf@file+..+carrier+leaf-1.0.0.tgz_peer@file+..+peer/node_modules/leaf`
+					: "node_modules/leaf";
+				const peer = isolated
+					? `${store}/peer@file+..+peer/node_modules/peer`
+					: "node_modules/peer";
+				await writeManifests(root, {
+					"": { dependencies: { carrier: "file:../carrier" } },
+					[carrier]: {
+						name: "carrier",
+						version: "1.0.0",
+						dependencies: { peer: "file:../peer" },
+						optionalDependencies: {
+							alias: "file:./child-1.0.0.tgz",
+							leaf: "file:./leaf-1.0.0.tgz",
+						},
+					},
+					[child]: { name: "child", version: "1.0.0" },
+					[leaf]: {
+						name: "leaf",
+						version: "1.0.0",
+						peerDependencies: { peer: "*" },
+					},
+					[peer]: { name: "peer", version: "1.0.0" },
+				});
+				if (isolated) {
+					const links: [string, string][] = [
+						[carrier, "node_modules/carrier"],
+						[child, `${carrier}/../alias`],
+						[leaf, `${carrier}/../leaf`],
+						[peer, `${carrier}/../peer`],
+						[peer, `${leaf}/../peer`],
+					];
+					for (const [target, path] of links)
+						await symlink(
+							join(root, target),
+							resolve(root, path),
+							"dir",
+						);
+				}
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						nodeLinker: linker,
+						virtualStoreDir: ".pnpm",
+						virtualStoreDirMaxLength: 120,
+						...(isolated
+							? {}
+							: {
+									hoistedLocations: {
+										[carrierKey]: [carrier],
+										"peer@file:../peer": [peer],
+										[leafKey]: [leaf],
+										[childKey]: [child],
+									},
+								}),
+					}),
+				);
+				await mkdir(join(root, store), { recursive: true });
+				await writeFile(
+					join(root, store, "lock.yaml"),
+					JSON.stringify({
+						packages: {
+							[carrierKey]: {
+								resolution: { directory: "../carrier" },
+							},
+							[childKey]: {},
+							"leaf@file:../carrier/leaf-1.0.0.tgz": {},
+							"peer@file:../peer": {
+								resolution: { directory: "../peer" },
+							},
+						},
+						snapshots: {
+							[carrierKey]: {
+								dependencies: { peer: "file:../peer" },
+								optionalDependencies: {
+									alias: childKey,
+									leaf: leafReference,
+								},
+							},
+							[childKey]: { optional: true },
+							[leafKey]: {
+								dependencies: { peer: "file:../peer" },
+								optional: true,
+							},
+							"peer@file:../peer": {},
+						},
+					}),
+				);
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					{
+						resolve: () => {
+							throw new Error(
+								"must use the installed pnpm source",
+							);
+						},
+					},
+				);
+				expect(
+					graph.find(
+						({ localDirectory }) =>
+							localDirectory === join(root, child),
+					),
+				).toMatchObject({ optional: true });
+				expect(
+					graph.find(
+						({ localDirectory }) =>
+							localDirectory === join(root, leaf),
+					),
+				).toMatchObject({ name: "leaf", optional: true });
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("uses the correct nested lock pin when a hoisted alias has the wrong package identity", async () => {
 		const root = await mkdtemp(
 			join(tmpdir(), "yandex-nested-alias-"),

@@ -373,6 +373,76 @@ describe("install registry metadata", () => {
 		).toBe(false);
 	});
 
+	it.each([
+		{ failure: "ENOWORKSPACES", tag: "lts" },
+		{ failure: "EACCES", tag: undefined },
+	])(
+		"retries npm prefix without workspaces only for ENOWORKSPACES ($failure)",
+		async ({ failure, tag }) => {
+			const workspaceRoot = "/workspace";
+			command.mockImplementation(
+				(
+					_file: string,
+					args: string[],
+					options: { cwd: URL },
+				) => {
+					if (args[0] === "prefix") {
+						// npm 10.9.0 at a workspace root with workspaces=true in .npmrc.
+						if (!args.includes("--workspaces=false"))
+							return Promise.reject(
+								Object.assign(
+									new Error("Command failed: npm prefix"),
+									{ stderr: `npm error code ${failure}\n` },
+								),
+							);
+						return Promise.resolve({
+							stdout: workspaceRoot + "\n",
+						});
+					}
+					if (args.includes("config"))
+						return Promise.resolve({
+							stdout:
+								options.cwd.href ===
+								pathToFileURL(workspaceRoot + "/").href
+									? "lts\n"
+									: "latest\n",
+						});
+					const rows = [
+						{
+							version: "1.0.0",
+							"dist-tags": { latest: "1.0.0", lts: "1.1.0" },
+						},
+						{ version: "1.1.0" },
+					];
+					const specifier = args[args.indexOf("--") + 1];
+					return Promise.resolve({
+						stdout: JSON.stringify(
+							specifier === "child@^1"
+								? rows
+								: rows.find(
+										({ version }) =>
+											`child@${version}` === specifier,
+									),
+						),
+					});
+				},
+			);
+			const resolved = npmRegistry.resolve(
+				"child",
+				"^1",
+				pathToFileURL(workspaceRoot + "/"),
+			);
+			if (tag)
+				await expect(resolved).resolves.toMatchObject({
+					version: "1.1.0",
+				});
+			else
+				await expect(resolved).rejects.toThrow(
+					"cannot read the configured npm tag",
+				);
+		},
+	);
+
 	it("reads a workspace's npm tag without replacing the configuration prefix", async () => {
 		const workspace = pathToFileURL("/workspace/packages/app/");
 		const workspaceRoot = "/workspace";
