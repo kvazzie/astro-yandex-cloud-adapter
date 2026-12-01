@@ -21,10 +21,17 @@ import {
 	type RegistryVersionMetadata,
 } from "./Registry.ts";
 
-/** Reads npm's gzip-compressed tar entries in memory without extracting paths. */
-function packedFiles(bytes: Buffer): Map<string, Buffer> {
-	const tar = gunzipSync(bytes);
-	const files = new Map<string, Buffer>();
+/**
+ * Reads npm's tar entries in memory without extracting paths: the regular
+ * files, in archive order, under their full names. npm accepts gzip-compressed
+ * and plain tar archives.
+ */
+function packedEntries(bytes: Buffer): [string, Buffer][] {
+	const tar =
+		bytes[0] === 0x1f && bytes[1] === 0x8b
+			? gunzipSync(bytes)
+			: bytes;
+	const files: [string, Buffer][] = [];
 	const readString = (field: Buffer) =>
 		field.toString("utf8").replace(/\0.*$/s, "");
 	let nextPath: string | undefined;
@@ -89,15 +96,26 @@ function packedFiles(bytes: Buffer): Map<string, Buffer> {
 				.join("/");
 		nextPath = undefined;
 		// npm extracts regular ("0", NUL) and contiguous ("7") files; links are
-		// not contents. It strips the first path component, whatever its name.
-		const inner = name.split("/").slice(1).join("/");
-		if (
-			(type === 48 || type === 0 || type === 55) &&
-			inner !== ""
-		)
-			files.set(inner, contents);
+		// not contents.
+		if (type === 48 || type === 0 || type === 55)
+			files.push([name, contents]);
 	}
 	throw new Error("Invalid npm tarball end marker.");
+}
+
+/** npm strips the first path component of each entry, whatever its name. */
+function strippedName(name: string): string {
+	return name.split("/").slice(1).join("/");
+}
+
+/** The files npm extracts, by their path inside the package. */
+function packedFiles(bytes: Buffer): Map<string, Buffer> {
+	const files = new Map<string, Buffer>();
+	for (const [name, contents] of packedEntries(bytes)) {
+		const inner = strippedName(name);
+		if (inner !== "") files.set(inner, contents);
+	}
+	return files;
 }
 
 /**
@@ -110,29 +128,31 @@ export async function installedFromArchive(
 	bytes: Buffer,
 	directory: string,
 ): Promise<boolean> {
-	let files: Map<string, Buffer>;
+	let entries: [string, Buffer][];
 	try {
-		files = packedFiles(bytes);
+		entries = packedEntries(bytes);
 	} catch {
 		return false;
 	}
-	if (!files.has("package.json")) return false;
-	const root = await realpath(directory).catch(() => undefined);
-	if (root === undefined) return false;
-	// pacote extracts a .gitignore as .npmignore unless a .npmignore entry
-	// came before it; a later entry for the same path replaces an earlier one.
+	// pacote renames a .gitignore to .npmignore unless a .npmignore entry with
+	// the same full name came before it, then strips the first component; a
+	// later entry for the same extracted path replaces an earlier one.
 	const extracted = new Map<string, Buffer>();
 	const ignores = new Set<string>();
-	for (const [path, contents] of files) {
-		const base = posix.basename(path);
-		let target = path;
-		if (base === ".npmignore") ignores.add(path);
+	for (const [name, contents] of entries) {
+		const base = posix.basename(name);
+		let entry = name;
+		if (base === ".npmignore") ignores.add(name);
 		else if (base === ".gitignore") {
-			target = path.replace(/\.gitignore$/, ".npmignore");
-			if (ignores.has(target)) continue;
+			entry = name.replace(/\.gitignore$/, ".npmignore");
+			if (ignores.has(entry)) continue;
 		}
-		extracted.set(target, contents);
+		const target = strippedName(entry);
+		if (target !== "") extracted.set(target, contents);
 	}
+	if (!extracted.has("package.json")) return false;
+	const root = await realpath(directory).catch(() => undefined);
+	if (root === undefined) return false;
 	for (const [path, contents] of extracted) {
 		// npm extracts entries inside the package and never as links, so an
 		// entry that leaves the folder, or reaches outside it, is not its copy.
@@ -260,6 +280,16 @@ export async function planLocalArchives(
 		{ resolved: string; integrity: string; bytes: Buffer }
 	>();
 	const dependencies: ResolvedRuntimeDependency[] = [];
+	// Every archive checks the same traced paths; resolve each once per plan.
+	const realpaths = new Map<string, Promise<string>>();
+	const canonical = (path: string) => {
+		let real = realpaths.get(path);
+		if (!real) {
+			real = realpath(path).catch(() => path);
+			realpaths.set(path, real);
+		}
+		return real;
+	};
 	// Files of other artifact packages are delivered and verified with their own package.
 	const packages: PlannedPackage[] = graph.map(
 		({
@@ -305,6 +335,7 @@ export async function planLocalArchives(
 				bytes,
 				trace,
 				packages,
+				canonical,
 			);
 		}
 		const { resolved, integrity } = archive;
@@ -346,6 +377,7 @@ async function verifyTracedFilesArePacked(
 		requests,
 	}: Pick<RuntimeTrace, "files" | "parents" | "requests">,
 	packages: readonly PlannedPackage[],
+	canonical: (path: string) => Promise<string>,
 ): Promise<void> {
 	const archived = packedFiles(bytes);
 	const locations = new Set(
@@ -367,7 +399,7 @@ async function verifyTracedFilesArePacked(
 	// delivers its own files and omits links; only a dependency link under
 	// node_modules is delivered with the package it points to.
 	const ownersOf = async (path: string): Promise<Owner[]> => {
-		const real = await realpath(path).catch(() => path);
+		const real = await canonical(path);
 		const linked =
 			!inside(path) ||
 			relative(directory, path)
@@ -427,11 +459,9 @@ async function verifyTracedFilesArePacked(
 			throw new Error(
 				`The local runtime package at ${directory} loads ${file}, which is outside the package and absent from its npm archive. Move the file into the package or depend on its own package.`,
 			);
-		const real = await realpath(file).catch(() => file);
+		const real = await canonical(file);
 		const recordedFor = async (parent: string) =>
-			requests
-				.get(real)
-				?.get(await realpath(parent).catch(() => parent)) ?? [];
+			requests.get(real)?.get(await canonical(parent)) ?? [];
 		// Node reaches the file the way each loader asked for it: a package
 		// lookup must find its owner, and a path must keep its layout.
 		for (const parent of loaders) {

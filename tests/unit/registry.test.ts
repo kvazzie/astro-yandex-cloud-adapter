@@ -569,6 +569,46 @@ describe("install registry metadata", () => {
 		});
 	});
 
+	it("reads again when the named configured tag appears only in the candidate snapshot", async () => {
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({ stdout: "beta\n" });
+				// beta is absent from every configured-tag read.
+				if (tagRead(args))
+					return Promise.reject(
+						Object.assign(
+							new Error("Command failed: npm view"),
+							{
+								stdout: JSON.stringify({
+									error: { code: "E404" },
+								}),
+							},
+						),
+					);
+				// The candidate snapshot shows beta at 1.1.0.
+				const tags = { latest: "1.2.0", beta: "1.1.0" };
+				const rows = ["1.1.0", "1.2.0"].map((version) => ({
+					version,
+					"dist-tags": tags,
+				}));
+				const specifier = args[args.indexOf("--") + 1];
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						specifier === "child@^1"
+							? rows
+							: rows.find(
+									(row) => `child@${row.version}` === specifier,
+								),
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "^1"),
+		).rejects.toThrow(/registry changed/);
+	});
+
 	it("prefers npm's configured tag inside a loose range like 01.x", async () => {
 		const tags = { latest: "1.0.0" };
 		metadata([
@@ -646,6 +686,16 @@ describe("install registry metadata", () => {
 			const member = pathToFileURL("/workspace/packages/app/");
 			command.mockImplementation(
 				(_file: string, args: string[]) => {
+					// npm 10.9.0 rejects npm config in a workspace member.
+					if (args[0] === "config")
+						return Promise.reject(
+							Object.assign(
+								new Error("Command failed: npm config"),
+								{
+									code: "ENOWORKSPACES",
+								},
+							),
+						);
 					if (tagRead(args) && answer === "empty")
 						return Promise.resolve({ stdout: "" });
 					if (tagRead(args))

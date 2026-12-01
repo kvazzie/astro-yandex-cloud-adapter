@@ -448,7 +448,17 @@ export function createNpmOriginReader() {
 			if (entry) {
 				// Like npm, ignore a row for a folder changed after the lockfile,
 				// and one that names a different package or version.
-				const recordedName = entry.name ?? slotName(key);
+				// npm records a link without its version; the target folder's
+				// own row names the package and version.
+				const target =
+					entry.link === true &&
+					typeof entry.resolved === "string"
+						? loaded.entries[entry.resolved]
+						: undefined;
+				const identity = target ?? entry;
+				const recordedName =
+					identity.name ??
+					slotName(target ? (entry.resolved as string) : key);
 				const changed = await stat(location).then(
 					({ mtimeMs }) => mtimeMs > loaded.time,
 					() => true,
@@ -467,7 +477,7 @@ export function createNpmOriginReader() {
 							: undefined;
 				return !changed &&
 					recordedName === manifest.name &&
-					entry.version === manifest.version &&
+					identity.version === manifest.version &&
 					resolved !== undefined
 					? { resolved, directory, entry }
 					: undefined;
@@ -854,13 +864,21 @@ export async function readPnpmLocalBindings(modules: string) {
 		location: string,
 	): boolean => {
 		const key = locator(directory, location);
-		if (key === undefined) return false;
+		// A patched install is pnpm's own contents, not the registry copy.
+		if (key === undefined || key.includes("(patch_hash="))
+			return false;
 		const name = withoutPeers(key);
 		return (
 			semver.valid(name.slice(name.indexOf("@", 1) + 1)) !== null
 		);
 	};
-	return Object.assign(binding, { gitOrigin, registryInstall });
+	return Object.assign(binding, {
+		gitOrigin,
+		registryInstall,
+		/** pnpm's lockfile key for an installed folder, in either linker. */
+		keyOf: (directory: string, location: string) =>
+			locator(directory, location),
+	});
 }
 
 async function findInstalledManifest(

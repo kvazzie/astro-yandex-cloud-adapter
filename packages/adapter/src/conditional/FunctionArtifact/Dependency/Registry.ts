@@ -441,6 +441,18 @@ async function selectOnce(
 		const tags = rows.find((entry) => entry["dist-tags"])?.[
 			"dist-tags"
 		];
+		// With npm's configured tag name, the snapshot must show the same
+		// value, including the tag's absence.
+		if (
+			name !== undefined &&
+			tags &&
+			(configured === undefined ||
+				(configured.names.length === 1 &&
+					configured.names[0] === name))
+		) {
+			if (tags[name] !== configured?.version) throw changed();
+			return configured?.version;
+		}
 		if (!configured || configured.names.length === 0 || !tags)
 			return configured?.version;
 		// Both tag reads agree. npm names only the version, not which of the

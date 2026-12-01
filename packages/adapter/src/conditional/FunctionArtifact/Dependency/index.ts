@@ -276,6 +276,14 @@ export async function resolvePinnedRuntimeDependencies(
 				);
 				pnpmLocators.set(installation.directory, locators);
 			}
+			// pnpm applied a patch: the installed contents are not the registry's.
+			const bound = (
+				await pnpmLocalBindings(installation.directory)
+			).keyOf(
+				await realpath(location).catch(() => location),
+				location,
+			);
+			if (bound?.includes("(patch_hash=")) return "local";
 			const key = (await locators).get(location);
 			if (key === undefined) return undefined;
 			const reference = withoutPeers(key).slice(
@@ -403,17 +411,19 @@ export async function resolvePinnedRuntimeDependencies(
 		const current =
 			request &&
 			(await npmOrigin(installed.location, installed.manifest));
+		// npm records a linked folder by its target, relative to the lockfile.
 		if (request && current)
-			return (
-				current.resolved.startsWith("file:") &&
-				(await samePath(
-					localRequestPath(
-						name,
-						current.resolved,
-						current.directory,
-					)?.path,
-					request.path,
-				))
+			return samePath(
+				current.entry.link === true
+					? resolve(current.directory, current.resolved)
+					: current.resolved.startsWith("file:")
+						? localRequestPath(
+								name,
+								current.resolved,
+								current.directory,
+							)?.path
+						: undefined,
+				request.path,
 			);
 		// npm's hidden lockfile also records a Git dependency's current commit.
 		const git = request ? undefined : gitRequest(name, spec);
