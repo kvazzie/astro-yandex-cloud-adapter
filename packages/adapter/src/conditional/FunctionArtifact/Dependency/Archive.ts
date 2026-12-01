@@ -8,7 +8,7 @@ import ssri from "ssri";
 
 import type { PlannedFile } from "../.types.ts";
 import type { ResolvedRuntimeDependency } from "./Metadata.ts";
-import type { RuntimeTrace } from "./Trace.ts";
+import type { ModuleRequest, RuntimeTrace } from "./Trace.ts";
 import { stripJsonBom } from "./Source.ts";
 import {
 	satisfiesRequirement,
@@ -273,113 +273,130 @@ async function verifyTracedFilesArePacked(
 		);
 	};
 	const inside = (file: string) => within(directory, file);
-	const owns = (root: string, file: string, real: string) =>
-		root === real || within(root, file) || within(root, real);
 	const toPosix = (path: string) => path.split(sep).join("/");
-	for (const file of files) {
-		const path = relative(directory, file);
-		if (!inside(file)) {
-			// The archive cannot supply a file the package loads from outside itself.
-			if (!(parents.get(file) ?? []).some(inside)) continue;
-			const real = await realpath(file).catch(() => file);
-			const owners = packages.flatMap((planned) =>
-				planned.roots
-					.filter((root) => owns(root, file, real))
-					.map((root) => ({
-						...planned,
-						// The file's path inside its owner, where the owner delivers it.
-						inner: toPosix(
-							relative(root, within(root, file) ? file : real),
-						),
-					})),
-			);
-			if (owners.length === 0)
-				throw new Error(
-					`The local runtime package at ${directory} loads ${file}, which is outside the package and absent from its npm archive. Move the file into the package or depend on its own package.`,
-				);
-			// Node reaches the file the way each loader asked for it: a package
-			// lookup must find its owner, and a path must keep its layout.
-			for (const parent of (parents.get(file) ?? []).filter(
-				inside,
-			)) {
-				const recorded =
-					requests
-						.get(real)
-						?.get(await realpath(parent).catch(() => parent)) ??
-					[];
-				// nft adds an owner's manifest for Node's package lookup; only an
-				// asset read of it is a path load.
-				if (
-					recorded.length === 0 &&
-					!assets.has(file) &&
-					owners.some(({ inner }) => inner === "package.json")
+	type Owner = PlannedPackage & { inner: string };
+	// The planned packages that deliver a path. Inside this package, npm pack
+	// delivers its own files and omits links; only a dependency link under
+	// node_modules is delivered with the package it points to.
+	const ownersOf = async (path: string): Promise<Owner[]> => {
+		const real = await realpath(path).catch(() => path);
+		const linked =
+			!inside(path) ||
+			relative(directory, path)
+				.split(sep)
+				.includes("node_modules");
+		const owners = packages.flatMap((planned) =>
+			planned.roots
+				.filter(
+					(root) =>
+						root !== directory &&
+						(within(root, path) ||
+							(linked && (root === real || within(root, real)))),
 				)
-					continue;
-				// Assets have no module request; they are read by path too.
-				for (const request of recorded.length
-					? recorded
-					: [{ path: file }]) {
-					if ("name" in request) {
-						const found = (from: string) =>
-							owners.some(
-								(owner) =>
-									emittedBinding(
-										locations,
-										from,
-										request.name,
-									) === owner.location,
-							);
-						if (!emittedAt.every(found))
-							throw new Error(
-								`The local runtime package at ${directory} imports "${request.name}", but the artifact places ${file} where that import cannot reach it.`,
-							);
-						continue;
-					}
-					const requested = request.path;
-					if (inside(requested)) {
-						// npm pack omits links, so a path through one is not delivered.
-						const archivedPath = toPosix(
-							relative(directory, requested),
-						);
-						if (!archived.has(archivedPath))
-							throw new Error(
-								`The npm archive of the local runtime package at ${directory} omits ${archivedPath}. Include this file in the package.`,
-							);
-						continue;
-					}
-					const kept = (from: string) =>
-						owners.some(
-							(owner) =>
-								posix.join(
-									from,
-									toPosix(relative(directory, requested)),
-								) === posix.join(owner.location, owner.inner),
-						);
-					if (!emittedAt.every(kept))
-						throw new Error(
-							`The local runtime package at ${directory} loads ${file}, but the artifact places its package where that load cannot reach it. Depend on that package by name instead of a relative path.`,
-						);
-				}
-			}
+				.map((root) => ({
+					...planned,
+					root,
+					// The path inside its owner, where the owner delivers it.
+					inner: toPosix(
+						relative(root, within(root, path) ? path : real),
+					),
+				})),
+		);
+		if (!inside(path)) return owners;
+		// The most specific folder delivers a path nested in several packages.
+		const longest = Math.max(
+			0,
+			...owners.map(({ root }) => root.length),
+		);
+		return owners.filter(({ root }) => root.length === longest);
+	};
+	for (const file of files) {
+		const owners = await ownersOf(file);
+		if (inside(file) && owners.length === 0) {
+			const archivedPath = toPosix(relative(directory, file));
+			if (!archived.has(archivedPath))
+				throw new Error(
+					`The npm archive of the local runtime package at ${directory} omits ${archivedPath}. Include this file in the package.`,
+				);
 			continue;
 		}
-		// A nested graph package, including one under node_modules, is delivered with its
-		// own package; anything else must be in this archive, as bundled files are.
-		// A traced dependency link is delivered with the package it points to.
-		const real = await realpath(file).catch(() => file);
-		const owner = [
-			directory,
-			...packages.flatMap(({ roots }) => roots),
-		]
-			.filter(
-				(root) => root === directory || owns(root, file, real),
+		// Only this package's own files load through its archive.
+		const loaders: string[] = [];
+		for (const parent of parents.get(file) ?? [])
+			if (
+				inside(parent) &&
+				(await ownersOf(parent)).length === 0
 			)
-			.sort((a, b) => b.length - a.length)[0];
-		if (owner !== directory) continue;
-		const archivedPath = path.split(sep).join("/");
-		if (!archived.has(archivedPath))
+				loaders.push(parent);
+		if (loaders.length === 0) continue;
+		if (owners.length === 0)
 			throw new Error(
-				`The npm archive of the local runtime package at ${directory} omits ${archivedPath}. Include this file in the package.`,
+				`The local runtime package at ${directory} loads ${file}, which is outside the package and absent from its npm archive. Move the file into the package or depend on its own package.`,
 			);
+		const real = await realpath(file).catch(() => file);
+		// Node reaches the file the way each loader asked for it: a package
+		// lookup must find its owner, and a path must keep its layout.
+		for (const parent of loaders) {
+			const recorded =
+				requests
+					.get(real)
+					?.get(await realpath(parent).catch(() => parent)) ??
+				[];
+			// nft adds an owner's manifest for Node's package lookup; only an
+			// asset read of it is a path load.
+			if (
+				recorded.length === 0 &&
+				!assets.has(file) &&
+				owners.some(({ inner }) => inner === "package.json")
+			)
+				continue;
+			// An asset read goes by path even when the file is also imported.
+			const checks: ModuleRequest[] = [
+				...recorded,
+				...(recorded.length === 0 || assets.has(file)
+					? [{ path: file }]
+					: []),
+			];
+			for (const request of checks) {
+				if ("name" in request) {
+					const found = (from: string) =>
+						owners.some(
+							(owner) =>
+								emittedBinding(locations, from, request.name) ===
+								owner.location,
+						);
+					if (!emittedAt.every(found))
+						throw new Error(
+							`The local runtime package at ${directory} imports "${request.name}", but the artifact places ${file} where that import cannot reach it.`,
+						);
+					continue;
+				}
+				const requested = request.path;
+				const deliverers = await ownersOf(requested);
+				if (inside(requested) && deliverers.length === 0) {
+					// npm pack omits links, so a path through one is not delivered.
+					const archivedPath = toPosix(
+						relative(directory, requested),
+					);
+					if (!archived.has(archivedPath))
+						throw new Error(
+							`The npm archive of the local runtime package at ${directory} omits ${archivedPath}. Include this file in the package.`,
+						);
+					continue;
+				}
+				const kept = (from: string) =>
+					deliverers.some(
+						(owner) =>
+							posix.join(
+								from,
+								toPosix(relative(directory, requested)),
+							) === posix.join(owner.location, owner.inner),
+					);
+				if (!emittedAt.every(kept))
+					throw new Error(
+						`The local runtime package at ${directory} loads ${file}, but the artifact places its package where that load cannot reach it. Depend on that package by name instead of a relative path.`,
+					);
+			}
+		}
 	}
 }

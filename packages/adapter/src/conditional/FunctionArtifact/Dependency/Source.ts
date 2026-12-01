@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
-import { readFile, realpath, stat } from "node:fs/promises";
+import {
+	type FileHandle,
+	open,
+	readFile,
+	realpath,
+	stat,
+} from "node:fs/promises";
 import { createRequire } from "node:module";
 import {
 	basename,
@@ -262,19 +268,33 @@ export function createNpmOriginReader() {
 			"node_modules",
 			".package-lock.json",
 		);
+		let handle: FileHandle | undefined;
 		try {
-			const lock = JSON.parse(
-				stripJsonBom(await readFile(path, "utf8")),
-			) as { packages?: Entries } | null;
+			// Rows and timestamp come from one unchanged file, as npm judges
+			// whether the recorded tree is current by that timestamp.
+			handle = await open(path, "r");
+			const before = await handle.stat();
+			const text = await handle.readFile("utf8");
+			const after = await handle.stat();
+			if (
+				before.mtimeMs !== after.mtimeMs ||
+				before.size !== after.size
+			)
+				return undefined;
+			const lock = JSON.parse(stripJsonBom(text)) as {
+				packages?: Entries;
+			} | null;
 			if (!lock?.packages) return undefined;
 			// npm allows 10 ms of jitter when comparing package folders to it.
 			return {
 				entries: lock.packages,
-				time: (await stat(path)).mtimeMs + 10,
+				time: after.mtimeMs + 10,
 			};
 		} catch {
 			// npm reads the actual tree when its hidden lockfile is unavailable.
 			return undefined;
+		} finally {
+			await handle?.close();
 		}
 	};
 	return async (
@@ -447,6 +467,15 @@ export async function readPnpmLocalBindings(modules: string) {
 				: undefined;
 		};
 	}
+	// A directory package's source folder, relative to the lockfile. Package
+	// metadata is keyed without the snapshot's peer suffix.
+	const packageDirectory = (key: string): string | undefined => {
+		const name = withoutPeers(key);
+		return (
+			lock?.packages?.[name]?.resolution?.directory ??
+			/@file:(.+)$/.exec(name)?.[1]
+		);
+	};
 	return (
 		owner: string,
 		slot: string,
@@ -459,7 +488,27 @@ export async function readPnpmLocalBindings(modules: string) {
 		const childKey = locator(child.directory, child.location);
 		const reference =
 			snapshots[ownerKey]?.optionalDependencies?.[slot];
-		if (!reference || !childKey) return false;
+		if (!reference) return false;
+		// A link: reference has no lockfile key; pnpm links its folder, relative
+		// to the lockfile, in the owner's private slot.
+		if (reference.startsWith("link:")) {
+			const target = resolve(
+				lockRoot,
+				reference.slice("link:".length),
+			);
+			if (
+				child.directory !== target ||
+				(metadata?.nodeLinker !== "hoisted" &&
+					child.location !== join(storeModules(owner), slot))
+			)
+				return false;
+			const ownerDirectory = packageDirectory(ownerKey);
+			return (
+				ownerDirectory !== undefined &&
+				fileRequest(resolve(lockRoot, ownerDirectory)) === target
+			);
+		}
+		if (!childKey) return false;
 		// An aliased edge records the package's full key; others record only
 		// its version reference.
 		const packageName =
@@ -489,11 +538,7 @@ export async function readPnpmLocalBindings(modules: string) {
 		if (!spec.startsWith("file:")) return true;
 		// The lock may predate an edit to the owner's manifest. Its archive is
 		// current only when the declared file still resolves to it.
-		// Package metadata is keyed without the snapshot's peer suffix.
-		const ownerPackage = withoutPeers(ownerKey);
-		const ownerDirectory =
-			lock?.packages?.[ownerPackage]?.resolution?.directory ??
-			/@file:(.+)$/.exec(ownerPackage)?.[1];
+		const ownerDirectory = packageDirectory(ownerKey);
 		const requested =
 			ownerDirectory !== undefined &&
 			fileRequest(resolve(lockRoot, ownerDirectory));
@@ -569,7 +614,10 @@ export async function readInstalledProvenance(
 	applicationRoot: URL,
 	developmentFirst: (installedLocation: string) => boolean,
 	overrides: ApplicationOverrides,
-	inPublishedShrinkwrap: (directory: string) => Promise<boolean>,
+	inPublishedShrinkwrap: (
+		directory: string,
+		location: string,
+	) => Promise<boolean>,
 	recordedOrigin: (
 		location: string,
 		manifest: PackageJson,
@@ -682,7 +730,11 @@ export async function readInstalledProvenance(
 			// The resolver checks these edges against the raw range, so their provenance must too.
 			const requirement =
 				childInBundle ||
-				(!root && (await inPublishedShrinkwrap(selected)))
+				(!root &&
+					(await inPublishedShrinkwrap(
+						selected,
+						installed.location,
+					)))
 					? requested
 					: override.spec;
 			if (!childInBundle && (!peer || root)) {

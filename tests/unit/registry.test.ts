@@ -39,14 +39,45 @@ afterEach(() => {
 /** Answers npm view with `value` and npm config get tag with `tag`. */
 function metadata(value: unknown, tag = "latest") {
 	command.mockImplementation((_file: string, args: string[]) =>
-		Promise.resolve({
-			stdout:
-				args[0] === "exec"
-					? `${JSON.stringify(tag)}\n`
-					: JSON.stringify(value),
-			stderr: "",
-		}),
+		tagRead(args)
+			? tagVersion(value, tag)
+			: Promise.resolve({
+					stdout: JSON.stringify(value),
+					stderr: "",
+				}),
 	);
+}
+
+/** npm view name version reads the configured tag; a missing tag is E404. */
+function tagRead(args: string[]): boolean {
+	return (
+		args[0] === "view" &&
+		!args[args.indexOf("--") + 1]!.slice(1).includes("@")
+	);
+}
+
+function tagVersion(rows: unknown, tag: string) {
+	const tags = [rows]
+		.flat()
+		.map(
+			(row) =>
+				(
+					row as
+						{ "dist-tags"?: Record<string, string> } | undefined
+				)?.["dist-tags"],
+		)
+		.find((entry) => entry?.[tag] !== undefined);
+	const version = tags?.[tag];
+	return version === undefined
+		? Promise.reject(
+				Object.assign(new Error("Command failed: npm view"), {
+					stdout: JSON.stringify({ error: { code: "E404" } }),
+				}),
+			)
+		: Promise.resolve({
+				stdout: JSON.stringify({ version, "dist-tags": tags }),
+				stderr: "",
+			});
 }
 
 /** Answers npm view by requested spec; an exact request reads its version from any answer. */
@@ -55,11 +86,8 @@ function views(
 	tag = "latest",
 ) {
 	command.mockImplementation((_file: string, args: string[]) => {
-		if (args[0] === "exec")
-			return Promise.resolve({
-				stdout: `${JSON.stringify(tag)}\n`,
-				stderr: "",
-			});
+		if (tagRead(args))
+			return tagVersion(Object.values(byRequest).flat(), tag);
 		const spec = args[args.indexOf("--") + 1]!;
 		const request = spec.slice(spec.lastIndexOf("@") + 1);
 		const exact = Object.values(byRequest)
@@ -334,8 +362,6 @@ describe("install registry metadata", () => {
 	it("keeps a usable wildcard tag when the other candidates cannot be read", async () => {
 		command.mockImplementation(
 			(_file: string, args: string[]) => {
-				if (args[0] === "exec")
-					return Promise.resolve({ stdout: '"latest"\n' });
 				if (args.includes("child@>=0.0.0"))
 					return Promise.reject(new Error("ETIMEDOUT"));
 				return Promise.resolve({
@@ -364,8 +390,6 @@ describe("install registry metadata", () => {
 	it("does not choose a deprecated wildcard tag if the other candidates cannot be read", async () => {
 		command.mockImplementation(
 			(_file: string, args: string[]) => {
-				if (args[0] === "exec")
-					return Promise.resolve({ stdout: '"latest"\n' });
 				if (args.includes("child@>=0.0.0"))
 					return Promise.reject(
 						new Error("private npm diagnostics"),
@@ -393,36 +417,41 @@ describe("install registry metadata", () => {
 	});
 
 	it.each([
-		{ printed: '"lts"\n', version: "1.0.0" },
-		// npm exec prints once per workspace selected by workspaces=true.
-		{ printed: '"lts"\n"lts"\n', version: "1.0.0" },
-		// npm exports only settings that differ from its defaults.
-		{ printed: "null\n", version: "1.2.0" },
-		// "undefined" is a valid dist-tag name, not an unset setting.
-		{ printed: '"undefined"\n', version: "1.1.0" },
-		{ printed: undefined, version: undefined },
+		// npm view applies .npmrc, workspace and environment settings itself.
+		{ answer: "1.0.0", version: "1.0.0" },
+		// npm install selects from the range alone when the tag does not exist.
+		{ answer: "E404", version: "1.2.0" },
+		{ answer: "EACCES", version: undefined },
 	])(
-		"reads npm's effective tag through npm exec in the project ($printed)",
-		async ({ printed, version }) => {
+		"reads the configured tag's version through npm view in the project ($answer)",
+		async ({ answer, version }) => {
 			const member = pathToFileURL("/workspace/packages/app/");
 			command.mockImplementation(
 				(_file: string, args: string[]) => {
-					if (args[0] === "exec")
-						return printed === undefined
-							? Promise.reject(
-									new Error("Command failed: npm exec"),
-								)
-							: Promise.resolve({ stdout: printed });
-					// The configured tag selects a lower version than the highest match.
-					const tags = {
-						latest: "1.2.0",
-						lts: "1.0.0",
-						undefined: "1.1.0",
-					};
+					if (tagRead(args))
+						return answer === "1.0.0"
+							? Promise.resolve({
+									stdout: JSON.stringify({
+										version: "1.0.0",
+										"dist-tags": {
+											lts: "1.0.0",
+											latest: "1.2.0",
+										},
+									}),
+								})
+							: Promise.reject(
+									Object.assign(
+										new Error("Command failed: npm view"),
+										{
+											stdout: JSON.stringify({
+												error: { code: answer },
+											}),
+										},
+									),
+								);
 					const rows = ["1.0.0", "1.1.0", "1.2.0"].map(
 						(entry) => ({
 							version: entry,
-							"dist-tags": tags,
 						}),
 					);
 					const specifier = args[args.indexOf("--") + 1];
@@ -454,11 +483,18 @@ describe("install registry metadata", () => {
 			// npm discovers the project from the application's own directory.
 			expect(command).toHaveBeenCalledWith(
 				expect.any(String),
-				expect.arrayContaining(["exec", "--call"]),
+				[
+					"view",
+					"--json",
+					"--",
+					"child",
+					"version",
+					"dist-tags",
+				],
 				expect.objectContaining({ cwd: member }),
 			);
 			for (const [, args] of command.mock.calls)
-				expect(["prefix", "config"]).not.toContain(
+				expect(["exec", "prefix", "config"]).not.toContain(
 					(args as string[])[0],
 				);
 		},
@@ -545,11 +581,6 @@ describe("install registry metadata", () => {
 	it("selects a wildcard when the configured tag does not exist", async () => {
 		command.mockImplementation(
 			(_file: string, args: string[]) => {
-				if (args[0] === "exec")
-					return Promise.resolve({
-						stdout: '"next"\n',
-						stderr: "",
-					});
 				// npm view child@* fails when the configured tag is missing.
 				if (args.includes("child@*"))
 					return Promise.reject(new Error("E404 no such tag"));

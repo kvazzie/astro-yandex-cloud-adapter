@@ -225,11 +225,14 @@ export async function readRegistryTarball(
 }
 
 /** Selects a version as npm install does, preferring a compatible, current latest tag. */
+// A tag name no registry can publish, so it never collides with a real one.
+const CONFIGURED_TAG = "\u0000configured";
+
 function npmSelection(
 	packageName: string,
 	requirement: string,
 	versions: readonly PublishedVersion[],
-	defaultTag: string,
+	configuredVersion: string | undefined,
 ): string | undefined {
 	const manifests = versions.filter(
 		(entry): entry is PublishedVersion & { version: string } =>
@@ -239,16 +242,20 @@ function npmSelection(
 		return pickManifest(
 			{
 				name: packageName,
-				"dist-tags": manifests.find(
-					(entry) => entry["dist-tags"],
-				)?.["dist-tags"],
+				// npm view resolved the configured tag; its name is not needed.
+				"dist-tags": configuredVersion
+					? { [CONFIGURED_TAG]: configuredVersion }
+					: {},
 				versions: Object.fromEntries(
 					manifests.map((entry) => [entry.version, entry]),
 				),
 			},
 			requirement,
 			// Engines are checked against the function runtime, not the build host.
-			{ defaultTag, nodeVersion: FUNCTION_NODE_VERSION },
+			{
+				defaultTag: CONFIGURED_TAG,
+				nodeVersion: FUNCTION_NODE_VERSION,
+			},
 		)?.version;
 	} catch {
 		return undefined;
@@ -363,66 +370,108 @@ async function selectRegistryVersion(
 			appRoot,
 			SELECTION_FIELDS,
 		).then(selectionRows);
-	// npm view name@* fails when the configured tag does not exist; the stable
-	// versions read below still give npm's selection.
-	let versions = await read(requirement).catch(
+	const changed = () =>
+		new Error(
+			`The npm registry changed while the "install" dependency strategy resolved ${packageName}@${requirement}. Run the build again.`,
+		);
+	// The tags that named npm's configured version, read again in the snapshot
+	// that supplies the candidates, so both come from one registry state.
+	const inSnapshot = (
+		configured: ConfiguredTag | undefined,
+		rows: readonly PublishedVersion[],
+	): string | undefined => {
+		const tags = rows.find((entry) => entry["dist-tags"])?.[
+			"dist-tags"
+		];
+		if (!configured || configured.names.length === 0 || !tags)
+			return configured?.version;
+		const values = new Set(
+			configured.names.map((name) => tags[name]),
+		);
+		if (values.size !== 1) throw changed();
+		return [...values][0];
+	};
+	// npm view name@* reads the configured tag's version, and fails when the
+	// tag does not exist; the stable versions read below still give npm's
+	// selection.
+	const versions = await read(requirement).catch(
 		(cause: unknown) => {
 			if (requirement !== "*") throw cause;
 			return [];
 		},
 	);
-	const tag = await configuredTag(appRoot);
-	// npm view name@* returns only the configured tag; npm install falls back to the
-	// other stable versions when that tag is deprecated or unusable.
-	if (requirement === "*") {
-		const head = versions.find((entry) => entry["dist-tags"])?.[
-			"dist-tags"
-		]?.[tag];
-		// npm view omits prereleases from >=0.0.0, so a prerelease tag target is
-		// requested beside the stable rows; semver collapses ">=0.0.0 || x" to "*".
-		let stable: PublishedVersion[];
-		try {
-			stable = await read(
-				head && semver.prerelease(head)
-					? `>=0.0.0-0 || ${head}`
-					: ">=0.0.0",
-			);
-		} catch (cause) {
-			// npm-pick-manifest takes a usable configured tag without reading
-			// other versions: not deprecated, with engines the runtime satisfies.
-			const row = versions.find(
-				({ version }) => version === head,
-			);
-			if (
-				head &&
-				row &&
-				!row.deprecated &&
-				(row.engines?.node === undefined ||
-					semver.satisfies(
-						FUNCTION_NODE_VERSION,
-						row.engines.node,
-						{
-							includePrerelease: true,
-						},
-					))
-			)
-				return head;
-			throw cause;
-		}
-		// Tags and manifests come from this read alone, never merged with the first.
-		const tagged = stable.find((entry) => entry["dist-tags"])?.[
-			"dist-tags"
-		]?.[tag];
+	if (requirement !== "*")
+		return npmSelection(
+			packageName,
+			requirement,
+			versions,
+			inSnapshot(
+				await configuredTag(packageName, appRoot),
+				versions,
+			),
+		);
+	// npm install falls back to the other stable versions when the configured
+	// tag is deprecated or unusable.
+	const row = versions.length === 1 ? versions[0] : undefined;
+	const head = row?.version;
+	// npm view omits prereleases from >=0.0.0, so a prerelease tag target is
+	// requested beside the stable rows; semver collapses ">=0.0.0 || x" to "*".
+	let stable: PublishedVersion[];
+	try {
+		stable = await read(
+			head && semver.prerelease(head)
+				? `>=0.0.0-0 || ${head}`
+				: ">=0.0.0",
+		);
+	} catch (cause) {
+		// npm-pick-manifest takes a usable configured tag without reading
+		// other versions: not deprecated, with engines the runtime satisfies.
 		if (
-			tagged !== undefined &&
-			!stable.some((entry) => entry.version === tagged)
+			head &&
+			row &&
+			!row.deprecated &&
+			(row.engines?.node === undefined ||
+				semver.satisfies(
+					FUNCTION_NODE_VERSION,
+					row.engines.node,
+					{
+						includePrerelease: true,
+					},
+				))
 		)
-			throw new Error(
-				`The npm registry changed while the "install" dependency strategy resolved ${packageName}@*. Run the build again.`,
-			);
-		versions = stable;
+			return head;
+		throw cause;
 	}
-	return npmSelection(packageName, requirement, versions, tag);
+	const tagged = inSnapshot(
+		head === undefined
+			? undefined
+			: configuredFrom(head, row?.["dist-tags"]),
+		stable,
+	);
+	if (
+		tagged !== undefined &&
+		!stable.some(({ version }) => version === tagged)
+	)
+		throw changed();
+	return npmSelection(packageName, requirement, stable, tagged);
+}
+
+interface ConfiguredTag {
+	version: string;
+	/** The dist-tags that named this version when npm selected it. */
+	names: string[];
+}
+
+function configuredFrom(
+	version: string,
+	tags: Record<string, string> | undefined,
+): ConfiguredTag {
+	return {
+		version,
+		names: Object.entries(tags ?? {})
+			.filter(([, value]) => value === version)
+			.map(([name]) => name),
+	};
 }
 
 /** npm view --json unwraps rows to a bare value when the first row has one field. */
@@ -436,37 +485,59 @@ function selectionRows(value: unknown): PublishedVersion[] {
 		);
 }
 
-/** Reads npm's configured default tag, which npm install prefers for ranges. */
-async function configuredTag(appRoot?: URL): Promise<string> {
+/**
+ * Reads the version npm's configured tag selects, as npm install prefers it
+ * inside a range. npm view applies the project's configuration, including
+ * workspace settings and environment overrides, as npm install does.
+ */
+async function configuredTag(
+	packageName: string,
+	appRoot?: URL,
+): Promise<ConfiguredTag | undefined> {
+	let stdout: string;
 	try {
-		// npm passes settings that differ from its defaults to the commands it runs,
-		// after loading project and workspace configuration as npm view does.
-		// Unlike npm prefix and npm config, npm exec accepts a configured workspace.
-		// A setting npm read from the environment stays under its original key,
-		// whose case npm ignores; the last one npm reads wins.
-		const { stdout } = await runNpm(
+		({ stdout } = await runNpm(
 			[
-				"exec",
-				"--call",
-				`node -p "JSON.stringify(Object.entries(process.env).filter(e => e[0].toLowerCase() == 'npm_config_tag').map(e => e[1]).pop() ?? null)"`,
+				"view",
+				"--json",
+				"--",
+				packageName,
+				"version",
+				"dist-tags",
 			],
 			appRoot,
-		);
-		// Each selected workspace prints the same project setting.
-		const line = stdout
-			.split(/\r?\n/)
-			.map((entry) => entry.trim())
-			.find(Boolean);
-		const tag =
-			line === undefined ? null : (JSON.parse(line) as unknown);
-		if (tag !== null && typeof tag !== "string")
-			throw new TypeError("Unexpected npm tag output");
-		return tag || "latest";
-	} catch {
+		));
+	} catch (cause) {
+		// npm reports a configured tag the package lacks as E404, and npm
+		// install then selects from the range alone.
+		const output = (cause as { stdout?: unknown }).stdout;
+		try {
+			const { error } = JSON.parse(
+				typeof output === "string" ? output : "",
+			) as { error?: { code?: unknown } };
+			if (error?.code === "E404") return undefined;
+		} catch {
+			// Unreadable output is reported below.
+		}
 		throw new Error(
-			'The "install" dependency strategy cannot read the configured npm tag. Check npm configuration and try again.',
+			`The "install" dependency strategy cannot read the configured npm tag of "${packageName}". Check npm configuration and network access and try again.`,
 		);
 	}
+	let row: unknown;
+	try {
+		row = JSON.parse(stdout);
+	} catch {
+		row = undefined;
+	}
+	const { version, "dist-tags": tags } = (row ?? {}) as {
+		version?: unknown;
+		"dist-tags"?: Record<string, string>;
+	};
+	if (typeof version !== "string")
+		throw new Error(
+			`The "install" dependency strategy cannot read the configured npm tag of "${packageName}". Check npm configuration and network access and try again.`,
+		);
+	return configuredFrom(version, tags);
 }
 
 async function requestMetadata<T>(

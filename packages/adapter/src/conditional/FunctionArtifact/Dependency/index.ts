@@ -111,7 +111,13 @@ export async function resolvePinnedRuntimeDependencies(
 				name: source.registryName ?? packageName,
 				version: source.version,
 			})) ??
-			(lock && locked?.resolved
+			// A package-lock.json row describes this package only while its
+			// identity and version match the installed one.
+			(lock &&
+			locked?.resolved &&
+			locked.version === source.version &&
+			(locked.name ?? packageName) ===
+				(source.registryName ?? packageName)
 				? {
 						resolved: locked.resolved,
 						directory: lock.directory,
@@ -178,11 +184,13 @@ export async function resolvePinnedRuntimeDependencies(
 	};
 	// npm's Edge.satisfiedBy checks the raw request when the target has its own
 	// published shrinkwrap or sits inside one.
-	// pnpm does not read the npm-shrinkwrap.json files of the packages it installs.
+	// pnpm does not read the npm-shrinkwrap.json files of the packages it
+	// installs, including ones it links from outside its installation.
 	const usesRawRequest = async (
 		directory: string,
+		location: string,
 	): Promise<boolean> =>
-		installationManager(directory) !== "pnpm" &&
+		installationManager(location) !== "pnpm" &&
 		((await existingRealPath(
 			join(directory, "npm-shrinkwrap.json"),
 		)) !== undefined ||
@@ -575,7 +583,10 @@ export async function resolvePinnedRuntimeDependencies(
 					const shrinkwrapped =
 						!inBundle &&
 						installed !== undefined &&
-						(await usesRawRequest(installed.directory));
+						(await usesRawRequest(
+							installed.directory,
+							installed.location,
+						));
 					const edgeSpec =
 						inBundle || shrinkwrapped ? range : override.spec;
 					// A raw bundled or shrinkwrapped request stays relative to its declarer.
@@ -1616,9 +1627,12 @@ function satisfiesGitRequest(
 		HostedRepository | undefined;
 	const requestedHost = request.hosted as
 		HostedRepository | undefined;
+	// npm-package-arg keeps a non-hosted URL's commit out of fetchSpec.
 	const sameRepository = lockedHost
 		? requestedHost?.ssh(options) === lockedHost.ssh(options)
-		: locked.fetchSpec === request.fetchSpec;
+		: locked.fetchSpec === request.fetchSpec &&
+			(options.noCommittish ||
+				locked.gitCommittish === request.gitCommittish);
 	return (
 		sameRepository &&
 		(!request.gitRange ||

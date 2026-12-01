@@ -123,6 +123,7 @@ export async function traceRuntimeDependencies(
             new Set([
               "node",
               "node-addons",
+              "module-sync",
               cjs ? "require" : "import",
               "default",
             ]),
@@ -157,8 +158,8 @@ export async function traceRuntimeDependencies(
   const { fileList, reasons } = await nodeFileTrace(entries, {
     base: root,
     // Node 22 also selects node-addons exports by default.
-    conditions: ["node", "node-addons"],
-    // Planned files may differ from the files on disk or not exist yet.
+    // Node 22.12, the oldest function runtime, also selects module-sync.
+    conditions: ["node", "node-addons", "module-sync"], // Planned files may differ from the files on disk or not exist yet.
     readFile: async (path) => {
       const file = planned.get(path);
       if (file?.contents !== undefined) return file.contents;
