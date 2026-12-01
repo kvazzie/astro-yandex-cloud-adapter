@@ -235,6 +235,72 @@ export async function readInstallationManagers(
 	};
 }
 
+/**
+ * Reads npm's hidden lockfile entry for an installed package. npm writes it on
+ * every install, including with --no-package-lock, to record its actual tree.
+ */
+export function createNpmOriginReader() {
+	type Entries = Record<
+		string,
+		{ version?: string; resolved?: string }
+	>;
+	const locks = new Map<string, Promise<Entries | undefined>>();
+	const read = async (directory: string) => {
+		try {
+			const lock = JSON.parse(
+				stripJsonBom(
+					await readFile(
+						join(
+							directory,
+							"node_modules",
+							".package-lock.json",
+						),
+						"utf8",
+					),
+				),
+			) as { packages?: Entries } | null;
+			return lock?.packages;
+		} catch (cause) {
+			// npm also ignores a missing or unreadable hidden lockfile.
+			if (
+				cause instanceof SyntaxError ||
+				["ENOENT", "ENOTDIR"].includes(
+					(cause as NodeJS.ErrnoException).code ?? "",
+				)
+			)
+				return undefined;
+			throw cause;
+		}
+	};
+	return async (
+		location: string,
+		version: string | undefined,
+	): Promise<
+		{ resolved: string; directory: string } | undefined
+	> => {
+		let directory = dirname(location);
+		while (true) {
+			let entries = locks.get(directory);
+			if (!entries) {
+				entries = read(directory);
+				locks.set(directory, entries);
+			}
+			const entry = (await entries)?.[
+				relative(directory, location).replaceAll("\\", "/")
+			];
+			// A different version means the hidden lockfile is stale for this slot.
+			if (entry)
+				return entry.version === version &&
+					typeof entry.resolved === "string"
+					? { resolved: entry.resolved, directory }
+					: undefined;
+			const parent = dirname(directory);
+			if (parent === directory) return undefined;
+			directory = parent;
+		}
+	};
+}
+
 /** pnpm 10's virtual store directory name for a lockfile key (dependency-path). */
 function pnpmStoreName(key: string, maxLength: number): string {
 	let path = key;
@@ -461,6 +527,7 @@ export async function readInstalledProvenance(
 	// edges can supply that slot through hoisting as well as by owning it.
 	const registryOwned = new Set<string>();
 	const inheritedLocal = new Set<string>();
+	const npmOrigin = createNpmOriginReader();
 	const visited = new Set<string>();
 	const manifests = new Map<
 		string,
@@ -580,7 +647,14 @@ export async function readInstalledProvenance(
 						satisfiesRequirement(name, requirement, {
 							name: installed.manifest.name,
 							version: installed.manifest.version,
-						}))
+						}) &&
+						// A satisfied range does not make npm's recorded local copy registry code.
+						!(
+							await npmOrigin(
+								installed.location,
+								installed.manifest.version,
+							)
+						)?.resolved.startsWith("file:"))
 				)
 					registryOwned.add(selected);
 				if (root)

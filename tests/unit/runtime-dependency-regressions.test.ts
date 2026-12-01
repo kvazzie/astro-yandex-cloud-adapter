@@ -326,6 +326,96 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
+	it.each([
+		{ importer: "a", recorded: true, stale: false },
+		{ importer: "a", recorded: false, stale: false },
+		{ importer: "a", recorded: true, stale: true },
+		{ importer: "provider", recorded: true, stale: false },
+	])(
+		"uses npm's hidden lockfile for a hoisted workspace tarball: $importer, recorded=$recorded, stale=$stale",
+		async ({ importer, recorded, stale }) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-hidden-lock-tarball-"),
+				),
+			);
+			try {
+				// Layout written by npm 10.9.0 install --no-package-lock for a
+				// workspace member with an optional file: tarball.
+				const tarball = "file:./vendor/leaf-1.0.0.tgz";
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						private: true,
+						workspaces: ["packages/*"],
+						dependencies: { a: "1.0.0", provider: "^1.0.0" },
+					},
+					"packages/a": {
+						name: "a",
+						version: "1.0.0",
+						optionalDependencies: { leaf: tarball },
+					},
+					"node_modules/provider": {
+						name: "provider",
+						version: "1.0.0",
+						dependencies: { leaf: "^1.0.0" },
+					},
+					"node_modules/leaf": {
+						name: "leaf",
+						version: "1.0.0",
+					},
+				});
+				await symlink(
+					join(root, "packages/a"),
+					join(root, "node_modules/a"),
+					"dir",
+				);
+				await writeFile(
+					join(root, "node_modules/.package-lock.json"),
+					JSON.stringify({
+						lockfileVersion: 3,
+						requires: true,
+						packages: {
+							"node_modules/a": {
+								resolved: "packages/a",
+								link: true,
+							},
+							"node_modules/leaf": {
+								version: stale ? "0.9.0" : "1.0.0",
+								resolved: recorded
+									? "file:packages/a/vendor/leaf-1.0.0.tgz"
+									: "https://registry.example.test/leaf-1.0.0.tgz",
+								optional: true,
+							},
+							"node_modules/provider": {
+								version: "1.0.0",
+								resolved:
+									"https://registry.example.test/provider-1.0.0.tgz",
+							},
+							"packages/a": {
+								version: "1.0.0",
+								optionalDependencies: { leaf: tarball },
+							},
+						},
+					}),
+				);
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set([importer]),
+					registryStub(),
+				);
+				const leaf = graph.find(({ name }) => name === "leaf");
+				if (recorded && !stale)
+					expect(leaf).toMatchObject({
+						localDirectory: join(root, "node_modules/leaf"),
+					});
+				else expect(leaf).toBeUndefined();
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("does not attribute a hoisted registry package to an omitted optional local fork", async () => {
 		const root = await mkdtemp(
 			join(tmpdir(), "yandex-hoisted-registry-"),

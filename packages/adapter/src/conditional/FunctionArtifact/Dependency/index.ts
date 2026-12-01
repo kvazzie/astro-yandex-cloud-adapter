@@ -20,6 +20,7 @@ import {
 	readInstalledProvenance,
 	readInstallationManagers,
 	readPnpmLocalBindings,
+	createNpmOriginReader,
 	inspectInstalledSource,
 	readInstalledBindingPath,
 	resolvePnpmCatalogs,
@@ -92,6 +93,7 @@ export async function resolvePinnedRuntimeDependencies(
 		await readInstallationManagers(appManifestPath);
 	const installationManager = (location: string) =>
 		installedAt(location)?.manager;
+	const npmOrigin = createNpmOriginReader();
 	const pnpmBindings = new Map<
 		string,
 		ReturnType<typeof readPnpmLocalBindings>
@@ -542,6 +544,7 @@ export async function resolvePinnedRuntimeDependencies(
 									name,
 									edgeSpec,
 									installedSource,
+									npmOrigin,
 								)) &&
 								!(await hasPnpmLocalBinding(
 									source.directory,
@@ -1412,6 +1415,7 @@ async function matchesOptionalLocalRequest(
 	name: string,
 	spec: string,
 	installed: InstalledSource,
+	npmOrigin: ReturnType<typeof createNpmOriginReader>,
 ): Promise<boolean> {
 	if (lock)
 		return ownsLockOnlyLocalChild(
@@ -1428,6 +1432,20 @@ async function matchesOptionalLocalRequest(
 			(await existingRealPath(request.path)) ===
 			installed.directory
 		);
+	// npm hoists a workspace member's tarball and records its origin only in
+	// the hidden lockfile when no package-lock.json is written.
+	if (request) {
+		const origin = await npmOrigin(
+			installed.location,
+			installed.version,
+		);
+		if (
+			origin?.resolved.startsWith("file:") &&
+			localRequestPath(name, origin.resolved, origin.directory)
+				?.path === request.path
+		)
+			return true;
+	}
 	// A nested installation belongs to the package declaring the edge. Without
 	// a lock or matching local path, an ancestor's slot is not ownership evidence.
 	return (
