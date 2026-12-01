@@ -120,13 +120,14 @@ export async function resolvePinnedRuntimeDependencies(
 		// npm's fresh hidden lockfile describes the installed tree; package-lock.json
 		// can predate it.
 		const locked = activeLockEntry(source.location);
+		const current = await npmOrigin(source.location, {
+			name: source.registryName ?? packageName,
+			version: source.version,
+		});
+		// A package-lock.json row describes this package only while its
+		// identity and version match the installed one.
 		const origin =
-			(await npmOrigin(source.location, {
-				name: source.registryName ?? packageName,
-				version: source.version,
-			})) ??
-			// A package-lock.json row describes this package only while its
-			// identity and version match the installed one.
+			current ??
 			(lock &&
 			locked?.resolved &&
 			locked.version === source.version &&
@@ -144,7 +145,15 @@ export async function resolvePinnedRuntimeDependencies(
 				origin.resolved,
 				origin.directory,
 			);
-		return archive?.type === "file"
+		if (archive?.type !== "file") return source.directory;
+		// package-lock.json can predate the install, and a registry copy can
+		// share the locked archive's version: only matching contents prove it.
+		return current ||
+			(await sourceMatches(
+				archive.path,
+				"file",
+				source.directory,
+			))
 			? dirname(archive.path)
 			: source.directory;
 	};
@@ -357,6 +366,17 @@ export async function resolvePinnedRuntimeDependencies(
 					current.resolved,
 					current.directory,
 				)?.path === request.path
+			);
+		// npm's rows say nothing about a pnpm slot; only its contents can show
+		// that the requested source supplied it.
+		if (installationManager(installed.location) === "pnpm")
+			return (
+				request !== undefined &&
+				(await sourceMatches(
+					request.path,
+					request.type,
+					installed.directory,
+				))
 			);
 		return ownsLockOnlyLocalChild(
 			lock,
@@ -1689,13 +1709,13 @@ async function matchesOptionalLocalRequest(
 		);
 	if (request?.type === "directory") return false;
 	// A nested installation belongs to the package declaring the edge. Without
-	// a lock or matching local path, an ancestor's slot is not ownership evidence.
-	if (
-		ownerDirectory === undefined ||
-		installed.location !==
-			join(ownerDirectory, "node_modules", name)
-	)
-		return false;
+	// a lock or matching local path, an ancestor's slot is not ownership
+	// evidence, but npm can hoist the requested archive there.
+	const nested =
+		ownerDirectory !== undefined &&
+		installed.location ===
+			join(ownerDirectory, "node_modules", name);
+	if (!nested && request === undefined) return false;
 	// Without install records, the requested tarball must name this copy.
 	return (
 		request === undefined ||

@@ -390,6 +390,26 @@ describe("install registry metadata", () => {
 		});
 	});
 
+	it("rejects a wildcard tag that moved while the other candidates could not be read", async () => {
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args.includes("child@>=0.0.0"))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				// latest moved to 3.0.0 after npm view child@* reported 2.0.0.
+				const version = tagRead(args) ? "3.0.0" : "2.0.0";
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version,
+						"dist-tags": { latest: version },
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).rejects.toThrow(/registry changed/);
+	});
+
 	it("does not choose a deprecated wildcard tag if the other candidates cannot be read", async () => {
 		command.mockImplementation(
 			(_file: string, args: string[]) => {
@@ -633,6 +653,29 @@ describe("install registry metadata", () => {
 		},
 	);
 
+	it.each(["=1.2.0", "v1.2.0"])(
+		"reads a loose exact version %s without npm's configured tag",
+		async (requirement) => {
+			command.mockImplementation(
+				(_file: string, args: string[]) =>
+					tagRead(args)
+						? Promise.reject(new Error("ETIMEDOUT"))
+						: Promise.resolve({
+								stdout: JSON.stringify({ version: "1.2.0" }),
+								stderr: "",
+							}),
+			);
+			await expect(
+				npmRegistry.resolve("child", requirement),
+			).resolves.toMatchObject({ version: "1.2.0" });
+			expect(
+				command.mock.calls.some(([, args]) =>
+					tagRead(args as string[]),
+				),
+			).toBe(false);
+		},
+	);
+
 	it("does not read npm's configured tag for an explicit tag request", async () => {
 		const tags = { latest: "1.0.0", beta: "1.1.0" };
 		command.mockImplementation(
@@ -805,11 +848,9 @@ describe("install registry metadata", () => {
 	it("selects a wildcard when the configured tag does not exist", async () => {
 		command.mockImplementation(
 			(_file: string, args: string[]) => {
-				// npm view child@* fails when the configured tag is missing, and
-				// npm view child reports that absence as E404.
-				if (args.includes("child@*"))
-					return Promise.reject(new Error("E404 no such tag"));
-				if (tagRead(args))
+				// npm 10.9.0 reports the missing configured tag as the same
+				// structured E404 for npm view child@* and npm view child.
+				if (args.includes("child@*") || tagRead(args))
 					return Promise.reject(
 						Object.assign(
 							new Error("Command failed: npm view"),
@@ -838,8 +879,8 @@ describe("install registry metadata", () => {
 		});
 	});
 
-	it("selects tags and manifests from one registry snapshot", async () => {
-		// The tag moved between the two reads.
+	it("rejects a candidate snapshot that disagrees with both tag reads", async () => {
+		// Both configured-tag reads name 1.0.0; only the snapshot names 1.1.0.
 		views({
 			"*": {
 				version: "1.0.0",
@@ -855,11 +896,9 @@ describe("install registry metadata", () => {
 				{ version: "1.2.0", "dist-tags": { latest: "1.1.0" } },
 			],
 		});
-		expect(
-			await npmRegistry.resolve("child", "*"),
-		).toMatchObject({
-			version: "1.1.0",
-		});
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).rejects.toThrow(/registry changed/);
 	});
 
 	it("selects a prerelease wildcard tag from the snapshot that lists it", async () => {

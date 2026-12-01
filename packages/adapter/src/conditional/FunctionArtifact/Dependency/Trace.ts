@@ -156,6 +156,9 @@ export async function traceRuntimeDependencies(
   const moduleEdges = new Map<string, Set<string>>();
   const esmTargets = new Set<string>();
   const loads: { parent: string; target: string; request: ModuleRequest }[] = [];
+  // The package.json whose imports map selected a "#" target: Node reads it
+  // again when the artifact runs.
+  const scopes: { parent: string; manifest: string }[] = [];
   const entries = [...planned.keys()].filter((path) => javaScript.test(path));
   // nft keeps each analyzed file's static asset reads, including JavaScript
   // files it emits as dependencies, in its analysis cache.
@@ -188,6 +191,8 @@ export async function traceRuntimeDependencies(
       const selection = specifier.startsWith("#")
         ? await importsTarget(specifier, parent, cjsResolve)
         : undefined;
+      if (selection)
+        scopes.push({ parent, manifest: join(selection.scope, "package.json") });
       const mapped = barePackageName(selection?.target ?? "");
       let resolved: Awaited<ReturnType<typeof resolve>>;
       // Node resolves a relative ES module specifier as a URL, so its query and
@@ -315,6 +320,17 @@ export async function traceRuntimeDependencies(
     traced.add(manifest);
     parentsOf.set(manifest, [...(parentsOf.get(manifest) ?? []), path]);
   }
+  for (const scope of scopes) {
+    const [parent, manifest] = await Promise.all([
+      canonical(scope.parent),
+      canonical(scope.manifest),
+    ]);
+    if (!modules.has(parent) || inServer(manifest)) continue;
+    traced.add(manifest);
+    parentsOf.set(manifest, [
+      ...new Set([...(parentsOf.get(manifest) ?? []), parent]),
+    ]);
+  }
   const packages = new Set(
     imports.filter(({ parent }) => modules.has(parent)).map(({ name }) => name),
   );
@@ -376,12 +392,16 @@ function selectImport(
     if (value === null) return null;
     // Node inserts the capture literally, "$" included.
     if (typeof value === "string") return value.replaceAll("*", () => match);
+    // Node blocks with an empty array, or one whose entries end without a
+    // target after a null one; entries that match nothing fall through.
     if (Array.isArray(value)) {
+      let blocked = value.length === 0;
       for (const entry of value) {
         const selected = pick(entry);
         if (typeof selected === "string") return selected;
+        if (selected === null) blocked = true;
       }
-      return undefined;
+      return blocked ? null : undefined;
     }
     if (value && typeof value === "object")
       for (const [condition, entry] of Object.entries(value))

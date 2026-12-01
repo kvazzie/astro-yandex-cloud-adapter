@@ -113,10 +113,21 @@ export async function installedFromArchive(
 		return false;
 	}
 	if (!files.has("package.json")) return false;
+	const root = await realpath(directory).catch(() => undefined);
+	if (root === undefined) return false;
 	for (const [path, contents] of files) {
-		const installed = await readFile(
-			join(directory, path),
-		).catch(() => undefined);
+		// npm extracts entries inside the package and never as links, so an
+		// entry that leaves the folder, or reaches outside it, is not its copy.
+		if (posix.isAbsolute(path) || path.split("/").includes(".."))
+			return false;
+		const real = await realpath(join(root, path)).catch(
+			() => undefined,
+		);
+		if (real === undefined || real !== join(root, path))
+			return false;
+		const installed = await readFile(real).catch(
+			() => undefined,
+		);
 		if (!installed?.equals(contents)) return false;
 	}
 	return true;
@@ -392,11 +403,15 @@ async function verifyTracedFilesArePacked(
 		// lookup must find its owner, and a path must keep its layout.
 		for (const parent of loaders) {
 			const recorded = await recordedFor(parent);
-			// nft adds an owner's manifest for Node's package lookup, with no
-			// request from the loader; an asset read of it is recorded by path.
+			// nft adds an owner's manifest, and the link to its folder, for Node's
+			// package lookup with no request from the loader; the files loaded
+			// through that folder carry their own requests and are checked below.
 			if (
 				recorded.length === 0 &&
-				owners.some(({ inner }) => inner === "package.json")
+				owners.some(
+					({ inner }) =>
+						inner === "package.json" || inner === "",
+				)
 			)
 				continue;
 			// A file nft emits without a recorded request is checked by path.

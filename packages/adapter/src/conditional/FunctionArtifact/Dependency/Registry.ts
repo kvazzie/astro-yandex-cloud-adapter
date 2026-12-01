@@ -303,7 +303,9 @@ async function fetchRegistryMetadata(
 	requirement: string,
 	appRoot?: URL,
 ): Promise<RegistryVersionMetadata> {
-	const exact = semver.valid(requirement);
+	// npm-package-arg reads a loose version such as =1.2.3 or v1.2.3 as an
+	// exact version, which npm-pick-manifest takes without any tag.
+	const exact = semver.valid(requirement, { loose: true });
 	let version = exact ?? undefined;
 	let metadata: PublishedVersion | undefined;
 	if (exact) {
@@ -410,11 +412,14 @@ async function selectOnce(
 		];
 		if (!configured || configured.names.length === 0 || !tags)
 			return configured?.version;
-		const values = new Set(
-			configured.names.map((name) => tags[name]),
-		);
-		if (values.size !== 1) throw changed();
-		return [...values][0];
+		// Both tag reads agree, so a snapshot naming another version is stale.
+		if (
+			configured.names.some(
+				(name) => tags[name] !== configured.version,
+			)
+		)
+			throw changed();
+		return configured.version;
 	};
 	// npm's configured tag, read again after the candidates: a tag that moved,
 	// appeared or disappeared in between makes the reads incoherent.
@@ -481,8 +486,11 @@ async function selectOnce(
 						includePrerelease: true,
 					},
 				))
-		)
+		) {
+			// The configured tag must still name the version npm would take.
+			await unchanged(configured);
 			return head;
+		}
 		throw cause;
 	}
 	await unchanged(configured);

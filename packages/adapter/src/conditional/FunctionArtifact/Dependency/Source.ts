@@ -203,6 +203,9 @@ export async function readInstallationManagers(
 	) => { directory: string; manager: "npm" | "pnpm" } | undefined
 > {
 	const inherited = new Map<string, "npm" | "pnpm">();
+	// A pnpm virtual store outside node_modules, such as the global virtual
+	// store, holds the slots of the node_modules folder that links to it.
+	const stores = new Map<string, string>();
 	for (const modules of createRequire(
 		appManifestPath,
 	).resolve.paths("package.json") ?? []) {
@@ -214,6 +217,17 @@ export async function readInstallationManagers(
 				if (!(await stat(join(modules, marker))).isFile())
 					continue;
 				inherited.set(modules, manager);
+				if (manager === "pnpm") {
+					const { virtualStoreDir } = (parseYaml(
+						await readFile(join(modules, marker), "utf8"),
+					) ?? {}) as { virtualStoreDir?: unknown };
+					const store =
+						typeof virtualStoreDir === "string"
+							? resolve(modules, virtualStoreDir)
+							: undefined;
+					if (store && !stores.has(store))
+						stores.set(store, modules);
+				}
 				break;
 			} catch (cause) {
 				if (
@@ -225,18 +239,23 @@ export async function readInstallationManagers(
 			}
 		}
 	}
+	const contains = (directory: string, location: string) => {
+		const path = relative(directory, location);
+		return (
+			path !== "" &&
+			path !== ".." &&
+			!path.startsWith("../") &&
+			!path.startsWith("..\\") &&
+			!isAbsolute(path)
+		);
+	};
 	return (installedLocation) => {
-		for (const [modules, manager] of inherited) {
-			const path = relative(modules, installedLocation);
-			if (
-				path &&
-				path !== ".." &&
-				!path.startsWith("../") &&
-				!path.startsWith("..\\") &&
-				!isAbsolute(path)
-			)
+		for (const [modules, manager] of inherited)
+			if (contains(modules, installedLocation))
 				return { directory: modules, manager };
-		}
+		for (const [store, modules] of stores)
+			if (contains(store, installedLocation))
+				return { directory: modules, manager: "pnpm" };
 		return undefined;
 	};
 }
@@ -421,21 +440,43 @@ export async function readPnpmLocalBindings(modules: string) {
 			string,
 			{ resolution?: { directory?: string } }
 		>;
-		snapshots?: Record<
-			string,
-			{ optionalDependencies?: Record<string, string> }
-		>;
+		importers?: Record<string, Edges>;
+		snapshots?: Record<string, Edges>;
 	} | null;
-	let lock: PnpmLock = null;
-	try {
-		lock = parseYaml(
-			await readFile(join(virtualStore, "lock.yaml"), "utf8"),
-		) as PnpmLock;
-	} catch (cause) {
-		if ((cause as NodeJS.ErrnoException).code !== "ENOENT")
-			throw cause;
-	}
-	const snapshots = lock?.snapshots ?? {};
+	type Edges = {
+		dependencies?: Record<string, string | { version?: string }>;
+		devDependencies?: Record<
+			string,
+			string | { version?: string }
+		>;
+		optionalDependencies?: Record<
+			string,
+			string | { version?: string }
+		>;
+	};
+	const readLock = async (path: string) => {
+		try {
+			return parseYaml(await readFile(path, "utf8")) as PnpmLock;
+		} catch (cause) {
+			if ((cause as NodeJS.ErrnoException).code !== "ENOENT")
+				throw cause;
+			return undefined;
+		}
+	};
+	// pnpm's global virtual store keeps the project's current lockfile in
+	// node_modules/.pnpm and names each store folder by a graph hash.
+	let lock = await readLock(join(virtualStore, "lock.yaml"));
+	const global =
+		lock === undefined &&
+		virtualStore !== join(modules, ".pnpm") &&
+		(lock = await readLock(
+			join(modules, ".pnpm", "lock.yaml"),
+		)) !== undefined;
+	lock ??= null;
+	const snapshots = (lock?.snapshots ?? {}) as Record<
+		string,
+		{ optionalDependencies?: Record<string, string> }
+	>;
 	const storeModules = (directory: string) => {
 		const parent = dirname(directory);
 		return basename(parent).startsWith("@")
@@ -446,7 +487,53 @@ export async function readPnpmLocalBindings(modules: string) {
 		directory: string,
 		location: string,
 	) => string | undefined;
-	if (
+	if (global) {
+		// Follow the installed links from each importer through the locked
+		// graph: each store folder is the one its locked reference links to.
+		const entries = new Map<string, string>();
+		const keyOf = (name: string, reference: string) =>
+			lock?.snapshots?.[`${name}@${reference}`]
+				? `${name}@${reference}`
+				: lock?.snapshots?.[reference]
+					? reference
+					: undefined;
+		const pending: [Edges | undefined, string][] =
+			Object.entries(lock?.importers ?? {}).map(
+				([path, edges]) => [
+					edges,
+					resolve(lockRoot, path, "node_modules"),
+				],
+			);
+		while (pending.length) {
+			const [edges, from] = pending.pop()!;
+			for (const group of [
+				edges?.dependencies,
+				edges?.devDependencies,
+				edges?.optionalDependencies,
+			])
+				for (const [name, value] of Object.entries(
+					group ?? {},
+				)) {
+					const reference =
+						typeof value === "string" ? value : value.version;
+					const key = reference && keyOf(name, reference);
+					if (!key) continue;
+					const real = await realpath(join(from, name)).catch(
+						() => undefined,
+					);
+					if (real === undefined) continue;
+					const entry = dirname(storeModules(real));
+					if (entries.has(entry)) continue;
+					entries.set(entry, key);
+					pending.push([
+						lock?.snapshots?.[key],
+						storeModules(real),
+					]);
+				}
+		}
+		locator = (directory) =>
+			entries.get(dirname(storeModules(directory)));
+	} else if (
 		metadata?.nodeLinker === "hoisted" &&
 		metadata.hoistedLocations
 	) {
