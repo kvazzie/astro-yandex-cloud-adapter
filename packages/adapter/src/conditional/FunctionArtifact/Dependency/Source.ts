@@ -522,7 +522,9 @@ export async function readPnpmLocalBindings(modules: string) {
 			? reference.slice(packageName.length + 1)
 			: reference;
 		if (
-			!parseRuntimeRequirement(slot, spec).local ||
+			// A registry reference's peer suffix can contain "/", as in
+			// 1.0.0(@scope/peer@2.0.0); classify the reference without it.
+			!parseRuntimeRequirement(slot, withoutPeers(spec)).local ||
 			(!aliased &&
 				childKey !== `${slot}@${reference}` &&
 				childKey !== `${packageName}@${reference}`)
@@ -622,10 +624,11 @@ export async function readInstalledProvenance(
 		location: string,
 		manifest: PackageJson,
 	) => Promise<"local" | "other" | undefined>,
-	localSourceExists: (
+	localSourceMatches: (
 		name: string,
 		requirement: string,
 		directory: string,
+		manifest: PackageJson,
 	) => Promise<boolean>,
 ): Promise<ReadonlyMap<string, BindingProvenance>> {
 	const applicationDirectory = fileURLToPath(applicationRoot);
@@ -760,10 +763,11 @@ export async function readInstalledProvenance(
 					inheritedLocal.add(selected);
 					if (
 						origin === undefined &&
-						(await localSourceExists(
+						(await localSourceMatches(
 							name,
 							requirement,
 							directory,
+							installed.manifest,
 						))
 					)
 						presentLocal.add(selected);

@@ -6,6 +6,7 @@ import {
 	writeFile,
 	realpath,
 	utimes,
+	readFile,
 } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -19,7 +20,28 @@ import { resolvePinnedRuntimeDependencies } from "../../packages/adapter/src/con
 import { planLocalArchives } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Archive.ts";
 import { formatNpmLockfile } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Metadata.ts";
 import type { RegistryVersionMetadata } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
+import {
+	isRegistryAlias,
+	parseRegistryRequirement,
+} from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
 import { traceRuntimeDependencies } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Trace.ts";
+
+/** Packs a package folder with npm, as a local tarball request names it. */
+async function packed(directory: string): Promise<Buffer> {
+	const { stdout } = await promisify(execFile)(
+		"npm",
+		[
+			"pack",
+			"--json",
+			"--ignore-scripts",
+			"--pack-destination",
+			directory,
+		],
+		{ cwd: directory },
+	);
+	const [entry] = JSON.parse(stdout) as { filename: string }[];
+	return readFile(join(directory, entry!.filename));
+}
 
 function resolveWithLocalSources(
 	...args: Parameters<typeof resolvePinnedRuntimeDependencies>
@@ -1003,9 +1025,9 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
-	it.each([true, false])(
-		"delivers an unrecorded hoisted copy whose local source is present (present=%s)",
-		async (present) => {
+	it.each(["matching", "different", "empty", "absent"] as const)(
+		"delivers an unrecorded hoisted copy only from a matching local source (%s)",
+		async (source) => {
 			const root = await realpath(
 				await mkdtemp(
 					join(tmpdir(), "yandex-unrecorded-local-copy-"),
@@ -1035,13 +1057,24 @@ describe("runtime dependency regressions", () => {
 						name: "leaf",
 						version: "1.0.0",
 					},
+					// The tarball's own package, which may differ from the copy.
+					fork: {
+						name: "leaf",
+						version: source === "different" ? "1.1.0" : "1.0.0",
+					},
 				});
 				// No npm or pnpm install record describes node_modules/leaf.
-				if (present) {
+				const tarball = join(
+					root,
+					"node_modules/vendor/leaf.tgz",
+				);
+				if (source !== "absent") {
 					await mkdir(join(root, "node_modules/vendor"));
 					await writeFile(
-						join(root, "node_modules/vendor/leaf.tgz"),
-						"",
+						tarball,
+						source === "empty"
+							? ""
+							: await packed(join(root, "fork")),
 					);
 				}
 				const graph = await resolveWithLocalSources(
@@ -1050,7 +1083,7 @@ describe("runtime dependency regressions", () => {
 					registryStub(),
 				);
 				const leaf = graph.find(({ name }) => name === "leaf");
-				if (present)
+				if (source === "matching")
 					expect(leaf).toMatchObject({
 						localDirectory: join(root, "node_modules/leaf"),
 					});
@@ -1374,6 +1407,252 @@ describe("runtime dependency regressions", () => {
 			});
 		} finally {
 			await rm(workspace, { recursive: true, force: true });
+		}
+	});
+
+	it.each(["absent", "matching"] as const)(
+		"needs the requested tarball to name a nested optional copy without install records (%s)",
+		async (tarball) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-nested-tarball-identity-"),
+				),
+			);
+			try {
+				const leaf = "node_modules/carrier/node_modules/leaf";
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						version: "1.0.0",
+						dependencies: { carrier: "1.0.0" },
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						optionalDependencies: { leaf: "file:./new.tgz" },
+					},
+					[leaf]: { name: "leaf", version: "1.0.0" },
+					fork: { name: "leaf", version: "1.0.0" },
+				});
+				if (tarball === "matching")
+					await writeFile(
+						join(root, "node_modules/carrier/new.tgz"),
+						await packed(join(root, "fork")),
+					);
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				);
+				const nested = graph.find(({ name }) => name === "leaf");
+				if (tarball === "matching")
+					expect(nested).toMatchObject({
+						localDirectory: join(root, leaf),
+						optional: true,
+					});
+				else expect(nested).toBeUndefined();
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("keeps npm's current registry origin over an older package-lock.json fork row", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-current-registry-origin-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": {
+					name: "app",
+					version: "1.0.0",
+					dependencies: { ms: "^2.1.0" },
+				},
+				"node_modules/ms": { name: "ms", version: "2.1.3" },
+			});
+			await writeFile(
+				join(root, "package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"": { name: "app", version: "1.0.0" },
+						"node_modules/ms": {
+							version: "2.1.3",
+							resolved: "file:fork.tgz",
+						},
+					},
+				}),
+			);
+			await writeFile(
+				join(root, "node_modules/.package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					requires: true,
+					packages: {
+						"node_modules/ms": {
+							version: "2.1.3",
+							resolved:
+								"https://registry.example.test/ms-2.1.3.tgz",
+						},
+					},
+				}),
+			);
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/`),
+				new Set(["ms"]),
+				registryStub(),
+			);
+			const ms = graph.find(({ name }) => name === "ms");
+			expect(ms?.localDirectory).toBeUndefined();
+			expect(ms?.resolved).toBe(
+				"https://registry.example.test/ms-2.1.3.tgz",
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not take a pnpm registry reference with a scoped peer for a local request", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-pnpm-scoped-peer-ref-"),
+			),
+		);
+		try {
+			const store = "node_modules/.pnpm";
+			const carrier = `${store}/carrier@file+..+carrier/node_modules/carrier`;
+			const reference = "1.0.0(@scope/peer@2.0.0)";
+			const child = `${store}/child@1.0.0_@scope+peer@2.0.0/node_modules/child`;
+			await writeManifests(root, {
+				"": { dependencies: { carrier: "file:../carrier" } },
+				// The owner changed its request after pnpm installed the registry child.
+				[carrier]: {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: { child: "file:./child.tgz" },
+				},
+				[child]: { name: "child", version: "1.0.0" },
+			});
+			await symlink(
+				join(root, carrier),
+				join(root, "node_modules/carrier"),
+				"dir",
+			);
+			await symlink(
+				join(root, child),
+				resolve(root, carrier, "../child"),
+				"dir",
+			);
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "isolated",
+					virtualStoreDir: ".pnpm",
+					virtualStoreDirMaxLength: 120,
+				}),
+			);
+			await writeFile(
+				join(root, store, "lock.yaml"),
+				JSON.stringify({
+					packages: {
+						"carrier@file:../carrier": {
+							resolution: { directory: "../carrier" },
+						},
+					},
+					snapshots: {
+						"carrier@file:../carrier": {
+							optionalDependencies: { child: reference },
+						},
+						[`child@${reference}`]: { optional: true },
+					},
+				}),
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "child"),
+			).toBeUndefined();
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps a pnpm hoisted optional Git package pinned to its commit", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-pnpm-hoisted-git-")),
+		);
+		try {
+			const commit = "0123456789abcdef0123456789abcdef01234567";
+			const reference = `https://codeload.github.com/owner/leaf/tar.gz/${commit}`;
+			await writeManifests(root, {
+				"": { dependencies: { carrier: "file:../carrier" } },
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: {
+						leaf: `github:owner/leaf#${commit}`,
+					},
+				},
+				"node_modules/leaf": { name: "leaf", version: "1.0.0" },
+			});
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					virtualStoreDir: ".pnpm",
+					hoistedLocations: {
+						"carrier@file:../carrier": ["node_modules/carrier"],
+						[`leaf@${reference}`]: ["node_modules/leaf"],
+					},
+				}),
+			);
+			await mkdir(join(root, "node_modules/.pnpm"));
+			await writeFile(
+				join(root, "node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					snapshots: {
+						"carrier@file:../carrier": {
+							optionalDependencies: { leaf: reference },
+						},
+						[`leaf@${reference}`]: { optional: true },
+					},
+				}),
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "leaf"),
+			).toMatchObject({
+				localDirectory: join(root, "node_modules/leaf"),
+				optional: true,
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("reads npm: aliases case-insensitively, as npm-package-arg does", () => {
+		for (const spelling of ["npm:", "NPM:"]) {
+			expect(isRegistryAlias(`${spelling}leaf@2.0.0`)).toBe(
+				true,
+			);
+			expect(
+				parseRegistryRequirement(
+					"other",
+					`${spelling}leaf@2.0.0`,
+				),
+			).toEqual({
+				name: "leaf",
+				requirement: "2.0.0",
+			});
 		}
 	});
 
@@ -3099,6 +3378,174 @@ describe("runtime dependency regressions", () => {
 			expect(trace.files).toContain(
 				join(root, "node_modules/sync-dep/index.js"),
 			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("checks an asset read by the reader, not by another package that imports the file", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-archive-asset-reader-"),
+			),
+		);
+		try {
+			// A is deeper than its emitted slot, so a path check from A would fail.
+			const localDirectory = join(root, "packages/group/a");
+			const owner = join(root, "node_modules/b");
+			await writeManifests(root, {
+				"packages/group/a": {
+					name: "a",
+					version: "1.0.0",
+					exports: "./index.mjs",
+				},
+				"node_modules/c": {
+					name: "c",
+					version: "1.0.0",
+					exports: "./index.mjs",
+				},
+				"node_modules/b": {
+					name: "b",
+					version: "1.0.0",
+					exports: { "./data.json": "./data.json" },
+				},
+			});
+			await writeFile(join(owner, "data.json"), "{}");
+			await writeFile(
+				join(localDirectory, "index.mjs"),
+				"import 'b/data.json' with { type: 'json' };",
+			);
+			await writeFile(
+				join(root, "node_modules/c/index.mjs"),
+				"import { readFileSync } from 'node:fs'; readFileSync(new URL('../b/data.json', import.meta.url));",
+			);
+			await mkdir(join(root, "node_modules/a", ".."), {
+				recursive: true,
+			});
+			await symlink(
+				localDirectory,
+				join(root, "node_modules/a"),
+				"dir",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[
+					{
+						path: "index.mjs",
+						contents: "import 'a'; import 'c';",
+					},
+				],
+				pathToFileURL(`${output}/`),
+			);
+			await expect(
+				planLocalArchives(
+					[
+						{
+							name: "a",
+							version: "1.0.0",
+							location: "node_modules/a",
+							localDirectory,
+						},
+						{
+							name: "b",
+							version: "1.0.0",
+							location: "node_modules/b",
+							installedDirectory: owner,
+						},
+						{
+							name: "c",
+							version: "1.0.0",
+							location: "node_modules/c",
+							installedDirectory: join(root, "node_modules/c"),
+						},
+					],
+					trace,
+				),
+			).resolves.toBeDefined();
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("records an imports-map package that nft cannot resolve", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-imports-wildcard-external-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"node_modules/example-runtime": {
+					name: "example-runtime",
+					version: "1.0.0",
+				},
+			});
+			await writeFile(
+				join(root, "node_modules/example-runtime/feature.js"),
+				"module.exports = 1;",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			// nft does not resolve an external target behind a wildcard key.
+			const trace = await traceRuntimeDependencies(
+				[
+					{
+						path: "package.json",
+						contents: JSON.stringify({
+							imports: { "#dep/*": "example-runtime/*" },
+						}),
+					},
+					{
+						path: "index.mjs",
+						contents: "import '#dep/feature.js';",
+					},
+				],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.packages).toEqual(
+				new Set(["example-runtime"]),
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("records a static JavaScript read only as a module load, as the pinned tracer does", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-trace-js-read-")),
+		);
+		try {
+			await writeManifests(root, {
+				"node_modules/local": {
+					name: "local",
+					version: "1.0.0",
+					exports: "./index.mjs",
+				},
+				"node_modules/b": { name: "b", version: "1.0.0" },
+			});
+			await writeFile(
+				join(root, "node_modules/b/index.js"),
+				"module.exports = 1;",
+			);
+			await writeFile(
+				join(root, "node_modules/local/index.mjs"),
+				"import 'b/index.js'; import { readFileSync } from 'node:fs'; readFileSync(new URL('../b/index.js', import.meta.url));",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[{ path: "index.mjs", contents: "import 'local';" }],
+				pathToFileURL(`${output}/`),
+			);
+			// nft emits a JavaScript asset as a dependency; ADR 0011 covers loads
+			// static analysis does not attribute.
+			expect(trace.files).toContain(
+				join(root, "node_modules/b/index.js"),
+			);
+			expect(
+				trace.assets.has(join(root, "node_modules/b/index.js")),
+			).toBe(false);
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}

@@ -92,6 +92,23 @@ function packedFiles(bytes: Buffer): Map<string, Buffer> {
 	throw new Error("Invalid npm tarball end marker.");
 }
 
+/** Reads the package.json of an npm tarball without extracting it. */
+export function readPackedManifest(
+	bytes: Buffer,
+): { name?: unknown; version?: unknown } | undefined {
+	try {
+		const manifest = packedFiles(bytes).get("package.json");
+		return manifest
+			? (JSON.parse(stripJsonBom(manifest.toString("utf8"))) as {
+					name?: unknown;
+					version?: unknown;
+				})
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /** Lists required peers of the bundled tree that its tarball does not provide. */
 export function externalBundledPeers(
 	bytes: Buffer,
@@ -334,14 +351,20 @@ async function verifyTracedFilesArePacked(
 				`The local runtime package at ${directory} loads ${file}, which is outside the package and absent from its npm archive. Move the file into the package or depend on its own package.`,
 			);
 		const real = await realpath(file).catch(() => file);
+		const recordedFor = async (parent: string) =>
+			requests
+				.get(real)
+				?.get(await realpath(parent).catch(() => parent)) ?? [];
+		// nft records an asset by file, not by reader: parents without a module
+		// request read it, unless every parent also imports it.
+		let requestless = false;
+		for (const parent of parents.get(file) ?? [])
+			if ((await recordedFor(parent)).length === 0)
+				requestless = true;
 		// Node reaches the file the way each loader asked for it: a package
 		// lookup must find its owner, and a path must keep its layout.
 		for (const parent of loaders) {
-			const recorded =
-				requests
-					.get(real)
-					?.get(await realpath(parent).catch(() => parent)) ??
-				[];
+			const recorded = await recordedFor(parent);
 			// nft adds an owner's manifest for Node's package lookup; only an
 			// asset read of it is a path load.
 			if (
@@ -353,7 +376,8 @@ async function verifyTracedFilesArePacked(
 			// An asset read goes by path even when the file is also imported.
 			const checks: ModuleRequest[] = [
 				...recorded,
-				...(recorded.length === 0 || assets.has(file)
+				...(recorded.length === 0 ||
+				(assets.has(file) && !requestless)
 					? [{ path: file }]
 					: []),
 			];

@@ -242,10 +242,16 @@ function npmSelection(
 		return pickManifest(
 			{
 				name: packageName,
-				// npm view resolved the configured tag; its name is not needed.
-				"dist-tags": configuredVersion
-					? { [CONFIGURED_TAG]: configuredVersion }
-					: {},
+				// npm view resolved the configured tag; its name is not needed. The
+				// snapshot's own tags still serve an explicit tag request.
+				"dist-tags": {
+					...manifests.find((entry) => entry["dist-tags"])?.[
+						"dist-tags"
+					],
+					...(configuredVersion
+						? { [CONFIGURED_TAG]: configuredVersion }
+						: {}),
+				},
 				versions: Object.fromEntries(
 					manifests.map((entry) => [entry.version, entry]),
 				),
@@ -376,10 +382,10 @@ async function selectRegistryVersion(
 		);
 	// The tags that named npm's configured version, read again in the snapshot
 	// that supplies the candidates, so both come from one registry state.
-	const inSnapshot = (
+	const inSnapshot = async (
 		configured: ConfiguredTag | undefined,
 		rows: readonly PublishedVersion[],
-	): string | undefined => {
+	): Promise<string | undefined> => {
 		const tags = rows.find((entry) => entry["dist-tags"])?.[
 			"dist-tags"
 		];
@@ -388,8 +394,14 @@ async function selectRegistryVersion(
 		const values = new Set(
 			configured.names.map((name) => tags[name]),
 		);
-		if (values.size !== 1) throw changed();
-		return [...values][0];
+		if (values.size === 1) return [...values][0];
+		// Several tags named npm's version and have since diverged; npm's
+		// current answer tells which one is configured.
+		const current = (await configuredTag(packageName, appRoot))
+			?.version;
+		if (current === undefined || !values.has(current))
+			throw changed();
+		return current;
 	};
 	// npm view name@* reads the configured tag's version, and fails when the
 	// tag does not exist; the stable versions read below still give npm's
@@ -405,7 +417,7 @@ async function selectRegistryVersion(
 			packageName,
 			requirement,
 			versions,
-			inSnapshot(
+			await inSnapshot(
 				await configuredTag(packageName, appRoot),
 				versions,
 			),
@@ -442,7 +454,7 @@ async function selectRegistryVersion(
 			return head;
 		throw cause;
 	}
-	const tagged = inSnapshot(
+	const tagged = await inSnapshot(
 		head === undefined
 			? undefined
 			: configuredFrom(head, row?.["dist-tags"]),
@@ -523,6 +535,8 @@ async function configuredTag(
 			`The "install" dependency strategy cannot read the configured npm tag of "${packageName}". Check npm configuration and network access and try again.`,
 		);
 	}
+	// npm prints nothing when the package has no tag named latest.
+	if (stdout.trim() === "") return undefined;
 	let row: unknown;
 	try {
 		row = JSON.parse(stdout);

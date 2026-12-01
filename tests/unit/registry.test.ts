@@ -68,6 +68,9 @@ function tagVersion(rows: unknown, tag: string) {
 		)
 		.find((entry) => entry?.[tag] !== undefined);
 	const version = tags?.[tag];
+	// npm 10.9 prints nothing for a package without a latest tag.
+	if (version === undefined && tag === "latest")
+		return Promise.resolve({ stdout: "", stderr: "" });
 	return version === undefined
 		? Promise.reject(
 				Object.assign(new Error("Command failed: npm view"), {
@@ -422,12 +425,16 @@ describe("install registry metadata", () => {
 		// npm install selects from the range alone when the tag does not exist.
 		{ answer: "E404", version: "1.2.0" },
 		{ answer: "EACCES", version: undefined },
+		// npm 10.9 prints nothing when the package has no latest tag.
+		{ answer: "empty", version: "1.2.0" },
 	])(
 		"reads the configured tag's version through npm view in the project ($answer)",
 		async ({ answer, version }) => {
 			const member = pathToFileURL("/workspace/packages/app/");
 			command.mockImplementation(
 				(_file: string, args: string[]) => {
+					if (tagRead(args) && answer === "empty")
+						return Promise.resolve({ stdout: "" });
 					if (tagRead(args))
 						return answer === "1.0.0"
 							? Promise.resolve({
@@ -499,6 +506,73 @@ describe("install registry metadata", () => {
 				);
 		},
 	);
+
+	it.each([
+		{ current: "1.2.0", version: "1.2.0" },
+		{ current: "1.4.0", version: undefined },
+	])(
+		"asks npm again when tags that shared its version diverge ($current)",
+		async ({ current, version }) => {
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					// npm's configured tag, read again after the candidates.
+					if (tagRead(args))
+						return Promise.resolve({
+							stdout: JSON.stringify({
+								version: current,
+								"dist-tags": { latest: current, next: "1.3.0" },
+							}),
+						});
+					if (args.includes("child@*"))
+						return Promise.resolve({
+							stdout: JSON.stringify({
+								version: "1.2.0",
+								"dist-tags": { latest: "1.2.0", next: "1.2.0" },
+							}),
+						});
+					// Only next moved before the candidates were read.
+					const tags = { latest: "1.2.0", next: "1.3.0" };
+					const rows = ["1.2.0", "1.3.0"].map((entry) => ({
+						version: entry,
+						"dist-tags": tags,
+					}));
+					const specifier = args[args.indexOf("--") + 1];
+					return Promise.resolve({
+						stdout: JSON.stringify(
+							specifier === "child@>=0.0.0"
+								? rows
+								: rows.find(
+										(row) =>
+											`child@${row.version}` === specifier,
+									),
+						),
+					});
+				},
+			);
+			const resolved = npmRegistry.resolve("child", "*");
+			if (version)
+				await expect(resolved).resolves.toMatchObject({
+					version,
+				});
+			else
+				await expect(resolved).rejects.toThrow(
+					/registry changed/,
+				);
+		},
+	);
+
+	it("resolves an explicit tag request from the registry's own tags", async () => {
+		const tags = { latest: "1.0.0", beta: "1.1.0" };
+		views({
+			beta: { version: "1.1.0", "dist-tags": tags },
+			"1.0.0": { version: "1.0.0", "dist-tags": tags },
+		});
+		expect(
+			await npmRegistry.resolve("child", "beta"),
+		).toMatchObject({
+			version: "1.1.0",
+		});
+	});
 
 	it("keeps npm's configured tag when selecting *", async () => {
 		const tags = { latest: "1.0.0", next: "2.0.0-beta.1" };

@@ -175,6 +175,13 @@ export async function traceRuntimeDependencies(
     resolve: async (specifier, parent, job, cjsResolve) => {
       const name = barePackageName(specifier);
       const record = name !== undefined && inServer(parent);
+      // An imports map can name a fixed external package that nft cannot
+      // resolve, such as a wildcard target; Node still loads that package.
+      const mapped = specifier.startsWith("#")
+        ? barePackageName(
+            (await importsTarget(specifier, parent, cjsResolve)) ?? "",
+          )
+        : undefined;
       let resolved: Awaited<ReturnType<typeof resolve>>;
       // Node resolves a relative ES module specifier as a URL, so its query and
       // fragment name the module instance, not the file; nft reads them as path.
@@ -187,6 +194,8 @@ export async function traceRuntimeDependencies(
       } catch (cause) {
         // An import nft cannot resolve still names a package the artifact needs.
         if (record && name) imports.push({ name, parent });
+        else if (mapped && inServer(parent))
+          imports.push({ name: mapped, parent });
         throw cause;
       }
       // Only a self-reference of the emitted package, which keeps its name and exports,
@@ -222,9 +231,7 @@ export async function traceRuntimeDependencies(
         // hook again and returns its canonical path, so name the binding that
         // Node's lookup from the importing file reaches it through.
         if (specifier.startsWith("#") && !inServer(target)) {
-          const selected = barePackageName(
-            (await importsTarget(specifier, parent, cjsResolve)) ?? "",
-          );
+          const selected = mapped;
           for (const binding of selected
             ? [selected]
             : await installedBindings(target, parent)) {

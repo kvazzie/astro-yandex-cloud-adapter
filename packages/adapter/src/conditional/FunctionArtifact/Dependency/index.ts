@@ -14,7 +14,10 @@ import { readFile, realpath } from "node:fs/promises";
 import type { PackageJson } from "pkg-types";
 import npa from "npm-package-arg";
 import semver from "semver";
-import { externalBundledPeers } from "./Archive.ts";
+import {
+	externalBundledPeers,
+	readPackedManifest,
+} from "./Archive.ts";
 import {
 	readInstalledSource,
 	readInstalledProvenance,
@@ -247,11 +250,13 @@ export async function resolvePinnedRuntimeDependencies(
 			? "local"
 			: "other";
 	};
-	// A local file or directory request whose source is present on disk.
-	const localSourceExists = async (
+	// A local tarball or folder whose package.json names the installed package
+	// and version: evidence, without install records, that it supplied the copy.
+	const localSourceMatches = async (
 		name: string,
 		requirement: string,
 		directory: string,
+		manifest: PackageJson,
 	): Promise<boolean> => {
 		const request = localRequestPath(
 			name,
@@ -260,7 +265,7 @@ export async function resolvePinnedRuntimeDependencies(
 		);
 		return (
 			request !== undefined &&
-			(await existingRealPath(request.path)) !== undefined
+			(await sourceMatches(request.path, request.type, manifest))
 		);
 	};
 	const provenance = await readInstalledProvenance(
@@ -269,7 +274,7 @@ export async function resolvePinnedRuntimeDependencies(
 		overrides,
 		usesRawRequest,
 		recordedOrigin,
-		localSourceExists,
+		localSourceMatches,
 	);
 	const findInstalledPackage = async (
 		base: string,
@@ -286,12 +291,25 @@ export async function resolvePinnedRuntimeDependencies(
 			appRoot,
 			compatible,
 		);
-		if (!installed || installed.local || !lock) return installed;
+		if (!installed || installed.local) return installed;
+		// npm's fresh hidden lockfile describes the current copy; an older
+		// package-lock.json row decides only without it.
+		const current = await npmOrigin(
+			installed.location,
+			installed.manifest,
+		);
 		const entry = activeLockEntry(installed.location);
 		if (
-			!entry ||
-			!hasLocalLockOrigin(entry) ||
-			!(await matchesLockedInstallation(lock, entry, installed))
+			current
+				? !hasLocalLockOrigin({ resolved: current.resolved })
+				: !lock ||
+					!entry ||
+					!hasLocalLockOrigin(entry) ||
+					!(await matchesLockedInstallation(
+						lock,
+						entry,
+						installed,
+					))
 		)
 			return installed;
 		if (!includeLocal && (compatible?.(installed) ?? true))
@@ -447,9 +465,41 @@ export async function resolvePinnedRuntimeDependencies(
 							join(source.directory, "package.json"),
 						)
 					: undefined;
-				const entry = source.directory
+				const locked = source.directory
 					? activeLockEntry(source.directory)
 					: undefined;
+				// An older package-lock.json row must not describe a copy that
+				// npm's current hidden lockfile records from another origin.
+				const current =
+					locked?.resolved && source.location
+						? await npmOrigin(source.location, {
+								name: source.registryName ?? packageName,
+								version: source.version,
+							})
+						: undefined;
+				const entry =
+					locked &&
+					(!current ||
+						current.resolved === locked.resolved ||
+						(lock !== undefined &&
+							locked.resolved !== undefined &&
+							localRequestPath(
+								packageName,
+								current.resolved,
+								current.directory,
+							)?.path ===
+								localRequestPath(
+									packageName,
+									locked.resolved,
+									lock.directory,
+								)?.path &&
+							localRequestPath(
+								packageName,
+								locked.resolved,
+								lock.directory,
+							) !== undefined))
+						? locked
+						: undefined;
 				const selected =
 					(source.local || source.inBundle
 						? (local as RegistryVersionMetadata)
@@ -1401,6 +1451,28 @@ function localRequestPath(
 	return undefined;
 }
 
+/** Whether a local tarball or folder's package.json names a package and version. */
+async function sourceMatches(
+	path: string,
+	type: "file" | "directory",
+	manifest: PackageJson,
+): Promise<boolean> {
+	const source =
+		type === "directory"
+			? await readJsonFile<PackageJson>(
+					join(path, "package.json"),
+				)
+			: await readFile(path).then(
+					readPackedManifest,
+					() => undefined,
+				);
+	return (
+		source !== undefined &&
+		source.name === manifest.name &&
+		source.version === manifest.version
+	);
+}
+
 async function existingRealPath(
 	path: string,
 ): Promise<string | undefined> {
@@ -1582,10 +1654,20 @@ async function matchesOptionalLocalRequest(
 	if (request?.type === "directory") return false;
 	// A nested installation belongs to the package declaring the edge. Without
 	// a lock or matching local path, an ancestor's slot is not ownership evidence.
-	return (
-		ownerDirectory !== undefined &&
-		installed.location ===
+	if (
+		ownerDirectory === undefined ||
+		installed.location !==
 			join(ownerDirectory, "node_modules", name)
+	)
+		return false;
+	// Without install records, the requested tarball must name this copy.
+	return (
+		request === undefined ||
+		(await sourceMatches(
+			request.path,
+			request.type,
+			installed.manifest,
+		))
 	);
 }
 
