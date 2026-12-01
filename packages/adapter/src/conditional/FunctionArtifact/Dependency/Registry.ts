@@ -6,7 +6,9 @@ import {
 	isAbsolute,
 	join,
 	posix,
+	sep,
 } from "node:path";
+import { pathToFileURL } from "node:url";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 
@@ -421,8 +423,8 @@ function selectionRows(value: unknown): PublishedVersion[] {
 /** Reads npm's configured default tag, which npm install prefers for ranges. */
 async function configuredTag(appRoot?: URL): Promise<string> {
 	try {
-		// Disabling workspace dispatch also disables discovery of its project
-		// prefix. Discover that prefix as npm view does before reading its config.
+		// Discover the project as npm view does, then read config at that cwd.
+		// Passing --prefix would change npm's default global config path.
 		const prefix = (
 			await runNpm(["prefix"], appRoot)
 		).stdout.trim();
@@ -433,12 +435,12 @@ async function configuredTag(appRoot?: URL): Promise<string> {
 				"config",
 				"get",
 				"tag",
-				"--prefix",
-				prefix,
 				"--workspaces=false",
 				"--include-workspace-root",
 			],
-			appRoot,
+			pathToFileURL(
+				prefix.endsWith(sep) ? prefix : prefix + sep,
+			),
 		);
 		return stdout.trim() || "latest";
 	} catch {

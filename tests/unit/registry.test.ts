@@ -8,7 +8,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const command = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", () => {
@@ -38,15 +38,22 @@ afterEach(() => {
 
 /** Answers npm view with `value` and npm config get tag with `tag`. */
 function metadata(value: unknown, tag = "latest") {
-	command.mockImplementation((_file: string, args: string[]) =>
-		Promise.resolve({
-			stdout: args.includes("config")
-				? `${tag}\n`
-				: args.includes("prefix")
-					? process.cwd() + "\n"
-					: JSON.stringify(value),
-			stderr: "",
-		}),
+	command.mockImplementation(
+		(
+			_file: string,
+			args: string[],
+			options: { cwd: URL | string },
+		) =>
+			Promise.resolve({
+				stdout: args.includes("config")
+					? `${tag}\n`
+					: args.includes("prefix")
+						? (options.cwd instanceof URL
+								? fileURLToPath(options.cwd)
+								: options.cwd) + "\n"
+						: JSON.stringify(value),
+				stderr: "",
+			}),
 	);
 }
 
@@ -366,11 +373,11 @@ describe("install registry metadata", () => {
 		).toBe(false);
 	});
 
-	it("reads the configured tag in a workspace member without npm workspace dispatch", async () => {
+	it("reads a workspace's npm tag without replacing the configuration prefix", async () => {
 		const workspace = pathToFileURL("/workspace/packages/app/");
 		const workspaceRoot = "/workspace";
 		command.mockImplementation(
-			(_file: string, args: string[]) => {
+			(_file: string, args: string[], options: { cwd: URL }) => {
 				if (args[0] === "prefix")
 					return Promise.resolve({
 						stdout: workspaceRoot + "\n",
@@ -379,15 +386,18 @@ describe("install registry metadata", () => {
 					return args.includes("--workspaces=false") &&
 						args.includes("--include-workspace-root")
 						? Promise.resolve({
-								stdout: args.includes(workspaceRoot)
-									? "next\n"
-									: "latest\n",
+								stdout:
+									!args.includes("--prefix") &&
+									options.cwd.href ===
+										pathToFileURL(workspaceRoot + "/").href
+										? "lts\n"
+										: "latest\n",
 							})
 						: Promise.reject(new Error("ENOWORKSPACES"));
 				const rows = [
 					{
 						version: "1.0.0",
-						"dist-tags": { latest: "1.0.0", next: "1.1.0" },
+						"dist-tags": { latest: "1.0.0", lts: "1.1.0" },
 					},
 					{ version: "1.1.0" },
 				];
@@ -412,7 +422,9 @@ describe("install registry metadata", () => {
 		expect(command).toHaveBeenCalledWith(
 			expect.any(String),
 			expect.arrayContaining(["config", "get", "tag"]),
-			expect.objectContaining({ cwd: workspace }),
+			expect.objectContaining({
+				cwd: pathToFileURL(workspaceRoot + "/"),
+			}),
 		);
 	});
 

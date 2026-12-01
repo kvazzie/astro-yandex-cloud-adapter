@@ -247,34 +247,34 @@ async function installedBindings(
   const scoped = parts[index + 1]?.startsWith("@");
   const root =
     index === -1 ? undefined : parts.slice(0, index + (scoped ? 3 : 2)).join(sep);
+  const linkedMatches: string[] = [];
+  const seenLinks = new Set<string>();
+  let best = 0;
   for (const directory of createRequire(parent).resolve.paths("x") ?? []) {
     const names = await installedNames(directory);
     const matches: string[] = [];
-    let best = 0;
     for (const name of names) {
+      if (root === undefined && seenLinks.has(name)) continue;
       const canonical = await realpath(join(directory, name)).catch(() => "");
-      // A workspace link can canonicalize outside node_modules. The nearest
-      // installed package containing that file is the binding to deliver.
-      if (root === undefined) {
-        if (
-          !canonical ||
-          !target.startsWith(canonical + sep) ||
-          canonical.length < best
-        )
-          continue;
-        if (canonical.length > best) {
-          best = canonical.length;
-          matches.length = 0;
-        }
-        matches.push(name);
-      } else if (canonical === root) {
-        matches.push(name);
+      if (root !== undefined) {
+        if (canonical === root) matches.push(name);
+        continue;
       }
+      if (!canonical) continue;
+      seenLinks.add(name);
+      // A closer node_modules may link a directory containing the actual
+      // workspace package. Prefer the most specific installed package root.
+      if (!target.startsWith(canonical + sep) || canonical.length < best) continue;
+      if (canonical.length > best) {
+        best = canonical.length;
+        linkedMatches.length = 0;
+      }
+      linkedMatches.push(name);
     }
     if (matches.length) return matches;
   }
   return index === -1
-    ? []
+    ? linkedMatches
     : [parts.slice(index + 1, index + (scoped ? 3 : 2)).join("/")];
 }
 

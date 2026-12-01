@@ -307,9 +307,15 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
-	it.each(["isolated", "hoisted"] as const)(
-		"preserves a local optional tarball installed by pnpm's %s linker",
-		async (linker) => {
+	it.each([
+		{ linker: "isolated", stale: false, shortened: false },
+		{ linker: "isolated", stale: false, shortened: true },
+		{ linker: "hoisted", stale: false, shortened: false },
+		{ linker: "isolated", stale: true, shortened: false },
+		{ linker: "hoisted", stale: true, shortened: false },
+	])(
+		"selects the current optional pnpm tarball ($linker, stale=$stale, shortened=$shortened)",
+		async ({ linker, stale, shortened }) => {
 			const root = await mkdtemp(
 				join(tmpdir(), "yandex-pnpm-local-edge-"),
 			);
@@ -317,26 +323,36 @@ describe("runtime dependency regressions", () => {
 				const modules = "node_modules";
 				const virtual = `${modules}/.pnpm`;
 				const carrierLocator = "carrier@file:../carrier";
-				const leafReference = "file:../carrier/leaf-1.0.0.tgz";
-				const leafLocator = `leaf@${leafReference}`;
+				const name = shortened
+					? "@example/optional-runtime-native-plugin"
+					: "leaf";
+				const tarball = `${name.replace(/^@/, "").replace("/", "-")}-1.0.0.tgz`;
+				const leafReference = `file:../carrier/${tarball}`;
+				const leafLocator = `${name}@${leafReference}`;
+				// Actual directory emitted by pnpm 10.34.9 with the max length set to 40.
+				const leafStore = shortened
+					? "@exampl_a30f5f80a44498447b694ca8a341cd60"
+					: "leaf@file+..+carrier+leaf-1.0.0.tgz";
 				const carrier =
 					linker === "isolated"
 						? `${virtual}/carrier@file+..+carrier/node_modules/carrier`
 						: `${modules}/carrier`;
 				const leaf =
 					linker === "isolated"
-						? `${virtual}/leaf@file+..+carrier+leaf-1.0.0.tgz/node_modules/leaf`
-						: `${modules}/leaf`;
+						? `${virtual}/${leafStore}/node_modules/${name}`
+						: `${modules}/${name}`;
 				await writeManifests(root, {
 					"": { dependencies: { carrier: "file:../carrier" } },
 					[carrier]: {
 						name: "carrier",
 						version: "1.0.0",
 						optionalDependencies: {
-							leaf: "file:./leaf-1.0.0.tgz",
+							[name]: stale
+								? "file:./new.tgz"
+								: `file:./${tarball}`,
 						},
 					},
-					[leaf]: { name: "leaf", version: "1.0.0" },
+					[leaf]: { name, version: "1.0.0" },
 				});
 				if (linker === "isolated") {
 					await symlink(
@@ -344,11 +360,11 @@ describe("runtime dependency regressions", () => {
 						join(root, modules, "carrier"),
 						"dir",
 					);
-					await symlink(
-						join(root, leaf),
-						resolve(root, carrier, "../leaf"),
-						"dir",
-					);
+					const childSlot = resolve(root, carrier, "../", name);
+					await mkdir(resolve(childSlot, "../"), {
+						recursive: true,
+					});
+					await symlink(join(root, leaf), childSlot, "dir");
 				}
 				await mkdir(join(root, virtual), { recursive: true });
 				await writeFile(
@@ -356,6 +372,7 @@ describe("runtime dependency regressions", () => {
 					JSON.stringify({
 						nodeLinker: linker,
 						virtualStoreDir: ".pnpm",
+						virtualStoreDirMaxLength: shortened ? 40 : 120,
 						...(linker === "hoisted"
 							? {
 									hoistedLocations: {
@@ -369,9 +386,18 @@ describe("runtime dependency regressions", () => {
 				await writeFile(
 					join(root, virtual, "lock.yaml"),
 					JSON.stringify({
+						packages: {
+							[carrierLocator]: {
+								resolution: { directory: "../carrier" },
+							},
+							[leafLocator]: {
+								resolution: { tarball: leafReference },
+								version: "1.0.0",
+							},
+						},
 						snapshots: {
 							[carrierLocator]: {
-								optionalDependencies: { leaf: leafReference },
+								optionalDependencies: { [name]: leafReference },
 							},
 							[leafLocator]: { optional: true },
 						},
@@ -388,12 +414,15 @@ describe("runtime dependency regressions", () => {
 						},
 					},
 				);
-				expect(
-					graph.find(({ name }) => name === "leaf"),
-				).toMatchObject({
-					localDirectory: await realpath(join(root, leaf)),
-					optional: true,
-				});
+				const planned = graph.find(
+					(dependency) => dependency.name === name,
+				);
+				if (stale) expect(planned).toBeUndefined();
+				else
+					expect(planned).toMatchObject({
+						localDirectory: await realpath(join(root, leaf)),
+						optional: true,
+					});
 			} finally {
 				await rm(root, { recursive: true, force: true });
 			}
@@ -497,48 +526,111 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
-	it("finds a linked workspace package imported through an exact imports-map key", async () => {
-		const root = await realpath(
-			await mkdtemp(join(tmpdir(), "yandex-linked-imports-")),
+	it.each([false, true])(
+		"finds the linked workspace package for an exact imports-map key (nested=%s)",
+		async (nested) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-linked-imports-")),
+			);
+			try {
+				const plugin = join(
+					root,
+					nested ? "packages/outer/plugin" : "packages/plugin",
+				);
+				const output = join(root, "app/server");
+				await mkdir(plugin, { recursive: true });
+				await mkdir(join(root, "node_modules"));
+				await mkdir(output, { recursive: true });
+				if (nested) {
+					await mkdir(join(root, "app/node_modules"));
+					await writeFile(
+						join(root, "packages/outer/package.json"),
+						'{"name":"outer","version":"1.0.0"}',
+					);
+					await symlink(
+						join(root, "packages/outer"),
+						join(root, "app/node_modules/outer"),
+						"dir",
+					);
+				}
+				await writeFile(
+					join(plugin, "package.json"),
+					JSON.stringify({
+						name: "plugin",
+						version: "1.0.0",
+						exports: "./index.mjs",
+					}),
+				);
+				await writeFile(
+					join(plugin, "index.mjs"),
+					"export default 42;",
+				);
+				await symlink(
+					plugin,
+					join(root, "node_modules/plugin"),
+					"dir",
+				);
+				const trace = await traceRuntimeDependencies(
+					[
+						{
+							path: "package.json",
+							contents: JSON.stringify({
+								type: "module",
+								imports: { "#plugin": "plugin" },
+							}),
+						},
+						{ path: "index.mjs", contents: "import '#plugin';" },
+					],
+					pathToFileURL(`${output}/`),
+				);
+				expect(trace.packages).toEqual(new Set(["plugin"]));
+				expect(trace.files).toContain(join(plugin, "index.mjs"));
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("preserves a nested optional Git override without an npm lock", async () => {
+		const root = await mkdtemp(
+			join(tmpdir(), "yandex-nested-optional-override-"),
 		);
 		try {
-			const plugin = join(root, "packages/plugin");
-			const output = join(root, "server");
-			await mkdir(plugin, { recursive: true });
-			await mkdir(join(root, "node_modules"));
-			await mkdir(output);
-			await writeFile(
-				join(plugin, "package.json"),
-				JSON.stringify({
-					name: "plugin",
-					version: "1.0.0",
-					exports: "./index.mjs",
-				}),
-			);
-			await writeFile(
-				join(plugin, "index.mjs"),
-				"export default 42;",
-			);
-			await symlink(
-				plugin,
-				join(root, "node_modules/plugin"),
-				"dir",
-			);
-			const trace = await traceRuntimeDependencies(
-				[
-					{
-						path: "package.json",
-						contents: JSON.stringify({
-							type: "module",
-							imports: { "#plugin": "plugin" },
-						}),
+			const nested = "node_modules/carrier/node_modules/leaf";
+			await writeManifests(root, {
+				"": {
+					dependencies: { carrier: "^1", leaf: "^1" },
+					overrides: {
+						carrier: { leaf: "github:owner/leaf#v1" },
 					},
-					{ path: "index.mjs", contents: "import '#plugin';" },
-				],
-				pathToFileURL(`${output}/`),
+				},
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: { leaf: "^1" },
+				},
+				"node_modules/leaf": { name: "leaf", version: "1.0.0" },
+				[nested]: { name: "leaf", version: "1.1.0" },
+			});
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier", "leaf"]),
+				{
+					resolve: (name, version) =>
+						Promise.resolve({ name, version }),
+				},
 			);
-			expect(trace.packages).toEqual(new Set(["plugin"]));
-			expect(trace.files).toContain(join(plugin, "index.mjs"));
+			expect(
+				graph.find(
+					({ localDirectory }) =>
+						localDirectory === join(root, nested),
+				),
+			).toMatchObject({ name: "leaf", optional: true });
+			expect(
+				graph.find(
+					({ location }) => location === "node_modules/leaf",
+				),
+			).toMatchObject({ version: "1.0.0" });
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}

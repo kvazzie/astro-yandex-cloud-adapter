@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import {
@@ -234,6 +235,24 @@ export async function readInstallationManagers(
 	};
 }
 
+/** pnpm 10's virtual store directory name for a lockfile key (dependency-path). */
+function pnpmStoreName(key: string, maxLength: number): string {
+	let path = key;
+	if (!path.startsWith("file:")) {
+		if (path.startsWith("/")) path = path.slice(1);
+		const at = path.indexOf("@", 1);
+		if (at !== -1)
+			path = `${path.slice(0, at)}@${path.slice(at + 1)}`;
+	} else path = path.replace(":", "+");
+	let name = path.replace(/[\\/:*?"<>|#]/g, "+");
+	if (name.includes("("))
+		name = name.replace(/\)$/, "").replace(/\)\(|\(|\)/g, "_");
+	return name.length > maxLength ||
+		(name !== name.toLowerCase() && !name.startsWith("file+"))
+		? `${name.slice(0, maxLength - 33)}_${createHash("sha256").update(name).digest("hex").slice(0, 32)}`
+		: name;
+}
+
 /** Reads the installed pnpm tree's ownership evidence for optional local edges. */
 export async function readPnpmLocalBindings(modules: string) {
 	const metadata = parseYaml(
@@ -241,79 +260,112 @@ export async function readPnpmLocalBindings(modules: string) {
 	) as {
 		nodeLinker?: string;
 		virtualStoreDir?: string;
+		virtualStoreDirMaxLength?: number;
 		hoistedLocations?: Record<string, string[]>;
 	} | null;
 	const virtualStore = resolve(
 		modules,
 		metadata?.virtualStoreDir ?? ".pnpm",
 	);
-	if (
-		metadata?.nodeLinker === "hoisted" &&
-		metadata.hoistedLocations
-	) {
-		const locators = new Map(
-			Object.entries(metadata.hoistedLocations).flatMap(
-				([locator, locations]) =>
-					locations.map(
-						(location) =>
-							[
-								resolve(dirname(modules), location),
-								locator,
-							] as const,
-					),
-			),
-		);
-		const { snapshots } = parseYaml(
+	// Lockfile references are relative to the directory holding node_modules.
+	const lockRoot = dirname(modules);
+	type PnpmLock = {
+		packages?: Record<
+			string,
+			{ resolution?: { directory?: string } }
+		>;
+		snapshots?: Record<
+			string,
+			{ optionalDependencies?: Record<string, string> }
+		>;
+	} | null;
+	let lock: PnpmLock = null;
+	try {
+		lock = parseYaml(
 			await readFile(join(virtualStore, "lock.yaml"), "utf8"),
-		) as {
-			snapshots?: Record<
-				string,
-				{ optionalDependencies?: Record<string, string> }
-			>;
-		};
-		return (
-			owner: string,
-			slot: string,
-			child: InstalledSource,
-		) => {
-			const parent = locators.get(owner);
-			const installed = locators.get(child.location);
-			const reference =
-				parent &&
-				snapshots?.[parent]?.optionalDependencies?.[slot];
-			return Boolean(
-				reference &&
-				installed &&
-				parseRuntimeRequirement(slot, reference).local &&
-				(installed === `${slot}@${reference}` ||
-					installed ===
-						`${child.registryName ?? slot}@${reference}`),
-			);
-		};
+		) as PnpmLock;
+	} catch (cause) {
+		if ((cause as NodeJS.ErrnoException).code !== "ENOENT")
+			throw cause;
 	}
+	const snapshots = lock?.snapshots ?? {};
 	const storeModules = (directory: string) => {
 		const parent = dirname(directory);
 		return basename(parent).startsWith("@")
 			? dirname(parent)
 			: parent;
 	};
+	let locator: (
+		directory: string,
+		location: string,
+	) => string | undefined;
+	if (
+		metadata?.nodeLinker === "hoisted" &&
+		metadata.hoistedLocations
+	) {
+		const locators = new Map(
+			Object.entries(metadata.hoistedLocations).flatMap(
+				([key, locations]) =>
+					locations.map(
+						(location) =>
+							[resolve(lockRoot, location), key] as const,
+					),
+			),
+		);
+		locator = (_directory, location) => locators.get(location);
+	} else {
+		// Long or mixed-case keys are shortened with a hash, so map each
+		// locked key to its directory instead of parsing directory names.
+		const maxLength = metadata?.virtualStoreDirMaxLength ?? 120;
+		const keys = new Map(
+			Object.keys(snapshots).map(
+				(key) => [pnpmStoreName(key, maxLength), key] as const,
+			),
+		);
+		locator = (directory) => {
+			const entry = dirname(storeModules(directory));
+			return dirname(entry) === virtualStore
+				? keys.get(basename(entry))
+				: undefined;
+		};
+	}
 	return (
 		owner: string,
 		slot: string,
 		child: InstalledSource,
+		fileRequest: (ownerSource: string) => string | undefined,
 	) => {
+		const ownerKey = locator(owner, owner);
+		const childKey = locator(child.directory, child.location);
+		const reference =
+			ownerKey &&
+			snapshots[ownerKey]?.optionalDependencies?.[slot];
+		if (
+			!reference ||
+			!childKey ||
+			!parseRuntimeRequirement(slot, reference).local ||
+			(childKey !== `${slot}@${reference}` &&
+				childKey !==
+					`${child.registryName ?? slot}@${reference}`)
+		)
+			return false;
 		// A private symlink under the owner's virtual store entry records the
 		// installed edge. The shared hoisted folder cannot prove that ownership.
-		const ownerModules = storeModules(owner);
-		const childModules = storeModules(child.directory);
-		return (
-			dirname(dirname(ownerModules)) === virtualStore &&
-			child.location === join(ownerModules, slot) &&
-			dirname(dirname(childModules)) === virtualStore &&
-			/@(?:file\+|git\+|https?\+)/.test(
-				basename(dirname(childModules)),
-			)
-		);
+		if (
+			metadata?.nodeLinker !== "hoisted" &&
+			child.location !== join(storeModules(owner), slot)
+		)
+			return false;
+		if (!reference.startsWith("file:")) return true;
+		// The lock may predate an edit to the owner's manifest. Its archive is
+		// current only when the declared file still resolves to it.
+		const ownerDirectory =
+			lock?.packages?.[ownerKey]?.resolution?.directory ??
+			/@file:(.+)$/.exec(ownerKey)?.[1];
+		const requested =
+			ownerDirectory !== undefined &&
+			fileRequest(resolve(lockRoot, ownerDirectory));
+		return requested === resolve(lockRoot, reference.slice(5));
 	};
 }
 

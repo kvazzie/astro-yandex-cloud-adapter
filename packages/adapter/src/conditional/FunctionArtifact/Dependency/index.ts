@@ -100,6 +100,7 @@ export async function resolvePinnedRuntimeDependencies(
 		owner: string | undefined,
 		slot: string,
 		child: InstalledSource,
+		fileRequest: (ownerSource: string) => string | undefined,
 	): Promise<boolean> => {
 		const installation = installedAt(child.location);
 		if (!owner || installation?.manager !== "pnpm") return false;
@@ -108,7 +109,7 @@ export async function resolvePinnedRuntimeDependencies(
 			lookup = readPnpmLocalBindings(installation.directory);
 			pnpmBindings.set(installation.directory, lookup);
 		}
-		return (await lookup)(owner, slot, child);
+		return (await lookup)(owner, slot, child, fileRequest);
 	};
 	// Prefer the nearest installation's metadata over the manifest's package manager hint.
 	const developmentFirst = (location: string) =>
@@ -532,6 +533,7 @@ export async function resolvePinnedRuntimeDependencies(
 										? lock
 										: undefined,
 									specBase,
+									source.directory,
 									name,
 									edgeSpec,
 									installedSource,
@@ -540,6 +542,14 @@ export async function resolvePinnedRuntimeDependencies(
 									source.directory,
 									name,
 									installedSource,
+									(ownerSource) =>
+										localRequestPath(
+											name,
+											edgeSpec,
+											override.useOverrideBase
+												? overrideDirectory
+												: ownerSource,
+										)?.path,
 								))
 							)
 								continue;
@@ -1393,6 +1403,7 @@ async function ownsLockOnlyLocalChild(
 async function matchesOptionalLocalRequest(
 	lock: LocalLock | undefined,
 	specBase: string | undefined,
+	ownerDirectory: string | undefined,
 	name: string,
 	spec: string,
 	installed: InstalledSource,
@@ -1415,8 +1426,9 @@ async function matchesOptionalLocalRequest(
 	// A nested installation belongs to the package declaring the edge. Without
 	// a lock or matching local path, an ancestor's slot is not ownership evidence.
 	return (
-		specBase !== undefined &&
-		installed.location === join(specBase, "node_modules", name)
+		ownerDirectory !== undefined &&
+		installed.location ===
+			join(ownerDirectory, "node_modules", name)
 	);
 }
 
