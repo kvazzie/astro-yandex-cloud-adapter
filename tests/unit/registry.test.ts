@@ -476,6 +476,32 @@ describe("install registry metadata", () => {
 		},
 	);
 
+	it("selects from the range when the configured tag reads as a range", async () => {
+		// NPM_CONFIG_TAG=1.2: npm view lists the versions 1.2 matches, and npm
+		// install finds no dist-tag named 1.2.
+		const tags = { latest: "1.2.2" };
+		const rows = ["1.2.1", "1.2.2", "1.3.0"].map((version) => ({
+			version,
+			"dist-tags": tags,
+		}));
+		command.mockImplementation((_file: string, args: string[]) =>
+			Promise.resolve({
+				stdout: JSON.stringify(
+					tagRead(args)
+						? rows.slice(0, 2)
+						: args.includes("child@^1.0.0")
+							? rows
+							: rows.find((row) =>
+									args.includes(`child@${row.version}`),
+								),
+				),
+			}),
+		);
+		await expect(
+			npmRegistry.resolve("child", "^1.0.0"),
+		).resolves.toMatchObject({ version: "1.3.0" });
+	});
+
 	it("prefers npm's configured tag inside a loose range like 01.x", async () => {
 		const tags = { latest: "1.0.0" };
 		metadata([
@@ -506,6 +532,8 @@ describe("install registry metadata", () => {
 		await expect(
 			npmRegistry.resolve("child", "*"),
 		).resolves.toMatchObject({ version: "2.0.0" });
+		// The wildcard was read again after its first read failed.
+		expect(wildcardReads).toBeGreaterThanOrEqual(2);
 	});
 
 	it("does not choose a deprecated wildcard tag if the other candidates cannot be read", async () => {

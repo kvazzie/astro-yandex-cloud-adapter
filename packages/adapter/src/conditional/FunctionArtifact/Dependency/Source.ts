@@ -503,6 +503,26 @@ async function readModulesYaml(
 	}
 }
 
+/** pnpm's hoisted folders per lockfile key, skipping malformed entries. */
+function hoistedLocations(value: unknown): [string, string][] {
+	if (
+		!value ||
+		typeof value !== "object" ||
+		Array.isArray(value)
+	)
+		return [];
+	return Object.entries(value).flatMap(([key, locations]) =>
+		Array.isArray(locations)
+			? locations
+					.filter(
+						(location): location is string =>
+							typeof location === "string",
+					)
+					.map((location) => [key, location] as [string, string])
+			: [],
+	);
+}
+
 /** Maps pnpm's hoisted folders to the lockfile keys installed in them. */
 export async function readPnpmHoistedLocators(
 	modules: string,
@@ -511,12 +531,9 @@ export async function readPnpmHoistedLocators(
 		hoistedLocations?: Record<string, string[]>;
 	} | null;
 	return new Map(
-		Object.entries(metadata?.hoistedLocations ?? {}).flatMap(
-			([key, locations]) =>
-				locations.map(
-					(location) =>
-						[resolve(dirname(modules), location), key] as const,
-				),
+		hoistedLocations(metadata?.hoistedLocations).map(
+			([key, location]) =>
+				[resolve(dirname(modules), location), key] as const,
 		),
 	);
 }
@@ -686,12 +703,9 @@ export async function readPnpmLocalBindings(modules: string) {
 		metadata.hoistedLocations
 	) {
 		const locators = new Map(
-			Object.entries(metadata.hoistedLocations).flatMap(
-				([key, locations]) =>
-					locations.map(
-						(location) =>
-							[resolve(lockRoot, location), key] as const,
-					),
+			hoistedLocations(metadata.hoistedLocations).map(
+				([key, location]) =>
+					[resolve(lockRoot, location), key] as const,
 			),
 		);
 		locator = (_directory, location) => locators.get(location);
@@ -744,14 +758,20 @@ export async function readPnpmLocalBindings(modules: string) {
 			resolution.repo &&
 			resolution.commit
 		)
-			return `git+${resolution.repo.replace(/^git\+/, "")}#${resolution.commit}`;
+			// npm reads git:// as written and other transports with git+.
+			return resolution.repo.startsWith("git://")
+				? `${resolution.repo}#${resolution.commit}`
+				: `git+${resolution.repo.replace(/^git\+/, "")}#${resolution.commit}`;
 		const hosted = resolution?.tarball
 			? /^https:\/\/codeload\.github\.com\/([^/]+)\/([^/]+)\/tar\.gz\/([0-9a-f]{40})$/i.exec(
 					resolution.tarball,
 				)
 			: null;
+		// GitHub serves a Gist's tarball under codeload.github.com/gist.
 		return hosted
-			? `github:${hosted[1]}/${hosted[2]}#${hosted[3]}`
+			? hosted[1]!.toLowerCase() === "gist"
+				? `gist:${hosted[2]}#${hosted[3]}`
+				: `github:${hosted[1]}/${hosted[2]}#${hosted[3]}`
 			: undefined;
 	};
 	const binding = (

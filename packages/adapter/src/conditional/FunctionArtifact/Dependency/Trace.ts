@@ -184,6 +184,13 @@ export async function traceRuntimeDependencies(
       }
     },
     resolve: async (specifier, parent, job, cjsResolve) => {
+      // Node 22.12 rejects these "#" specifiers before reading any imports map.
+      if (
+        specifier === "#" ||
+        specifier.startsWith("#/") ||
+        (specifier.startsWith("#") && specifier.endsWith("/"))
+      )
+        throw new Error(`Invalid module specifier ${specifier}`);
       const name = barePackageName(specifier);
       const record = name !== undefined && inServer(parent);
       // An imports map can name a fixed external package that nft cannot

@@ -153,13 +153,19 @@ export async function resolvePinnedRuntimeDependencies(
 		// package-lock.json can predate the install, and a registry copy can
 		// share the locked archive's version: an archive that still exists must
 		// hold the copy.
+		// A removed archive, or one rebuilt since the row recorded its digest,
+		// no longer shows what npm installed: either base may hold.
 		if ((await existingRealPath(archive.path)) === undefined)
 			return [dirname(archive.path), source.directory];
-		return (await sourceMatches(
+		const matches = await sourceMatches(
 			archive.path,
 			"file",
 			source.directory,
-		))
+			locked?.integrity,
+		);
+		if (matches === undefined)
+			return [dirname(archive.path), source.directory];
+		return matches
 			? [dirname(archive.path)]
 			: [source.directory];
 	};
@@ -307,7 +313,7 @@ export async function resolvePinnedRuntimeDependencies(
 				request.path,
 				request.type,
 				installedDirectory,
-			))
+			)) === true
 		);
 	};
 	const provenance = await readInstalledProvenance(
@@ -352,20 +358,17 @@ export async function resolvePinnedRuntimeDependencies(
 							lock.directory,
 						)
 					: undefined;
+			// An archive rebuilt since the row recorded its digest no longer
+			// shows what npm installed.
 			return (
 				located !== undefined &&
 				(await existingRealPath(located.path)) !== undefined &&
-				// An archive rebuilt since the row recorded its digest no longer
-				// shows what npm installed.
-				(await holdsRecordedArchive(
-					located,
-					entry?.integrity,
-				)) &&
-				!(await sourceMatches(
+				(await sourceMatches(
 					located.path,
 					located.type,
 					installed.directory,
-				))
+					entry?.integrity,
+				)) === false
 			);
 		};
 		if (
@@ -418,11 +421,7 @@ export async function resolvePinnedRuntimeDependencies(
 			git &&
 			(await npmOrigin(installed.location, installed.manifest));
 		if (git && recordedGit)
-			return satisfiesGitRequest(
-				git,
-				recordedGit.resolved,
-				installed.version,
-			);
+			return satisfiesGitRequest(git, recordedGit.resolved);
 		// npm's rows say nothing about a pnpm slot: pnpm's own record names a
 		// Git commit, and only its contents can show a local source supplied it.
 		const installation = installedAt(installed.location);
@@ -433,7 +432,7 @@ export async function resolvePinnedRuntimeDependencies(
 				).gitOrigin(installed.directory, installed.location);
 				return (
 					origin !== undefined &&
-					satisfiesGitRequest(git, origin, installed.version)
+					satisfiesGitRequest(git, origin)
 				);
 			}
 			return (
@@ -442,7 +441,7 @@ export async function resolvePinnedRuntimeDependencies(
 					request.path,
 					request.type,
 					installed.directory,
-				))
+				)) === true
 			);
 		}
 		return ownsLockOnlyLocalChild(
@@ -481,11 +480,7 @@ export async function resolvePinnedRuntimeDependencies(
 							)
 						)?.resolved;
 			if (recordedGit === undefined) return "none";
-			return satisfiesGitRequest(
-				git,
-				recordedGit,
-				installed.version,
-			)
+			return satisfiesGitRequest(git, recordedGit)
 				? "agrees"
 				: "contradicts";
 		}
@@ -960,22 +955,38 @@ export async function resolvePinnedRuntimeDependencies(
 								installedSource,
 								pnpmFileRequest,
 							);
+							// pnpm records the commit of a Git child in a slot it installed,
+							// also below an owner it did not install.
+							const pnpmGit =
+								pnpmBinding === undefined &&
+								gitRequest(name, edgeSpec) &&
+								installedAt(candidate.location)?.manager ===
+									"pnpm"
+									? await localChildEvidence(
+											undefined,
+											name,
+											edgeSpec,
+											installedSource,
+										)
+									: undefined;
 							if (
-								pnpmBinding === undefined
-									? !(await someBase(specBases, (specBase) =>
-											matchesOptionalLocalRequest(
-												activeLockEntry(candidate.location)
-													? lock
-													: undefined,
-												specBase,
-												source.directory,
-												name,
-												edgeSpec,
-												installedSource,
-												npmOrigin,
-											),
-										))
-									: !pnpmBinding
+								pnpmGit !== undefined && pnpmGit !== "none"
+									? pnpmGit === "contradicts"
+									: pnpmBinding === undefined
+										? !(await someBase(specBases, (specBase) =>
+												matchesOptionalLocalRequest(
+													activeLockEntry(candidate.location)
+														? lock
+														: undefined,
+													specBase,
+													source.directory,
+													name,
+													edgeSpec,
+													installedSource,
+													npmOrigin,
+												),
+											))
+										: !pnpmBinding
 							)
 								continue;
 						}
@@ -1749,30 +1760,6 @@ async function contradictedForEveryBase(
 }
 
 /**
- * Whether an existing archive still has the digest a lock row recorded for
- * it. A folder, or a row without a digest, has nothing to compare.
- */
-async function holdsRecordedArchive(
-	source: { path: string; type: "file" | "directory" },
-	integrity: unknown,
-): Promise<boolean> {
-	if (source.type !== "file" || typeof integrity !== "string")
-		return true;
-	const regular = await stat(source.path).then(
-		(entry) => entry.isFile(),
-		() => false,
-	);
-	if (!regular) return false;
-	const bytes = await readFile(source.path).catch(
-		() => undefined,
-	);
-	return (
-		bytes !== undefined &&
-		ssri.checkData(bytes, integrity) !== false
-	);
-}
-
-/**
  * Whether two local paths name one source: the same spelling, or, while
  * both exist, the same real path, as through a link to the archive.
  */
@@ -1802,7 +1789,8 @@ async function sourceMatches(
 	path: string,
 	type: "file" | "directory",
 	installedDirectory: string,
-): Promise<boolean> {
+	recordedIntegrity?: unknown,
+): Promise<boolean | undefined> {
 	// Only an absent source is no evidence; an unreadable one is an error.
 	const absent = (cause: unknown) => {
 		if (
@@ -1826,6 +1814,15 @@ async function sourceMatches(
 		type === "directory"
 			? await packLocalDirectory(path).catch(absent)
 			: await readFile(path).catch(absent);
+	// One read decides both: an archive that no longer has the digest a lock
+	// row recorded was rebuilt, and says nothing about the installed copy.
+	if (
+		bytes !== undefined &&
+		type === "file" &&
+		typeof recordedIntegrity === "string" &&
+		ssri.checkData(bytes, recordedIntegrity) === false
+	)
+		return undefined;
 	return (
 		bytes !== undefined &&
 		(await installedFromArchive(bytes, installedDirectory))
@@ -1949,23 +1946,15 @@ async function ownsLockOnlyLocalChild(
 				requested.path,
 			)) &&
 			((await existingRealPath(requested.path)) === undefined ||
-				!(await holdsRecordedArchive(
-					requested,
-					entry.integrity,
-				)) ||
 				(await sourceMatches(
 					requested.path,
 					requested.type,
 					installed.directory,
-				)))
+					entry.integrity,
+				)) !== false)
 		);
 	const git = gitRequest(name, requirement);
-	if (git)
-		return satisfiesGitRequest(
-			git,
-			entry.resolved,
-			installed.version,
-		);
+	if (git) return satisfiesGitRequest(git, entry.resolved);
 	return (
 		!/^(file|link|workspace):/.test(requirement) &&
 		entry.resolved === requirement
@@ -2012,21 +2001,20 @@ async function matchesOptionalLocalRequest(
 		git &&
 		(await npmOrigin(installed.location, installed.manifest));
 	if (git && recordedGit)
-		return satisfiesGitRequest(
-			git,
-			recordedGit.resolved,
-			installed.version,
-		);
+		return satisfiesGitRequest(git, recordedGit.resolved);
 	// package-lock.json can predate a --no-package-lock run; the fresh hidden
-	// lockfile above records the current install.
-	if (lock)
-		return ownsLockOnlyLocalChild(
+	// lockfile above records the current install. An older row that does not
+	// establish this copy leaves a local request to its contents below.
+	if (lock) {
+		const owned = await ownsLockOnlyLocalChild(
 			lock,
 			specBase,
 			name,
 			spec,
 			installed,
 		);
+		if (owned || request === undefined) return owned;
+	}
 	// A nested installation belongs to the package declaring the edge. Without
 	// a lock or matching local path, an ancestor's slot is not ownership
 	// evidence, but npm can hoist the requested archive there.
@@ -2043,7 +2031,7 @@ async function matchesOptionalLocalRequest(
 			request.path,
 			request.type,
 			installed.directory,
-		))
+		)) === true
 	);
 }
 
@@ -2068,7 +2056,6 @@ type HostedRepository = {
 function satisfiesGitRequest(
 	request: npa.Result,
 	resolved: string,
-	version: string,
 ): boolean {
 	let locked: npa.Result;
 	try {
@@ -2091,13 +2078,9 @@ function satisfiesGitRequest(
 		(!/^[a-fA-F0-9]{40}$/.test(commit) ||
 			(locked.gitCommittish ?? "").toLowerCase() ===
 				commit.toLowerCase());
-	return (
-		sameRepository &&
-		(!request.gitRange ||
-			semver.satisfies(version, request.gitRange, {
-				loose: true,
-			}))
-	);
+	// npm matches a semver: range against the repository's tags, which the
+	// recorded commit does not name; the manifest version cannot refute it.
+	return sameRepository;
 }
 
 interface LockedSelection {
