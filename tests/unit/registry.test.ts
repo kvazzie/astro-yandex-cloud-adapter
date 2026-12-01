@@ -872,6 +872,8 @@ describe("install registry metadata", () => {
 		).toMatchObject({
 			version: "1.0.0",
 		});
+		// The first configured-tag read ran before the candidates and saw E404.
+		expect(calls.slice(0, 2)).toEqual(["tag", "child@>=1"]);
 		// A configured-tag read after a candidate read found beta.
 		expect(
 			calls.slice(calls.indexOf("child@>=1")).includes("tag"),
