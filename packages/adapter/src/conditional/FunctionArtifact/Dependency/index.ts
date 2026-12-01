@@ -896,6 +896,14 @@ export async function resolvePinnedRuntimeDependencies(
 											packageName,
 										),
 									];
+						const pnpmFileRequest = (ownerSource: string) =>
+							localRequestPath(
+								name,
+								edgeSpec,
+								useOverrideBase
+									? overrideDirectory
+									: ownerSource,
+							)?.path;
 						if (optional) {
 							const candidate =
 								installed ??
@@ -917,14 +925,7 @@ export async function resolvePinnedRuntimeDependencies(
 								source.directory,
 								name,
 								installedSource,
-								(ownerSource) =>
-									localRequestPath(
-										name,
-										edgeSpec,
-										useOverrideBase
-											? overrideDirectory
-											: ownerSource,
-									)?.path,
+								pnpmFileRequest,
 							);
 							if (
 								pnpmBinding === undefined
@@ -950,8 +951,22 @@ export async function resolvePinnedRuntimeDependencies(
 							name,
 							edgeSpec,
 						);
+						// pnpm's record of a required local edge decides as for an
+						// optional one.
+						const pnpmBinding =
+							selected?.version && source.directory
+								? await hasPnpmLocalBinding(
+										source.directory,
+										name,
+										{ ...selected, version: selected.version },
+										pnpmFileRequest,
+									)
+								: undefined;
+						if (pnpmBinding === false)
+							throw unresolved(name, packageName, range, peer);
 						if (
 							selected &&
+							pnpmBinding === undefined &&
 							!(await someBase(specBases, async (specBase) =>
 								source.directory
 									? !(await contradictsCurrentRecord(
@@ -1945,21 +1960,21 @@ function satisfiesGitRequest(
 	} catch {
 		return false;
 	}
-	const options = {
-		noCommittish: !/^[a-fA-F0-9]{40}$/.test(
-			request.gitCommittish ?? "",
-		),
-	};
+	const commit = request.gitCommittish ?? "";
+	const options = { noCommittish: true };
 	const lockedHost = locked.hosted as
 		HostedRepository | undefined;
 	const requestedHost = request.hosted as
 		HostedRepository | undefined;
-	// npm-package-arg keeps a non-hosted URL's commit out of fetchSpec.
-	const sameRepository = lockedHost
-		? requestedHost?.ssh(options) === lockedHost.ssh(options)
-		: locked.fetchSpec === request.fetchSpec &&
-			(options.noCommittish ||
-				locked.gitCommittish === request.gitCommittish);
+	// npm-package-arg keeps a non-hosted URL's commit out of fetchSpec. A full
+	// object ID names one commit in either hex case.
+	const sameRepository =
+		(lockedHost
+			? requestedHost?.ssh(options) === lockedHost.ssh(options)
+			: locked.fetchSpec === request.fetchSpec) &&
+		(!/^[a-fA-F0-9]{40}$/.test(commit) ||
+			(locked.gitCommittish ?? "").toLowerCase() ===
+				commit.toLowerCase());
 	return (
 		sameRepository &&
 		(!request.gitRange ||

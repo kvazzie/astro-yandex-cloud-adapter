@@ -595,7 +595,10 @@ export async function readPnpmLocalBindings(modules: string) {
 	lock ??= null;
 	const snapshots = (lock?.snapshots ?? {}) as Record<
 		string,
-		{ optionalDependencies?: Record<string, string> }
+		{
+			dependencies?: Record<string, string>;
+			optionalDependencies?: Record<string, string>;
+		}
 	>;
 	const storeModules = (directory: string) => {
 		const parent = dirname(directory);
@@ -737,7 +740,8 @@ export async function readPnpmLocalBindings(modules: string) {
 		if (!ownerKey) return undefined;
 		const childKey = locator(child.directory, child.location);
 		const reference =
-			snapshots[ownerKey]?.optionalDependencies?.[slot];
+			snapshots[ownerKey]?.optionalDependencies?.[slot] ??
+			snapshots[ownerKey]?.dependencies?.[slot];
 		if (!reference) return false;
 		// A link: reference has no lockfile key; pnpm links its folder, relative
 		// to the lockfile, in the owner's private slot.

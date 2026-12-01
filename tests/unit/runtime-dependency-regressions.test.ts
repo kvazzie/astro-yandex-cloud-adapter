@@ -1923,7 +1923,7 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
-	it.each(["recorded", "other"] as const)(
+	it.each(["recorded", "uppercase", "other"] as const)(
 		"checks an installed owner's required Git child against npm's record (%s commit)",
 		async (requested) => {
 			const root = await realpath(
@@ -1932,9 +1932,14 @@ describe("runtime dependency regressions", () => {
 				),
 			);
 			try {
-				const recorded = "1".repeat(40);
+				const recorded = "a".repeat(40);
+				// A full object ID names the same commit in either hex case.
 				const commit =
-					requested === "recorded" ? recorded : "2".repeat(40);
+					requested === "other"
+						? "b".repeat(40)
+						: requested === "uppercase"
+							? recorded.toUpperCase()
+							: recorded;
 				const leaf = "node_modules/carrier/node_modules/leaf";
 				await writeManifests(root, {
 					"": {
@@ -1980,7 +1985,7 @@ describe("runtime dependency regressions", () => {
 					new Set(["carrier"]),
 					registryStub(),
 				);
-				if (requested === "recorded")
+				if (requested !== "other")
 					expect(
 						(await planning).find(({ name }) => name === "leaf"),
 					).toMatchObject({ version: "1.0.0" });
@@ -4048,9 +4053,16 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
-	it.each(["current", "changed"] as const)(
-		"follows pnpm's record for a nested hoisted optional tarball (%s request)",
-		async (request) => {
+	it.each(
+		(["optional", "required"] as const).flatMap((edge) =>
+			(["current", "changed"] as const).map((request) => ({
+				edge,
+				request,
+			})),
+		),
+	)(
+		"follows pnpm's record for a nested hoisted $edge tarball ($request request)",
+		async ({ edge, request }) => {
 			const root = await realpath(
 				await mkdtemp(
 					join(tmpdir(), "yandex-pnpm-nested-stale-"),
@@ -4070,7 +4082,9 @@ describe("runtime dependency regressions", () => {
 						name: "carrier",
 						version: "1.0.0",
 						// The manifest changed after pnpm installed old.tgz.
-						optionalDependencies: {
+						[edge === "optional"
+							? "optionalDependencies"
+							: "dependencies"]: {
 							leaf:
 								request === "current"
 									? "file:./old.tgz"
@@ -4109,28 +4123,36 @@ describe("runtime dependency regressions", () => {
 						},
 						snapshots: {
 							"carrier@file:../carrier": {
-								optionalDependencies: {
+								[edge === "optional"
+									? "optionalDependencies"
+									: "dependencies"]: {
 									leaf: "file:../carrier/old.tgz",
 								},
 							},
-							[oldKey]: { optional: true },
+							[oldKey]:
+								edge === "optional" ? { optional: true } : {},
 							"leaf@1.0.0": {},
 						},
 					}),
 				);
-				const graph = await resolveWithLocalSources(
+				const planning = resolveWithLocalSources(
 					pathToFileURL(`${root}/`),
 					new Set(["carrier"]),
 					registryStub(),
 				);
-				const nested = graph.find(
+				// A required edge cannot fall back to leaving the copy out.
+				if (edge === "required" && request === "changed") {
+					await expect(planning).rejects.toThrow(/"leaf"/);
+					return;
+				}
+				const nested = (await planning).find(
 					({ localDirectory }) =>
 						localDirectory === join(root, leaf),
 				);
 				if (request === "current")
 					expect(nested).toMatchObject({
 						name: "leaf",
-						optional: true,
+						...(edge === "optional" ? { optional: true } : {}),
 					});
 				else expect(nested).toBeUndefined();
 			} finally {
