@@ -5,6 +5,8 @@ import {
 	symlink,
 	writeFile,
 	realpath,
+	chmod,
+	utimes,
 } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -327,13 +329,17 @@ describe("runtime dependency regressions", () => {
 	);
 
 	it.each([
-		{ importer: "a", recorded: true, stale: false },
-		{ importer: "a", recorded: false, stale: false },
-		{ importer: "a", recorded: true, stale: true },
-		{ importer: "provider", recorded: true, stale: false },
-	])(
-		"uses npm's hidden lockfile for a hoisted workspace tarball: $importer, recorded=$recorded, stale=$stale",
-		async ({ importer, recorded, stale }) => {
+		{ importer: "a", evidence: "current" },
+		{ importer: "a", evidence: "registry" },
+		{ importer: "a", evidence: "version" },
+		{ importer: "a", evidence: "renamed" },
+		{ importer: "a", evidence: "changed" },
+		{ importer: "provider", evidence: "current" },
+		{ importer: "provider", evidence: "changed" },
+		{ importer: "provider", evidence: "unreadable" },
+	] as const)(
+		"uses npm's hidden lockfile for a hoisted workspace tarball: $importer, $evidence",
+		async ({ importer, evidence }) => {
 			const root = await realpath(
 				await mkdtemp(
 					join(tmpdir(), "yandex-hidden-lock-tarball-"),
@@ -381,10 +387,16 @@ describe("runtime dependency regressions", () => {
 								link: true,
 							},
 							"node_modules/leaf": {
-								version: stale ? "0.9.0" : "1.0.0",
-								resolved: recorded
-									? "file:packages/a/vendor/leaf-1.0.0.tgz"
-									: "https://registry.example.test/leaf-1.0.0.tgz",
+								// npm records name only for an aliased folder.
+								...(evidence === "renamed"
+									? { name: "other" }
+									: {}),
+								version:
+									evidence === "version" ? "0.9.0" : "1.0.0",
+								resolved:
+									evidence === "registry"
+										? "https://registry.example.test/leaf-1.0.0.tgz"
+										: "file:packages/a/vendor/leaf-1.0.0.tgz",
 								optional: true,
 							},
 							"node_modules/provider": {
@@ -399,19 +411,256 @@ describe("runtime dependency regressions", () => {
 						},
 					}),
 				);
+				const hidden = join(
+					root,
+					"node_modules/.package-lock.json",
+				);
+				// npm ignores the file when a package folder is newer than it.
+				if (evidence === "changed")
+					await utimes(
+						join(root, "node_modules/leaf"),
+						new Date(),
+						new Date(Date.now() + 60_000),
+					);
+				if (evidence === "unreadable")
+					await chmod(hidden, 0o000);
 				const graph = await resolveWithLocalSources(
 					pathToFileURL(`${root}/`),
 					new Set([importer]),
 					registryStub(),
-				);
+				).finally(() => chmod(hidden, 0o644));
 				const leaf = graph.find(({ name }) => name === "leaf");
-				if (recorded && !stale)
+				if (evidence === "current")
 					expect(leaf).toMatchObject({
 						localDirectory: join(root, "node_modules/leaf"),
+					});
+				else if (importer === "provider")
+					expect(leaf).toMatchObject({
+						resolved:
+							"https://registry.example.test/leaf-1.0.0.tgz",
 					});
 				else expect(leaf).toBeUndefined();
 			} finally {
 				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each(["current", "other"] as const)(
+		"plans an npm --install-links copy of a workspace member's optional directory (%s)",
+		async (recorded) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-install-links-member-"),
+				),
+			);
+			try {
+				// Layout written by npm 10.9.0 install --install-links --no-package-lock.
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						private: true,
+						workspaces: ["packages/*"],
+						dependencies: { a: "1.0.0" },
+					},
+					"packages/a": {
+						name: "a",
+						version: "1.0.0",
+						optionalDependencies: { leaf: "file:./vendor/leaf" },
+					},
+					"packages/a/vendor/leaf": {
+						name: "leaf",
+						version: "1.0.0",
+					},
+					"node_modules/leaf": {
+						name: "leaf",
+						version: "1.0.0",
+					},
+				});
+				await symlink(
+					join(root, "packages/a"),
+					join(root, "node_modules/a"),
+					"dir",
+				);
+				await writeFile(
+					join(root, "node_modules/.package-lock.json"),
+					JSON.stringify({
+						lockfileVersion: 3,
+						requires: true,
+						packages: {
+							"node_modules/a": {
+								resolved: "packages/a",
+								link: true,
+							},
+							"node_modules/leaf": {
+								version: "1.0.0",
+								resolved:
+									recorded === "current"
+										? "file:packages/a/vendor/leaf"
+										: "file:packages/a/vendor/other",
+								optional: true,
+							},
+						},
+					}),
+				);
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["a"]),
+					registryStub(),
+				);
+				const leaf = graph.find(({ name }) => name === "leaf");
+				if (recorded === "current")
+					expect(leaf).toMatchObject({
+						localDirectory: join(root, "node_modules/leaf"),
+						optional: true,
+					});
+				else expect(leaf).toBeUndefined();
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("omits a nested optional copy that npm recorded from a different tarball", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-nested-recorded-tarball-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": {
+					name: "app",
+					version: "1.0.0",
+					dependencies: { carrier: "1.0.0" },
+				},
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: { leaf: "file:./new.tgz" },
+				},
+				"node_modules/carrier/node_modules/leaf": {
+					name: "leaf",
+					version: "1.0.0",
+				},
+			});
+			await writeFile(
+				join(root, "node_modules/.package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					requires: true,
+					packages: {
+						"node_modules/carrier": {
+							version: "1.0.0",
+							resolved:
+								"https://registry.example.test/carrier-1.0.0.tgz",
+						},
+						"node_modules/carrier/node_modules/leaf": {
+							version: "1.0.0",
+							resolved: "file:node_modules/carrier/old.tgz",
+							optional: true,
+						},
+					},
+				}),
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "leaf"),
+			).toBeUndefined();
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each(["hidden", "package-lock"] as const)(
+		"resolves an archive-installed package's optional tarball beside its archive (%s)",
+		async (record) => {
+			const workspace = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-archive-owner-")),
+			);
+			try {
+				// Layout written by npm 10.9.0 for carrier installed from
+				// file:../vendor/carrier-1.0.0.tgz with optional file:./leaf-1.0.0.tgz.
+				const root = join(workspace, "app");
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						version: "1.0.0",
+						dependencies: {
+							carrier: "file:../vendor/carrier-1.0.0.tgz",
+						},
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						optionalDependencies: {
+							leaf: "file:./leaf-1.0.0.tgz",
+						},
+					},
+					"node_modules/leaf": {
+						name: "leaf",
+						version: "1.0.0",
+					},
+				});
+				const packages = {
+					"node_modules/carrier": {
+						version: "1.0.0",
+						resolved: "file:../vendor/carrier-1.0.0.tgz",
+						optionalDependencies: {
+							leaf: "file:./leaf-1.0.0.tgz",
+						},
+					},
+					"node_modules/leaf": {
+						version: "1.0.0",
+						resolved: "file:../vendor/leaf-1.0.0.tgz",
+						optional: true,
+					},
+				};
+				await writeFile(
+					join(root, "node_modules/.package-lock.json"),
+					JSON.stringify({
+						lockfileVersion: 3,
+						requires: true,
+						packages,
+					}),
+				);
+				if (record === "package-lock")
+					await writeFile(
+						join(root, "package-lock.json"),
+						JSON.stringify({
+							name: "app",
+							version: "1.0.0",
+							lockfileVersion: 3,
+							requires: true,
+							packages: {
+								"": {
+									name: "app",
+									version: "1.0.0",
+									dependencies: {
+										carrier: "file:../vendor/carrier-1.0.0.tgz",
+									},
+								},
+								...packages,
+							},
+						}),
+					);
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				);
+				expect(
+					graph.find(({ name }) => name === "leaf"),
+				).toMatchObject({
+					localDirectory: join(root, "node_modules/leaf"),
+					optional: true,
+				});
+			} finally {
+				await rm(workspace, { recursive: true, force: true });
 			}
 		},
 	);

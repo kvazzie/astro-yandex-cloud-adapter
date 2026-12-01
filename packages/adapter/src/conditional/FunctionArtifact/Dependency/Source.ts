@@ -242,58 +242,68 @@ export async function readInstallationManagers(
 export function createNpmOriginReader() {
 	type Entries = Record<
 		string,
-		{ version?: string; resolved?: string }
+		{ name?: string; version?: string; resolved?: string }
 	>;
-	const locks = new Map<string, Promise<Entries | undefined>>();
+	const locks = new Map<
+		string,
+		Promise<{ entries: Entries; time: number } | undefined>
+	>();
 	const read = async (directory: string) => {
+		const path = join(
+			directory,
+			"node_modules",
+			".package-lock.json",
+		);
 		try {
 			const lock = JSON.parse(
-				stripJsonBom(
-					await readFile(
-						join(
-							directory,
-							"node_modules",
-							".package-lock.json",
-						),
-						"utf8",
-					),
-				),
+				stripJsonBom(await readFile(path, "utf8")),
 			) as { packages?: Entries } | null;
-			return lock?.packages;
-		} catch (cause) {
-			// npm also ignores a missing or unreadable hidden lockfile.
-			if (
-				cause instanceof SyntaxError ||
-				["ENOENT", "ENOTDIR"].includes(
-					(cause as NodeJS.ErrnoException).code ?? "",
-				)
-			)
-				return undefined;
-			throw cause;
+			if (!lock?.packages) return undefined;
+			// npm allows 10 ms of jitter when comparing package folders to it.
+			return {
+				entries: lock.packages,
+				time: (await stat(path)).mtimeMs + 10,
+			};
+		} catch {
+			// npm reads the actual tree when its hidden lockfile is unavailable.
+			return undefined;
 		}
 	};
 	return async (
 		location: string,
-		version: string | undefined,
+		manifest: { name?: string; version?: string },
 	): Promise<
 		{ resolved: string; directory: string } | undefined
 	> => {
 		let directory = dirname(location);
 		while (true) {
-			let entries = locks.get(directory);
-			if (!entries) {
-				entries = read(directory);
-				locks.set(directory, entries);
+			let lock = locks.get(directory);
+			if (!lock) {
+				lock = read(directory);
+				locks.set(directory, lock);
 			}
-			const entry = (await entries)?.[
-				relative(directory, location).replaceAll("\\", "/")
-			];
-			// A different version means the hidden lockfile is stale for this slot.
-			if (entry)
-				return entry.version === version &&
+			const key = relative(directory, location).replaceAll(
+				"\\",
+				"/",
+			);
+			const loaded = await lock;
+			const entry = loaded?.entries[key];
+			if (entry) {
+				// Like npm, ignore a row for a folder changed after the lockfile,
+				// and one that names a different package or version.
+				const recordedName =
+					entry.name ?? key.split("node_modules/").at(-1);
+				const changed = await stat(location).then(
+					({ mtimeMs }) => mtimeMs > loaded.time,
+					() => true,
+				);
+				return !changed &&
+					recordedName === manifest.name &&
+					entry.version === manifest.version &&
 					typeof entry.resolved === "string"
 					? { resolved: entry.resolved, directory }
 					: undefined;
+			}
 			const parent = dirname(directory);
 			if (parent === directory) return undefined;
 			directory = parent;
@@ -666,7 +676,7 @@ export async function readInstalledProvenance(
 						!(
 							await npmOrigin(
 								installed.location,
-								installed.manifest.version,
+								installed.manifest,
 							)
 						)?.resolved.startsWith("file:"))
 				)

@@ -58,6 +58,7 @@ interface DependencySource {
 	registryName?: string;
 	version: string;
 	directory?: string;
+	location?: string;
 	lockLocation?: string;
 	metadata?: RegistryVersionMetadata;
 	local?: boolean;
@@ -94,6 +95,35 @@ export async function resolvePinnedRuntimeDependencies(
 	const installationManager = (location: string) =>
 		installedAt(location)?.manager;
 	const npmOrigin = createNpmOriginReader();
+	// npm resolves an archive-installed package's relative requests beside the
+	// archive, and a directory-installed package's requests from its folder.
+	const installedRequestBase = async (
+		source: DependencySource & { directory: string },
+		packageName: string,
+	): Promise<string> => {
+		if (!source.location) return source.directory;
+		const locked = activeLockEntry(source.location);
+		const origin =
+			lock && locked?.resolved
+				? {
+						resolved: locked.resolved,
+						directory: lock.directory,
+					}
+				: await npmOrigin(source.location, {
+						name: source.registryName ?? packageName,
+						version: source.version,
+					});
+		const archive =
+			origin &&
+			localRequestPath(
+				packageName,
+				origin.resolved,
+				origin.directory,
+			);
+		return archive?.type === "file"
+			? dirname(archive.path)
+			: source.directory;
+	};
 	const pnpmBindings = new Map<
 		string,
 		ReturnType<typeof readPnpmLocalBindings>
@@ -517,8 +547,12 @@ export async function resolvePinnedRuntimeDependencies(
 					if (!inBundle && requirement.local) {
 						const specBase = useOverrideBase
 							? overrideDirectory
-							: (source.directory ??
-								localDependencyBase(lock, source, packageName));
+							: source.directory
+								? await installedRequestBase(
+										{ ...source, directory: source.directory },
+										packageName,
+									)
+								: localDependencyBase(lock, source, packageName);
 						if (optional) {
 							const candidate =
 								installed ??
@@ -1425,27 +1459,28 @@ async function matchesOptionalLocalRequest(
 			spec,
 			installed,
 		);
-	const request =
-		specBase && localRequestPath(name, spec, specBase);
-	if (request && request.type === "directory")
-		return (
-			(await existingRealPath(request.path)) ===
+	const request = specBase
+		? localRequestPath(name, spec, specBase)
+		: undefined;
+	if (
+		request?.type === "directory" &&
+		(await existingRealPath(request.path)) ===
 			installed.directory
-		);
-	// npm hoists a workspace member's tarball and records its origin only in
-	// the hidden lockfile when no package-lock.json is written.
-	if (request) {
-		const origin = await npmOrigin(
-			installed.location,
-			installed.version,
-		);
-		if (
-			origin?.resolved.startsWith("file:") &&
+	)
+		return true;
+	// npm's hidden lockfile records what it installed in this slot, including
+	// hoisted workspace tarballs and --install-links copies. A different
+	// recorded origin means the copy is stale or belongs to another request.
+	const origin =
+		request &&
+		(await npmOrigin(installed.location, installed.manifest));
+	if (origin)
+		return (
+			origin.resolved.startsWith("file:") &&
 			localRequestPath(name, origin.resolved, origin.directory)
 				?.path === request.path
-		)
-			return true;
-	}
+		);
+	if (request?.type === "directory") return false;
 	// A nested installation belongs to the package declaring the edge. Without
 	// a lock or matching local path, an ancestor's slot is not ownership evidence.
 	return (
