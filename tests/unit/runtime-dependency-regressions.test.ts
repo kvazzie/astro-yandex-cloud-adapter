@@ -1006,12 +1006,18 @@ describe("runtime dependency regressions", () => {
 						},
 					},
 				);
-				expect(
-					graph.find(
-						({ localDirectory }) =>
-							localDirectory === join(root, child),
-					),
-				).toMatchObject({ optional: true });
+				// The alias is emitted under the name the runtime imports.
+				const aliased = graph.find(
+					({ localDirectory }) =>
+						localDirectory === join(root, child),
+				);
+				expect(aliased).toMatchObject({
+					name: "alias",
+					optional: true,
+				});
+				expect(aliased?.location).toMatch(
+					/(?:^|\/)node_modules\/alias$/,
+				);
 				expect(
 					graph.find(
 						({ localDirectory }) =>
@@ -1389,9 +1395,30 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
-	it.each([false, true])(
-		"requires a traced sibling of a local archive to be delivered (planned=%s)",
-		async (planned) => {
+	it.each([
+		{
+			planned: false,
+			load: "relative",
+			emitted: "node_modules/sibling",
+		},
+		{
+			planned: true,
+			load: "relative",
+			emitted: "node_modules/sibling",
+		},
+		{
+			planned: true,
+			load: "relative",
+			emitted: "node_modules/other/node_modules/sibling",
+		},
+		{
+			planned: true,
+			load: "package",
+			emitted: "node_modules/local/node_modules/sibling",
+		},
+	] as const)(
+		"requires a traced sibling of a local archive to stay reachable: $load to $emitted (planned=$planned)",
+		async ({ planned, load, emitted }) => {
 			const root = await realpath(
 				await mkdtemp(join(tmpdir(), "yandex-archive-sibling-")),
 			);
@@ -1402,7 +1429,9 @@ describe("runtime dependency regressions", () => {
 					[
 						"local",
 						localDirectory,
-						"import '../sibling/index.mjs';",
+						load === "relative"
+							? "import '../sibling/index.mjs';"
+							: "import 'sibling';",
 					],
 					["sibling", sibling, "export default 42;"],
 				] as const) {
@@ -1439,7 +1468,7 @@ describe("runtime dependency regressions", () => {
 									{
 										name: "sibling",
 										version: "1.0.0",
-										location: "node_modules/sibling",
+										location: emitted,
 										installedDirectory: sibling,
 									},
 								]
@@ -1447,19 +1476,89 @@ describe("runtime dependency regressions", () => {
 					],
 					trace,
 				);
-				if (planned) {
-					const { files } = await result;
-					expect(files).toHaveLength(1);
-					expect(files[0]?.path).toMatch(/\.tgz$/);
-				} else
+				if (!planned)
 					await expect(result).rejects.toThrow(
 						/outside the package and absent from its npm archive/,
 					);
+				else if (emitted.startsWith("node_modules/other/"))
+					await expect(result).rejects.toThrow(
+						/places its package where that load cannot reach it/,
+					);
+				else {
+					const { files } = await result;
+					expect(files).toHaveLength(1);
+					expect(files[0]?.path).toMatch(/\.tgz$/);
+				}
 			} finally {
 				await rm(root, { recursive: true, force: true });
 			}
 		},
 	);
+
+	it("does not let a planned package deliver a linked folder that leaves it", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-archive-escaping-link-"),
+			),
+		);
+		try {
+			const localDirectory = join(root, "node_modules/local");
+			const owner = join(root, "node_modules/b");
+			await mkdir(join(root, "outside/assets"), {
+				recursive: true,
+			});
+			await writeFile(
+				join(root, "outside/assets/data.mjs"),
+				"export default 1;",
+			);
+			await writeManifests(root, {
+				"node_modules/local": {
+					name: "local",
+					version: "1.0.0",
+					exports: "./index.mjs",
+				},
+				"node_modules/b": { name: "b", version: "1.0.0" },
+			});
+			await writeFile(
+				join(localDirectory, "index.mjs"),
+				"import 'b/assets/data.mjs';",
+			);
+			await symlink(
+				join(root, "outside/assets"),
+				join(owner, "assets"),
+				"dir",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[{ path: "index.mjs", contents: "import 'local';" }],
+				pathToFileURL(`${output}/`),
+			);
+			await expect(
+				planLocalArchives(
+					[
+						{
+							name: "local",
+							version: "1.0.0",
+							location: "node_modules/local",
+							localDirectory,
+						},
+						{
+							name: "b",
+							version: "1.0.0",
+							location: "node_modules/b",
+							installedDirectory: owner,
+						},
+					],
+					trace,
+				),
+			).rejects.toThrow(
+				/outside the package and absent from its npm archive/,
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 	it("discovers installed required peers and skips absent optional peers", async () => {
 		const root = await mkdtemp(join(tmpdir(), "yandex-peers-"));
 		try {

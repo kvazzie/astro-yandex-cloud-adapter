@@ -166,12 +166,20 @@ export async function planLocalArchives(
 	>();
 	const dependencies: ResolvedRuntimeDependency[] = [];
 	// Files of other artifact packages are delivered and verified with their own package.
-	const packageDirectories = graph.flatMap(
-		({ localDirectory, installedDirectory }) =>
-			[localDirectory, installedDirectory].filter(
+	const packages: PlannedPackage[] = graph.map(
+		({
+			name,
+			location,
+			localDirectory,
+			installedDirectory,
+		}) => ({
+			name,
+			location,
+			roots: [localDirectory, installedDirectory].filter(
 				(directory): directory is string =>
 					directory !== undefined,
 			),
+		}),
 	);
 	for (const dependency of graph) {
 		const directory = dependency.localDirectory;
@@ -194,9 +202,14 @@ export async function planLocalArchives(
 			packed.set(directory, archive);
 			await verifyTracedFilesArePacked(
 				directory,
+				graph
+					.filter(
+						({ localDirectory }) => localDirectory === directory,
+					)
+					.map(({ location }) => location),
 				bytes,
 				trace,
-				packageDirectories,
+				packages,
 			);
 		}
 		const { resolved, integrity } = archive;
@@ -205,14 +218,40 @@ export async function planLocalArchives(
 	return { dependencies, files: [...files.values()] };
 }
 
+interface PlannedPackage {
+	name: string;
+	location: string;
+	roots: string[];
+}
+
+/** Node's lookup of a bare package name from an emitted package location. */
+function emittedBinding(
+	locations: ReadonlySet<string>,
+	from: string,
+	name: string,
+): string | undefined {
+	let scope = from;
+	while (true) {
+		const candidate = posix.join(scope, "node_modules", name);
+		if (locations.has(candidate)) return candidate;
+		if (!scope || scope === ".") return undefined;
+		const index = scope.lastIndexOf("/node_modules/");
+		scope = index === -1 ? "" : scope.slice(0, index);
+	}
+}
+
 /** Every file the trace reached inside a local package must be in its npm archive. */
 async function verifyTracedFilesArePacked(
 	directory: string,
+	emittedAt: readonly string[],
 	bytes: Buffer,
 	{ files, parents }: Pick<RuntimeTrace, "files" | "parents">,
-	packageDirectories: readonly string[],
+	packages: readonly PlannedPackage[],
 ): Promise<void> {
 	const archived = packedFiles(bytes);
+	const locations = new Set(
+		packages.map(({ location }) => location),
+	);
 	const within = (root: string, file: string) => {
 		const path = relative(root, file);
 		return (
@@ -223,22 +262,43 @@ async function verifyTracedFilesArePacked(
 		);
 	};
 	const inside = (file: string) => within(directory, file);
+	const owns = (root: string, file: string, real: string) =>
+		root === real || within(root, file) || within(root, real);
+	const toPosix = (path: string) => path.split(sep).join("/");
 	for (const file of files) {
 		const path = relative(directory, file);
 		if (!inside(file)) {
 			// The archive cannot supply a file the package loads from outside itself.
 			if (!(parents.get(file) ?? []).some(inside)) continue;
 			const real = await realpath(file).catch(() => file);
-			if (
-				!packageDirectories.some(
-					(root) =>
-						root === real ||
-						within(root, file) ||
-						within(root, real),
-				)
-			)
+			const owners = packages.flatMap((planned) =>
+				planned.roots
+					.filter((root) => owns(root, file, real))
+					.map((root) => ({
+						...planned,
+						// The file's path inside its owner, where the owner delivers it.
+						inner: toPosix(
+							relative(root, within(root, file) ? file : real),
+						),
+					})),
+			);
+			if (owners.length === 0)
 				throw new Error(
 					`The local runtime package at ${directory} loads ${file}, which is outside the package and absent from its npm archive. Move the file into the package or depend on its own package.`,
+				);
+			// The artifact keeps the file reachable only if a relative load keeps
+			// its layout or a package lookup reaches its owner.
+			const reachable = (from: string) =>
+				owners.some(
+					(owner) =>
+						posix.join(from, toPosix(path)) ===
+							posix.join(owner.location, owner.inner) ||
+						emittedBinding(locations, from, owner.name) ===
+							owner.location,
+				);
+			if (!emittedAt.every(reachable))
+				throw new Error(
+					`The local runtime package at ${directory} loads ${file}, but the artifact places its package where that load cannot reach it. Depend on that package by name instead of a relative path.`,
 				);
 			continue;
 		}
@@ -246,13 +306,12 @@ async function verifyTracedFilesArePacked(
 		// own package; anything else must be in this archive, as bundled files are.
 		// A traced dependency link is delivered with the package it points to.
 		const real = await realpath(file).catch(() => file);
-		const owner = [directory, ...packageDirectories]
+		const owner = [
+			directory,
+			...packages.flatMap(({ roots }) => roots),
+		]
 			.filter(
-				(root) =>
-					root === directory ||
-					within(root, file) ||
-					root === real ||
-					within(root, real),
+				(root) => root === directory || owns(root, file, real),
 			)
 			.sort((a, b) => b.length - a.length)[0];
 		if (owner !== directory) continue;

@@ -374,12 +374,16 @@ describe("install registry metadata", () => {
 	});
 
 	it.each([
-		{ failure: "ENOWORKSPACES", tag: "lts" },
-		{ failure: "EACCES", tag: undefined },
+		// npm 10.9.0 runs prefix from a member: it ignores implicit workspaces.
+		{ cwd: "member", failure: undefined, prefixCalls: 1 },
+		// At the root, workspaces=true in .npmrc makes prefix fail.
+		{ cwd: "root", failure: "ENOWORKSPACES", prefixCalls: 2 },
+		{ cwd: "root", failure: "EACCES", prefixCalls: 1 },
 	])(
-		"retries npm prefix without workspaces only for ENOWORKSPACES ($failure)",
-		async ({ failure, tag }) => {
+		"reads npm's tag at the workspace root without --prefix ($cwd, $failure)",
+		async ({ cwd, failure, prefixCalls }) => {
 			const workspaceRoot = "/workspace";
+			const rootUrl = pathToFileURL(workspaceRoot + "/");
 			command.mockImplementation(
 				(
 					_file: string,
@@ -387,8 +391,7 @@ describe("install registry metadata", () => {
 					options: { cwd: URL },
 				) => {
 					if (args[0] === "prefix") {
-						// npm 10.9.0 at a workspace root with workspaces=true in .npmrc.
-						if (!args.includes("--workspaces=false"))
+						if (failure && !args.includes("--workspaces=false"))
 							return Promise.reject(
 								Object.assign(
 									new Error("Command failed: npm prefix"),
@@ -402,18 +405,21 @@ describe("install registry metadata", () => {
 					if (args.includes("config"))
 						return Promise.resolve({
 							stdout:
-								options.cwd.href ===
-								pathToFileURL(workspaceRoot + "/").href
+								args.includes("--workspaces=false") &&
+								args.includes("--include-workspace-root") &&
+								!args.includes("--prefix") &&
+								options.cwd.href === rootUrl.href
 									? "lts\n"
 									: "latest\n",
 						});
-					const rows = [
-						{
-							version: "1.0.0",
-							"dist-tags": { latest: "1.0.0", lts: "1.1.0" },
-						},
-						{ version: "1.1.0" },
-					];
+					// The configured tag selects a lower version than the highest match.
+					const tags = { latest: "1.2.0", lts: "1.0.0" };
+					const rows = ["1.0.0", "1.1.0", "1.2.0"].map(
+						(version) => ({
+							version,
+							"dist-tags": tags,
+						}),
+					);
 					const specifier = args[args.indexOf("--") + 1];
 					return Promise.resolve({
 						stdout: JSON.stringify(
@@ -430,73 +436,31 @@ describe("install registry metadata", () => {
 			const resolved = npmRegistry.resolve(
 				"child",
 				"^1",
-				pathToFileURL(workspaceRoot + "/"),
+				cwd === "member"
+					? pathToFileURL(workspaceRoot + "/packages/app/")
+					: rootUrl,
 			);
-			if (tag)
-				await expect(resolved).resolves.toMatchObject({
-					version: "1.1.0",
-				});
-			else
+			if (failure === "EACCES")
 				await expect(resolved).rejects.toThrow(
 					"cannot read the configured npm tag",
 				);
+			else
+				await expect(resolved).resolves.toMatchObject({
+					version: "1.0.0",
+				});
+			const prefixes = command.mock.calls
+				.map(([, args]) => args as string[])
+				.filter((args) => args[0] === "prefix");
+			expect(prefixes).toEqual(
+				[["prefix"], ["prefix", "--workspaces=false"]].slice(
+					0,
+					prefixCalls,
+				),
+			);
+			for (const [, args] of command.mock.calls)
+				expect(args).not.toContain("--prefix");
 		},
 	);
-
-	it("reads a workspace's npm tag without replacing the configuration prefix", async () => {
-		const workspace = pathToFileURL("/workspace/packages/app/");
-		const workspaceRoot = "/workspace";
-		command.mockImplementation(
-			(_file: string, args: string[], options: { cwd: URL }) => {
-				if (args[0] === "prefix")
-					return Promise.resolve({
-						stdout: workspaceRoot + "\n",
-					});
-				if (args.includes("config"))
-					return args.includes("--workspaces=false") &&
-						args.includes("--include-workspace-root")
-						? Promise.resolve({
-								stdout:
-									!args.includes("--prefix") &&
-									options.cwd.href ===
-										pathToFileURL(workspaceRoot + "/").href
-										? "lts\n"
-										: "latest\n",
-							})
-						: Promise.reject(new Error("ENOWORKSPACES"));
-				const rows = [
-					{
-						version: "1.0.0",
-						"dist-tags": { latest: "1.0.0", lts: "1.1.0" },
-					},
-					{ version: "1.1.0" },
-				];
-				const specifier = args[args.indexOf("--") + 1];
-				return Promise.resolve({
-					stdout: JSON.stringify(
-						specifier === "child@^1"
-							? rows
-							: rows.find(
-									({ version }) =>
-										`child@${version}` === specifier,
-								),
-					),
-				});
-			},
-		);
-		await expect(
-			npmRegistry.resolve("child", "^1", workspace),
-		).resolves.toMatchObject({
-			version: "1.1.0",
-		});
-		expect(command).toHaveBeenCalledWith(
-			expect.any(String),
-			expect.arrayContaining(["config", "get", "tag"]),
-			expect.objectContaining({
-				cwd: pathToFileURL(workspaceRoot + "/"),
-			}),
-		);
-	});
 
 	it("keeps npm's configured tag when selecting *", async () => {
 		const tags = { latest: "1.0.0", next: "2.0.0-beta.1" };
