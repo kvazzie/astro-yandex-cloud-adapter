@@ -607,8 +607,12 @@ async function configuredTagName(
 			["config", "get", "tag"],
 			appRoot,
 		);
+		// npm keeps any configured value, even one that is no valid dist-tag
+		// name such as ^1.0.0; only a one-word answer is npm config's own.
 		const name = stdout.trim();
-		return name !== "" && encodeURIComponent(name) === name
+		return name !== "" &&
+			!/\s/.test(name) &&
+			!/^[[{"]/.test(name)
 			? name
 			: undefined;
 	} catch {

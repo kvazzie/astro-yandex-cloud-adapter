@@ -130,7 +130,9 @@ export async function traceRuntimeDependencies(
             ]),
           );
           return target === undefined ? undefined : { target, scope: directory };
-        } catch {
+        } catch (cause) {
+          // Node fails the whole import on an invalid imports map.
+          if (cause instanceof InvalidPackageConfig) throw cause;
           return undefined;
         }
       }
@@ -408,6 +410,9 @@ export async function traceRuntimeDependencies(
   return { packages, files: traced, parents: parentsOf, requests };
 }
 
+/** Node's ERR_INVALID_PACKAGE_CONFIG, which no array fallback recovers. */
+class InvalidPackageConfig extends Error {}
+
 /** Selects an imports-map target string under the given conditions. */
 function selectImport(
   imports: unknown,
@@ -472,6 +477,13 @@ function selectImport(
     }
     // Node rejects any other primitive target the same way.
     if (typeof value !== "object") return null;
+    // Node rejects a conditions object with an array-index key outright,
+    // without moving on to an enclosing array's next entry.
+    if (
+      value &&
+      Object.keys(value).some((condition) => /^(0|[1-9]\d*)$/.test(condition))
+    )
+      throw new InvalidPackageConfig("Invalid package config");
     if (value)
       for (const [condition, entry] of Object.entries(value))
         if (conditions.has(condition)) {

@@ -530,8 +530,20 @@ export async function resolvePinnedRuntimeDependencies(
 		// npm's current row also records a Git dependency's commit.
 		const git = request ? undefined : gitRequest(name, spec);
 		if (git) {
-			// pnpm records the commit of a slot it installed itself.
+			// pnpm records the commit of a slot it installed itself, and a
+			// registry install there is no Git request's copy.
 			const installation = installedAt(installed.location);
+			if (
+				installation?.manager === "pnpm" &&
+				(
+					await pnpmLocalBindings(installation.directory)
+				).registryInstall(
+					installed.directory,
+					installed.location,
+					installed.manifest,
+				)
+			)
+				return "contradicts";
 			const recordedGit =
 				installation?.manager === "pnpm"
 					? (
@@ -583,6 +595,10 @@ export async function resolvePinnedRuntimeDependencies(
 			const integrity =
 				lock &&
 				row?.resolved &&
+				// Only a row describing this copy vouches for its archive.
+				row.version === installed.version &&
+				(row.name ?? installed.manifest.name) ===
+					installed.manifest.name &&
 				(await samePath(
 					localRequestPath(name, row.resolved, lock.directory)
 						?.path,
@@ -2219,6 +2235,8 @@ function satisfiesGitRequest(
 	} catch {
 		return false;
 	}
+	// A remote tarball at the repository's URL is no Git record.
+	if (locked.type !== "git") return false;
 	const commit = request.gitCommittish ?? "";
 	const options = { noCommittish: true };
 	const lockedHost = locked.hosted as

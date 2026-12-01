@@ -3004,6 +3004,172 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
+	it("rejects pnpm's registry copy for an installed npm owner's required Git child", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-npm-owner-pnpm-registry-git-"),
+			),
+		);
+		try {
+			const app = join(root, "app");
+			await writeManifests(root, {
+				app: {
+					name: "app",
+					version: "1.0.0",
+					dependencies: { carrier: "1.0.0" },
+				},
+				"app/node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					dependencies: {
+						leaf: `github:owner/leaf#${"a".repeat(40)}`,
+					},
+				},
+				"node_modules/leaf": { name: "leaf", version: "1.0.0" },
+			});
+			// pnpm hoisted a registry leaf at the root.
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: {
+						"leaf@1.0.0": ["node_modules/leaf"],
+					},
+				}),
+			);
+			await expect(
+				resolveWithLocalSources(
+					pathToFileURL(`${app}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				),
+			).rejects.toThrow(/"leaf"/);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not take a remote tarball at the repository URL as an optional Git child's record", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-optional-git-tarball-row-"),
+			),
+		);
+		try {
+			const leaf = "node_modules/carrier/node_modules/leaf";
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { carrier: "1.0.0" } },
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: {
+						leaf: "git+https://git.example.test/team/leaf.git#main",
+					},
+				},
+				[leaf]: { name: "leaf", version: "1.0.0" },
+			});
+			const before = new Date(Date.now() - 60_000);
+			for (const folder of [
+				"node_modules",
+				"node_modules/carrier",
+				"node_modules/carrier/node_modules",
+				leaf,
+			])
+				await utimes(join(root, folder), before, before);
+			// npm recorded a remote tarball that shares the repository's URL.
+			await writeFile(
+				join(root, "node_modules/.package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"node_modules/carrier": {
+							version: "1.0.0",
+							resolved:
+								"https://registry.example.test/carrier-1.0.0.tgz",
+						},
+						[leaf]: {
+							version: "1.0.0",
+							resolved: "https://git.example.test/team/leaf.git",
+							optional: true,
+						},
+					},
+				}),
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier"]),
+				registryStub(),
+			);
+			expect(graph.some(({ name }) => name === "leaf")).toBe(
+				false,
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not let another version's lock digest hide a required archive mismatch", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-required-stale-digest-"),
+			),
+		);
+		try {
+			const leaf = "node_modules/carrier/node_modules/leaf";
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { carrier: "1.0.0" } },
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					dependencies: { leaf: "file:./new.tgz" },
+				},
+				[leaf]: { name: "leaf", version: "1.0.0" },
+				source: { name: "leaf", version: "2.0.0" },
+			});
+			await writeFile(
+				join(root, leaf, "index.js"),
+				"module.exports = 'registry';",
+			);
+			await writeFile(
+				join(root, "source/index.js"),
+				"module.exports = 'archive';",
+			);
+			await writeFile(
+				join(root, "node_modules/carrier/new.tgz"),
+				await packed(join(root, "source")),
+			);
+			// An old row for leaf@0.9.0 recorded another archive's digest.
+			await writeFile(
+				join(root, "package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"": { name: "app" },
+						"node_modules/carrier": {
+							version: "1.0.0",
+							resolved:
+								"https://registry.example.test/carrier-1.0.0.tgz",
+						},
+						[leaf]: {
+							version: "0.9.0",
+							resolved: "file:node_modules/carrier/new.tgz",
+							integrity: "sha512-b2xkZXI=",
+						},
+					},
+				}),
+			);
+			await expect(
+				resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				),
+			).rejects.toThrow(/"leaf"/);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("keeps a local tarball's origin after npm install --package-lock-only", async () => {
 		const root = await realpath(
 			await mkdtemp(join(tmpdir(), "yandex-lock-only-origin-")),
@@ -3886,6 +4052,19 @@ describe("runtime dependency regressions", () => {
 				["package/lib/index.js", "module.exports = 1;"],
 			]),
 			installed: [["lib/index.js", "module.exports = 1;"]],
+		},
+		{
+			// node-tar strips the slash left after the first component.
+			case: "doubled separator",
+			file: "leaf.tgz",
+			archive: tarball([
+				[
+					"package//package.json",
+					'{"name":"leaf","version":"1.0.0"}',
+				],
+				["package/index.js", "module.exports = 1;"],
+			]),
+			installed: [["index.js", "module.exports = 1;"]],
 		},
 	] as const)(
 		"compares a local archive as npm extracts it ($case)",
@@ -8532,6 +8711,53 @@ describe("runtime dependency regressions", () => {
 				pathToFileURL(`${output}/`),
 			);
 			expect(trace.packages.has("app")).toBe(true);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("fails an imports map whose conditions object has an array-index key, like Node", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-imports-index-key-")),
+		);
+		try {
+			await writeManifests(root, {
+				"node_modules/other": {
+					name: "other",
+					version: "1.0.0",
+					exports: "./index.mjs",
+				},
+			});
+			await writeFile(
+				join(root, "node_modules/other/index.mjs"),
+				"export default 1;",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			// Node 22.12 throws ERR_INVALID_PACKAGE_CONFIG instead of moving on.
+			const trace = await traceRuntimeDependencies(
+				[
+					{
+						path: "package.json",
+						contents: JSON.stringify({
+							type: "module",
+							imports: {
+								"#entry": [
+									{ "0": "./ignored.mjs", default: "other" },
+									"./lib.mjs",
+								],
+							},
+						}),
+					},
+					{ path: "lib.mjs", contents: "export default 1;" },
+					{
+						path: "index.mjs",
+						contents: "try { await import('#entry'); } catch {}",
+					},
+				],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.packages.has("other")).toBe(false);
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}

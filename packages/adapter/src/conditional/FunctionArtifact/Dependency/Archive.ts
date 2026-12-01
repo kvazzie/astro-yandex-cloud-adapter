@@ -140,6 +140,8 @@ function packedFiles(bytes: Buffer): Map<string, Buffer> {
 function extractedPath(path: string): string | undefined {
 	if (path === "" || path.split(/[\\/]/).includes(".."))
 		return undefined;
+	// node-tar strips the leading slashes left after the first component.
+	path = path.replace(/^\/+/, "");
 	const normalized = posix.normalize(path);
 	return normalized === "." || posix.isAbsolute(normalized)
 		? undefined

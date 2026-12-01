@@ -749,6 +749,38 @@ describe("install registry metadata", () => {
 		});
 	});
 
+	it("does not take latest for a configured tag value that is no dist-tag name", async () => {
+		// npm 10.9 with tag=^1.0.0: npm view reads the value as a range and
+		// reports 1.2.0, which latest also names.
+		const tags = { latest: "1.2.0" };
+		const configured = { version: "1.2.0", "dist-tags": tags };
+		const rows = ["1.2.0", "2.0.0"].map((version) => ({
+			version,
+			"dist-tags": tags,
+		}));
+		command.mockImplementation((_file: string, args: string[]) =>
+			Promise.resolve({
+				stdout:
+					args[0] === "config"
+						? "^1.0.0\n"
+						: JSON.stringify(
+								tagRead(args) || args.includes("child@*")
+									? configured
+									: args.includes("child@>=0.0.0")
+										? rows
+										: rows.find((row) =>
+												args.includes(`child@${row.version}`),
+											),
+							),
+			}),
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({
+			version: "2.0.0",
+		});
+	});
+
 	it("prefers npm's configured tag inside a loose range like 01.x", async () => {
 		const tags = { latest: "1.0.0" };
 		metadata([
