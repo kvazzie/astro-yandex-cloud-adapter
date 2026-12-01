@@ -239,6 +239,14 @@ export async function readInstallationManagers(
  * Reads npm's hidden lockfile entry for an installed package. npm writes it on
  * every install, including with --no-package-lock, to record its actual tree.
  */
+/** The package name of a node_modules slot: its last segment, with any scope. */
+function slotName(location: string): string {
+	const parts = location.split("/");
+	const name = parts.at(-1) ?? "";
+	const scope = parts.at(-2);
+	return scope?.startsWith("@") ? `${scope}/${name}` : name;
+}
+
 export function createNpmOriginReader() {
 	type Entries = Record<
 		string,
@@ -291,8 +299,7 @@ export function createNpmOriginReader() {
 			if (entry) {
 				// Like npm, ignore a row for a folder changed after the lockfile,
 				// and one that names a different package or version.
-				const recordedName =
-					entry.name ?? key.split("node_modules/").at(-1);
+				const recordedName = entry.name ?? slotName(key);
 				const changed = await stat(location).then(
 					({ mtimeMs }) => mtimeMs > loaded.time,
 					() => true,
@@ -686,19 +693,22 @@ export async function readInstalledProvenance(
 					join(directory, "node_modules", name);
 				if (local && !owned) inheritedLocal.add(selected);
 				else if (local) provenance.local = true;
+				// A package manager's record of a local copy outranks a registry
+				// edge, even one in its own slot: Node loads the local contents.
+				else if (
+					await recordedLocalOrigin(
+						installed.location,
+						installed.manifest,
+					)
+				)
+					provenance.local = true;
 				else if (
 					owned ||
 					(typeof installed.manifest.version === "string" &&
 						satisfiesRequirement(name, requirement, {
 							name: installed.manifest.name,
 							version: installed.manifest.version,
-						}) &&
-						// A satisfied range does not make a package manager's recorded
-						// local copy registry code.
-						!(await recordedLocalOrigin(
-							installed.location,
-							installed.manifest,
-						)))
+						}))
 				)
 					registryOwned.add(selected);
 				if (root)

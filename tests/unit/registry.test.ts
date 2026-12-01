@@ -8,7 +8,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 
 const command = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", () => {
@@ -38,22 +38,12 @@ afterEach(() => {
 
 /** Answers npm view with `value` and npm config get tag with `tag`. */
 function metadata(value: unknown, tag = "latest") {
-	command.mockImplementation(
-		(
-			_file: string,
-			args: string[],
-			options: { cwd: URL | string },
-		) =>
-			Promise.resolve({
-				stdout: args.includes("config")
-					? `${tag}\n`
-					: args.includes("prefix")
-						? (options.cwd instanceof URL
-								? fileURLToPath(options.cwd)
-								: options.cwd) + "\n"
-						: JSON.stringify(value),
-				stderr: "",
-			}),
+	command.mockImplementation((_file: string, args: string[]) =>
+		Promise.resolve({
+			stdout:
+				args[0] === "exec" ? `${tag}\n` : JSON.stringify(value),
+			stderr: "",
+		}),
 	);
 }
 
@@ -63,10 +53,8 @@ function views(
 	tag = "latest",
 ) {
 	command.mockImplementation((_file: string, args: string[]) => {
-		if (args.includes("config"))
+		if (args[0] === "exec")
 			return Promise.resolve({ stdout: `${tag}\n`, stderr: "" });
-		if (args.includes("prefix"))
-			return Promise.resolve({ stdout: process.cwd() + "\n" });
 		const spec = args[args.indexOf("--") + 1]!;
 		const request = spec.slice(spec.lastIndexOf("@") + 1);
 		const exact = Object.values(byRequest)
@@ -341,12 +329,8 @@ describe("install registry metadata", () => {
 	it("does not choose a deprecated wildcard tag if the other candidates cannot be read", async () => {
 		command.mockImplementation(
 			(_file: string, args: string[]) => {
-				if (args.includes("config"))
+				if (args[0] === "exec")
 					return Promise.resolve({ stdout: "latest\n" });
-				if (args.includes("prefix"))
-					return Promise.resolve({
-						stdout: process.cwd() + "\n",
-					});
 				if (args.includes("child@>=0.0.0"))
 					return Promise.reject(
 						new Error("private npm diagnostics"),
@@ -374,49 +358,29 @@ describe("install registry metadata", () => {
 	});
 
 	it.each([
-		// npm 10.9.0 runs prefix from a member: it ignores implicit workspaces.
-		{ cwd: "member", failure: undefined, prefixCalls: 1 },
-		// At the root, workspaces=true in .npmrc makes prefix fail.
-		{ cwd: "root", failure: "ENOWORKSPACES", prefixCalls: 2 },
-		{ cwd: "root", failure: "EACCES", prefixCalls: 1 },
+		{ printed: "lts\n", version: "1.0.0" },
+		// npm exec prints once per workspace selected by workspaces=true.
+		{ printed: "lts\nlts\n", version: "1.0.0" },
+		// npm exports only settings that differ from its defaults.
+		{ printed: "undefined\n", version: "1.2.0" },
+		{ printed: undefined, version: undefined },
 	])(
-		"reads npm's tag at the workspace root without --prefix ($cwd, $failure)",
-		async ({ cwd, failure, prefixCalls }) => {
-			const workspaceRoot = "/workspace";
-			const rootUrl = pathToFileURL(workspaceRoot + "/");
+		"reads npm's effective tag through npm exec in the project ($printed)",
+		async ({ printed, version }) => {
+			const member = pathToFileURL("/workspace/packages/app/");
 			command.mockImplementation(
-				(
-					_file: string,
-					args: string[],
-					options: { cwd: URL },
-				) => {
-					if (args[0] === "prefix") {
-						if (failure && !args.includes("--workspaces=false"))
-							return Promise.reject(
-								Object.assign(
-									new Error("Command failed: npm prefix"),
-									{ stderr: `npm error code ${failure}\n` },
-								),
-							);
-						return Promise.resolve({
-							stdout: workspaceRoot + "\n",
-						});
-					}
-					if (args.includes("config"))
-						return Promise.resolve({
-							stdout:
-								args.includes("--workspaces=false") &&
-								args.includes("--include-workspace-root") &&
-								!args.includes("--prefix") &&
-								options.cwd.href === rootUrl.href
-									? "lts\n"
-									: "latest\n",
-						});
+				(_file: string, args: string[]) => {
+					if (args[0] === "exec")
+						return printed === undefined
+							? Promise.reject(
+									new Error("Command failed: npm exec"),
+								)
+							: Promise.resolve({ stdout: printed });
 					// The configured tag selects a lower version than the highest match.
 					const tags = { latest: "1.2.0", lts: "1.0.0" };
 					const rows = ["1.0.0", "1.1.0", "1.2.0"].map(
-						(version) => ({
-							version,
+						(entry) => ({
+							version: entry,
 							"dist-tags": tags,
 						}),
 					);
@@ -426,8 +390,8 @@ describe("install registry metadata", () => {
 							specifier === "child@^1"
 								? rows
 								: rows.find(
-										({ version }) =>
-											`child@${version}` === specifier,
+										(row) =>
+											`child@${row.version}` === specifier,
 									),
 						),
 					});
@@ -436,29 +400,26 @@ describe("install registry metadata", () => {
 			const resolved = npmRegistry.resolve(
 				"child",
 				"^1",
-				cwd === "member"
-					? pathToFileURL(workspaceRoot + "/packages/app/")
-					: rootUrl,
+				member,
 			);
-			if (failure === "EACCES")
+			if (version)
+				await expect(resolved).resolves.toMatchObject({
+					version,
+				});
+			else
 				await expect(resolved).rejects.toThrow(
 					"cannot read the configured npm tag",
 				);
-			else
-				await expect(resolved).resolves.toMatchObject({
-					version: "1.0.0",
-				});
-			const prefixes = command.mock.calls
-				.map(([, args]) => args as string[])
-				.filter((args) => args[0] === "prefix");
-			expect(prefixes).toEqual(
-				[["prefix"], ["prefix", "--workspaces=false"]].slice(
-					0,
-					prefixCalls,
-				),
+			// npm discovers the project from the application's own directory.
+			expect(command).toHaveBeenCalledWith(
+				expect.any(String),
+				["exec", "--call", "node -p process.env.npm_config_tag"],
+				expect.objectContaining({ cwd: member }),
 			);
 			for (const [, args] of command.mock.calls)
-				expect(args).not.toContain("--prefix");
+				expect(["prefix", "config"]).not.toContain(
+					(args as string[])[0],
+				);
 		},
 	);
 
@@ -543,14 +504,10 @@ describe("install registry metadata", () => {
 	it("selects a wildcard when the configured tag does not exist", async () => {
 		command.mockImplementation(
 			(_file: string, args: string[]) => {
-				if (args.includes("config"))
+				if (args[0] === "exec")
 					return Promise.resolve({
 						stdout: "next\n",
 						stderr: "",
-					});
-				if (args.includes("prefix"))
-					return Promise.resolve({
-						stdout: process.cwd() + "\n",
 					});
 				// npm view child@* fails when the configured tag is missing.
 				if (args.includes("child@*"))

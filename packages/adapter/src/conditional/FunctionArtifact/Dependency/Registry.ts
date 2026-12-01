@@ -1,14 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import {
-	basename,
-	dirname,
-	isAbsolute,
-	join,
-	posix,
-	sep,
-} from "node:path";
-import { pathToFileURL } from "node:url";
+import { basename, dirname, join, posix } from "node:path";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 
@@ -423,43 +415,19 @@ function selectionRows(value: unknown): PublishedVersion[] {
 /** Reads npm's configured default tag, which npm install prefers for ranges. */
 async function configuredTag(appRoot?: URL): Promise<string> {
 	try {
-		// Discover the project as npm view does, then read config at that cwd.
-		// Passing --prefix would change npm's default global config path.
-		const prefix = (
-			await runNpm(["prefix"], appRoot).catch(
-				(cause: unknown) => {
-					// npm prefix has no workspace support. An explicit workspaces=true
-					// setting makes it fail at a workspace root, which is the project.
-					const { stderr } = cause as { stderr?: unknown };
-					if (
-						!(typeof stderr === "string" ? stderr : "").includes(
-							"ENOWORKSPACES",
-						) &&
-						!String(cause).includes("ENOWORKSPACES")
-					)
-						throw cause;
-					return runNpm(
-						["prefix", "--workspaces=false"],
-						appRoot,
-					);
-				},
-			)
-		).stdout.trim();
-		if (!isAbsolute(prefix))
-			throw new Error("Invalid npm project prefix");
+		// npm passes settings that differ from its defaults to the commands it runs,
+		// after loading project and workspace configuration as npm view does.
+		// Unlike npm prefix and npm config, npm exec accepts a configured workspace.
 		const { stdout } = await runNpm(
-			[
-				"config",
-				"get",
-				"tag",
-				"--workspaces=false",
-				"--include-workspace-root",
-			],
-			pathToFileURL(
-				prefix.endsWith(sep) ? prefix : prefix + sep,
-			),
+			["exec", "--call", "node -p process.env.npm_config_tag"],
+			appRoot,
 		);
-		return stdout.trim() || "latest";
+		// Each selected workspace prints the same project setting.
+		const tag = stdout
+			.split(/\r?\n/)
+			.map((line) => line.trim())
+			.find(Boolean);
+		return !tag || tag === "undefined" ? "latest" : tag;
 	} catch {
 		throw new Error(
 			'The "install" dependency strategy cannot read the configured npm tag. Check npm configuration and try again.',

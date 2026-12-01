@@ -5,7 +5,6 @@ import {
 	symlink,
 	writeFile,
 	realpath,
-	chmod,
 	utimes,
 } from "node:fs/promises";
 import { execFile } from "node:child_process";
@@ -422,13 +421,16 @@ describe("runtime dependency regressions", () => {
 						new Date(),
 						new Date(Date.now() + 60_000),
 					);
-				if (evidence === "unreadable")
-					await chmod(hidden, 0o000);
+				// A folder in its place cannot be read, whatever the runner's privileges.
+				if (evidence === "unreadable") {
+					await rm(hidden);
+					await mkdir(hidden);
+				}
 				const graph = await resolveWithLocalSources(
 					pathToFileURL(`${root}/`),
 					new Set([importer]),
 					registryStub(),
-				).finally(() => chmod(hidden, 0o644));
+				);
 				const leaf = graph.find(({ name }) => name === "leaf");
 				if (evidence === "current")
 					expect(leaf).toMatchObject({
@@ -521,60 +523,94 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
-	it("omits a nested optional copy that npm recorded from a different tarball", async () => {
-		const root = await realpath(
-			await mkdtemp(
-				join(tmpdir(), "yandex-nested-recorded-tarball-"),
-			),
-		);
-		try {
-			await writeManifests(root, {
-				"": {
-					name: "app",
-					version: "1.0.0",
-					dependencies: { carrier: "1.0.0" },
-				},
-				"node_modules/carrier": {
-					name: "carrier",
-					version: "1.0.0",
-					optionalDependencies: { leaf: "file:./new.tgz" },
-				},
-				"node_modules/carrier/node_modules/leaf": {
-					name: "leaf",
-					version: "1.0.0",
-				},
-			});
-			await writeFile(
-				join(root, "node_modules/.package-lock.json"),
-				JSON.stringify({
-					lockfileVersion: 3,
-					requires: true,
-					packages: {
-						"node_modules/carrier": {
-							version: "1.0.0",
-							resolved:
-								"https://registry.example.test/carrier-1.0.0.tgz",
-						},
-						"node_modules/carrier/node_modules/leaf": {
-							version: "1.0.0",
-							resolved: "file:node_modules/carrier/old.tgz",
-							optional: true,
-						},
+	it.each([
+		{ hidden: "old", lock: undefined, planned: false },
+		// package-lock.json can predate a --no-package-lock install.
+		{ hidden: "new", lock: "old", planned: true },
+	] as const)(
+		"follows npm's current record of a nested optional tarball (hidden=$hidden, lock=$lock)",
+		async ({ hidden, lock, planned }) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-nested-recorded-tarball-"),
+				),
+			);
+			try {
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						version: "1.0.0",
+						dependencies: { carrier: "1.0.0" },
 					},
-				}),
-			);
-			const graph = await resolveWithLocalSources(
-				pathToFileURL(`${root}/`),
-				new Set(["carrier"]),
-				registryStub(),
-			);
-			expect(
-				graph.find(({ name }) => name === "leaf"),
-			).toBeUndefined();
-		} finally {
-			await rm(root, { recursive: true, force: true });
-		}
-	});
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						optionalDependencies: { leaf: "file:./new.tgz" },
+					},
+					"node_modules/carrier/node_modules/leaf": {
+						name: "leaf",
+						version: "1.0.0",
+					},
+				});
+				await writeFile(
+					join(root, "node_modules/.package-lock.json"),
+					JSON.stringify({
+						lockfileVersion: 3,
+						requires: true,
+						packages: {
+							"node_modules/carrier": {
+								version: "1.0.0",
+								resolved:
+									"https://registry.example.test/carrier-1.0.0.tgz",
+							},
+							"node_modules/carrier/node_modules/leaf": {
+								version: "1.0.0",
+								resolved: `file:node_modules/carrier/${hidden}.tgz`,
+								optional: true,
+							},
+						},
+					}),
+				);
+				if (lock)
+					await writeFile(
+						join(root, "package-lock.json"),
+						JSON.stringify({
+							lockfileVersion: 3,
+							packages: {
+								"": { name: "app", version: "1.0.0" },
+								"node_modules/carrier": {
+									version: "1.0.0",
+									resolved:
+										"https://registry.example.test/carrier-1.0.0.tgz",
+								},
+								"node_modules/carrier/node_modules/leaf": {
+									version: "1.0.0",
+									resolved: `file:node_modules/carrier/${lock}.tgz`,
+									optional: true,
+								},
+							},
+						}),
+					);
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				);
+				const leaf = graph.find(({ name }) => name === "leaf");
+				if (planned)
+					expect(leaf).toMatchObject({
+						localDirectory: join(
+							root,
+							"node_modules/carrier/node_modules/leaf",
+						),
+						optional: true,
+					});
+				else expect(leaf).toBeUndefined();
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it.each(["hidden", "package-lock"] as const)(
 		"resolves an archive-installed package's optional tarball beside its archive (%s)",
@@ -753,7 +789,198 @@ describe("runtime dependency regressions", () => {
 					expect(ms).toMatchObject({
 						localDirectory: join(root, "node_modules/ms"),
 					});
-				else expect(ms?.localDirectory).toBeUndefined();
+				else {
+					expect(ms).toMatchObject({
+						name: "ms",
+						version: "2.1.3",
+					});
+					expect(ms?.localDirectory).toBeUndefined();
+				}
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each([true, false])(
+		"keeps a root registry range on npm's recorded local copy local (recorded=%s)",
+		async (recorded) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-root-range-local-copy-"),
+				),
+			);
+			try {
+				// npm 10.9.0 dedupes the root's ms@^2.1.0 onto workspace member a's
+				// optional file: fork of ms@2.1.3 in node_modules/ms.
+				const resolved = recorded
+					? "file:packages/a/vendor/ms-2.1.3.tgz"
+					: "https://registry.example.test/ms-2.1.3.tgz";
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						private: true,
+						workspaces: ["packages/*"],
+						dependencies: { ms: "^2.1.0" },
+					},
+					"packages/a": {
+						name: "a",
+						version: "1.0.0",
+						optionalDependencies: {
+							ms: "file:./vendor/ms-2.1.3.tgz",
+						},
+					},
+					"node_modules/ms": { name: "ms", version: "2.1.3" },
+				});
+				await symlink(
+					join(root, "packages/a"),
+					join(root, "node_modules/a"),
+					"dir",
+				);
+				await writeFile(
+					join(root, "node_modules/.package-lock.json"),
+					JSON.stringify({
+						lockfileVersion: 3,
+						requires: true,
+						packages: {
+							"node_modules/a": {
+								resolved: "packages/a",
+								link: true,
+							},
+							"node_modules/ms": { version: "2.1.3", resolved },
+						},
+					}),
+				);
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["ms"]),
+					registryStub(),
+				);
+				const ms = graph.find(({ name }) => name === "ms");
+				if (recorded)
+					expect(ms).toMatchObject({
+						localDirectory: join(root, "node_modules/ms"),
+					});
+				else {
+					expect(ms).toMatchObject({
+						name: "ms",
+						version: "2.1.3",
+					});
+					expect(ms?.localDirectory).toBeUndefined();
+				}
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("reads npm's hidden lockfile row for a scope named @node_modules", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-hidden-lock-scope-")),
+		);
+		try {
+			const name = "@node_modules/tool";
+			await writeManifests(root, {
+				"": {
+					name: "app",
+					private: true,
+					workspaces: ["packages/*"],
+					dependencies: { a: "1.0.0" },
+				},
+				"packages/a": {
+					name: "a",
+					version: "1.0.0",
+					optionalDependencies: {
+						[name]: "file:./vendor/tool.tgz",
+					},
+				},
+				[`node_modules/${name}`]: { name, version: "1.0.0" },
+			});
+			await symlink(
+				join(root, "packages/a"),
+				join(root, "node_modules/a"),
+				"dir",
+			);
+			// npm omits name when it matches the slot.
+			await writeFile(
+				join(root, "node_modules/.package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					requires: true,
+					packages: {
+						"node_modules/a": {
+							resolved: "packages/a",
+							link: true,
+						},
+						[`node_modules/${name}`]: {
+							version: "1.0.0",
+							resolved: "file:packages/a/vendor/tool.tgz",
+							optional: true,
+						},
+					},
+				}),
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["a"]),
+				registryStub(),
+			);
+			expect(
+				graph.find((node) => node.name === name),
+			).toMatchObject({
+				localDirectory: join(root, "node_modules", name),
+				optional: true,
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each([true, false])(
+		"checks a target that owns a shrinkwrap against the raw request (shrinkwrap=%s)",
+		async (shrinkwrap) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-own-shrinkwrap-")),
+			);
+			try {
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						version: "1.0.0",
+						dependencies: { carrier: "1.0.0" },
+						overrides: { leaf: "2.0.0" },
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						dependencies: { leaf: "1.0.0" },
+					},
+					"node_modules/leaf": {
+						name: "leaf",
+						version: "1.0.0",
+					},
+				});
+				if (shrinkwrap)
+					await writeFile(
+						join(root, "node_modules/leaf/npm-shrinkwrap.json"),
+						JSON.stringify({
+							lockfileVersion: 3,
+							packages: {
+								"": { name: "leaf", version: "1.0.0" },
+							},
+						}),
+					);
+				const planning = resolvePinnedRuntimeDependencies(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					{ resolve: () => Promise.resolve({}) },
+				);
+				// npm's Edge.satisfiedBy ignores overrides for a shrinkwrapped target.
+				if (shrinkwrap)
+					expect(
+						(await planning).find(({ name }) => name === "leaf"),
+					).toMatchObject({ version: "1.0.0" });
+				else await expect(planning).rejects.toThrow(/"leaf"/);
 			} finally {
 				await rm(root, { recursive: true, force: true });
 			}

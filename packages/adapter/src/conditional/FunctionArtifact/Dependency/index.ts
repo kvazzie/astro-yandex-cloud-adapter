@@ -172,6 +172,14 @@ export async function resolvePinnedRuntimeDependencies(
 		}
 		return result;
 	};
+	// npm's Edge.satisfiedBy checks the raw request when the target has its own
+	// published shrinkwrap or sits inside one.
+	const usesRawRequest = async (
+		directory: string,
+	): Promise<boolean> =>
+		(await existingRealPath(
+			join(directory, "npm-shrinkwrap.json"),
+		)) !== undefined || inPublishedShrinkwrap(directory);
 	// pnpm never reads package-lock.json, so an npm lock beside its installation is stale.
 	const activeLockEntry = (location: string) =>
 		lock && installationManager(location) !== "pnpm"
@@ -225,7 +233,7 @@ export async function resolvePinnedRuntimeDependencies(
 		appRoot,
 		developmentFirst,
 		overrides,
-		inPublishedShrinkwrap,
+		usesRawRequest,
 		recordedLocalOrigin,
 	);
 	const findInstalledPackage = async (
@@ -540,7 +548,7 @@ export async function resolvePinnedRuntimeDependencies(
 					const shrinkwrapped =
 						!inBundle &&
 						installed !== undefined &&
-						(await inPublishedShrinkwrap(installed.directory));
+						(await usesRawRequest(installed.directory));
 					const edgeSpec =
 						inBundle || shrinkwrapped ? range : override.spec;
 					// A raw bundled or shrinkwrapped request stays relative to its declarer.
@@ -1487,14 +1495,6 @@ async function matchesOptionalLocalRequest(
 	installed: InstalledSource,
 	npmOrigin: ReturnType<typeof createNpmOriginReader>,
 ): Promise<boolean> {
-	if (lock)
-		return ownsLockOnlyLocalChild(
-			lock,
-			specBase,
-			name,
-			spec,
-			installed,
-		);
 	const request = specBase
 		? localRequestPath(name, spec, specBase)
 		: undefined;
@@ -1515,6 +1515,16 @@ async function matchesOptionalLocalRequest(
 			origin.resolved.startsWith("file:") &&
 			localRequestPath(name, origin.resolved, origin.directory)
 				?.path === request.path
+		);
+	// package-lock.json can predate a --no-package-lock run; the fresh hidden
+	// lockfile above records the current install.
+	if (lock)
+		return ownsLockOnlyLocalChild(
+			lock,
+			specBase,
+			name,
+			spec,
+			installed,
 		);
 	if (request?.type === "directory") return false;
 	// A nested installation belongs to the package declaring the edge. Without
