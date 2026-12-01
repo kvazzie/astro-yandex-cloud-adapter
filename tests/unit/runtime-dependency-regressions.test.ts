@@ -266,6 +266,66 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
+	it.each([false, true])(
+		"keeps a hoisted local link local when a registry range also accepts it (linked=%s)",
+		async (linked) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-hoisted-local-link-"),
+				),
+			);
+			try {
+				await writeManifests(root, {
+					"": {
+						dependencies: {
+							carrier: "^1.0.0",
+							provider: "^1.0.0",
+						},
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						optionalDependencies: {
+							leaf: "file:../../vendor/leaf",
+						},
+					},
+					"node_modules/provider": {
+						name: "provider",
+						version: "1.0.0",
+						dependencies: { leaf: "^1.0.0" },
+					},
+					[linked ? "vendor/leaf" : "node_modules/leaf"]: {
+						name: "leaf",
+						version: "1.0.0",
+					},
+				});
+				if (linked)
+					await symlink(
+						join(root, "vendor/leaf"),
+						join(root, "node_modules/leaf"),
+						"dir",
+					);
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["provider"]),
+					registryStub(),
+				);
+				const leaf = graph.find(({ name }) => name === "leaf");
+				if (linked)
+					expect(leaf).toMatchObject({
+						localDirectory: join(root, "vendor/leaf"),
+					});
+				else
+					expect(leaf).toMatchObject({
+						resolved:
+							"https://registry.example.test/leaf-1.0.0.tgz",
+					});
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("does not attribute a hoisted registry package to an omitted optional local fork", async () => {
 		const root = await mkdtemp(
 			join(tmpdir(), "yandex-hoisted-registry-"),
