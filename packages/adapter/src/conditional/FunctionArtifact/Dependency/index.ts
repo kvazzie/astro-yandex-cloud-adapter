@@ -294,7 +294,14 @@ export async function resolvePinnedRuntimeDependencies(
 				await realpath(location).catch(() => location),
 				location,
 			);
-			if (bound !== undefined && pnpmPatched(bound))
+			// A patch recorded for another version is left from an earlier install.
+			if (
+				bound !== undefined &&
+				pnpmPatched(bound) &&
+				(
+					await pnpmLocalBindings(installation.directory)
+				).versionOf(bound) === manifest.version
+			)
 				return "local";
 			const key = (await locators).get(location);
 			if (key === undefined) return undefined;
@@ -498,6 +505,17 @@ export async function resolvePinnedRuntimeDependencies(
 			installed,
 		);
 	};
+	const lockedGitOrigin = (
+		installed: InstalledSource,
+	): string | undefined => {
+		const row = activeLockEntry(installed.location);
+		return row?.resolved &&
+			row.version === installed.version &&
+			(row.name ?? installed.manifest.name) ===
+				installed.manifest.name
+			? row.resolved
+			: undefined;
+	};
 	// What npm's current record, or the existing requested source, says about
 	// an installed owner's local child: it agrees, contradicts, or says nothing.
 	const localChildEvidence = async (
@@ -519,12 +537,15 @@ export async function resolvePinnedRuntimeDependencies(
 					? (
 							await pnpmLocalBindings(installation.directory)
 						).gitOrigin(installed.directory, installed.location)
-					: (
+					: ((
 							await npmOrigin(
 								installed.location,
 								installed.manifest,
 							)
-						)?.resolved;
+						)?.resolved ??
+						// Without npm's hidden lockfile, package-lock.json records
+						// the installed copy's commit while its identity matches.
+						lockedGitOrigin(installed));
 			if (recordedGit === undefined) return "none";
 			return satisfiesGitRequest(
 				git,
@@ -1122,7 +1143,9 @@ export async function resolvePinnedRuntimeDependencies(
 								: undefined;
 						if (pnpmBinding === false)
 							throw unresolved(name, packageName, range, peer);
+						// An optional edge already proved or skipped its candidate.
 						if (
+							!optional &&
 							selected &&
 							pnpmBinding === undefined &&
 							(source.directory

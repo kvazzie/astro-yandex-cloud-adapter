@@ -154,7 +154,9 @@ export async function traceRuntimeDependencies(
         exports?: unknown;
       };
       // Node resolves a package's own name only through its exports.
-      return typeof name === "string" && exports !== undefined ? name : undefined;
+      return typeof name === "string" && exports !== undefined && exports !== null
+        ? name
+        : undefined;
     } catch {
       return undefined;
     }

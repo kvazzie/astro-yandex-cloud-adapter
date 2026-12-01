@@ -721,6 +721,34 @@ describe("install registry metadata", () => {
 		});
 	});
 
+	it("reads npm's lone version for a tag name no dist-tag holds", async () => {
+		const rows = ["1.2.3", "1.3.0"].map((version) => ({
+			version,
+		}));
+		command.mockImplementation((_file: string, args: string[]) =>
+			Promise.resolve({
+				stdout:
+					args[0] === "config"
+						? "1.2\n"
+						: JSON.stringify(
+								// npm prints the lone matching version for tag=1.2.
+								tagRead(args)
+									? "1.2.3"
+									: args.includes("child@^1")
+										? rows
+										: rows.find((row) =>
+												args.includes(`child@${row.version}`),
+											),
+							),
+			}),
+		);
+		await expect(
+			npmRegistry.resolve("child", "^1"),
+		).resolves.toMatchObject({
+			version: "1.3.0",
+		});
+	});
+
 	it("prefers npm's configured tag inside a loose range like 01.x", async () => {
 		const tags = { latest: "1.0.0" };
 		metadata([

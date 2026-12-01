@@ -577,6 +577,8 @@ function configuredFrom(
 	tags: Record<string, string> | undefined,
 	name?: string,
 ): ConfiguredTag | undefined {
+	// Without dist-tags, no tag can name the version npm reported.
+	if (name !== undefined && !tags) return undefined;
 	if (name !== undefined && tags) {
 		if (tags[name] === version)
 			return { version, names: [name] };
@@ -680,6 +682,8 @@ async function configuredTag(
 		if (row.length !== 1) return undefined;
 		row = row[0];
 	}
+	// npm prints a lone version when the package has no dist-tags to show.
+	if (typeof row === "string") row = { version: row };
 	const { version, "dist-tags": tags } = (row ?? {}) as {
 		version?: unknown;
 		"dist-tags"?: Record<string, string>;
