@@ -131,6 +131,10 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 	throw new Error("Invalid npm tarball end marker.");
 }
 
+/** node-tar splits entry names on "/", and on "\\" too only on Windows. */
+const segmentSeparator =
+	process.platform === "win32" ? /[\\/]/ : /\//;
+
 /** npm strips the first path component of each entry, whatever its name. */
 function strippedName(name: string): string {
 	return name.split("/").slice(1).join("/");
@@ -151,7 +155,7 @@ function packedFiles(bytes: Buffer): Map<string, Buffer> {
  * name one file. Entries outside the package are not extracted.
  */
 function extractedPath(path: string): string | undefined {
-	if (path === "" || path.split(/[\\/]/).includes(".."))
+	if (path === "" || path.split(segmentSeparator).includes(".."))
 		return undefined;
 	// node-tar strips the leading slashes left after the first component.
 	path = path.replace(/^\/+/, "");
@@ -193,7 +197,8 @@ export async function installedFromArchive(
 		const stripped = strippedName(entry);
 		// npm extracts nothing outside the package; such an archive is not
 		// this copy's.
-		if (stripped.split(/[\\/]/).includes("..")) return false;
+		if (stripped.split(segmentSeparator).includes(".."))
+			return false;
 		const target = extractedPath(stripped);
 		if (target !== undefined) extracted.set(target, contents);
 	}
@@ -207,7 +212,7 @@ export async function installedFromArchive(
 		const inside = relative(root, file);
 		if (
 			posix.isAbsolute(path) ||
-			path.split(/[\\/]/).includes("..") ||
+			path.split(segmentSeparator).includes("..") ||
 			inside === "" ||
 			inside === ".." ||
 			inside.startsWith(`..${sep}`) ||

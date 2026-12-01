@@ -1250,6 +1250,10 @@ describe("install registry metadata", () => {
 		expect(
 			calls.filter((call) => call !== "config").slice(0, 2),
 		).toEqual(["tag", "child@>=1"]);
+		// The tag that appeared started another attempt with fresh candidates.
+		expect(
+			calls.filter((call) => call === "child@>=1").length,
+		).toBeGreaterThanOrEqual(2);
 		// A configured-tag read after a candidate read found beta.
 		expect(
 			calls.slice(calls.indexOf("child@>=1")).includes("tag"),

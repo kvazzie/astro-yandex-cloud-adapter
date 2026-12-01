@@ -383,9 +383,12 @@ export async function resolvePinnedRuntimeDependencies(
 					declarer.directory,
 				)
 			: undefined;
+		// npm's current record decides the base; an older row leaves both.
 		const bases =
 			archive?.type === "file"
-				? [directory, dirname(archive.path)]
+				? current
+					? [dirname(archive.path)]
+					: [directory, dirname(archive.path)]
 				: [directory];
 		return someBase(bases, async (base) => {
 			const request =
@@ -696,7 +699,21 @@ export async function resolvePinnedRuntimeDependencies(
 		// must have supplied the copy: by link, or by its packed contents.
 		if (!current) {
 			const source = await existingRealPath(request.path);
-			if (source === undefined) return "none";
+			// A removed archive leaves the row describing this copy to decide.
+			if (source === undefined) {
+				const recordedPath =
+					lock && lockedOrigin(installed)?.startsWith("file:")
+						? localRequestPath(
+								name,
+								lockedOrigin(installed)!,
+								lock.directory,
+							)?.path
+						: undefined;
+				if (recordedPath === undefined) return "none";
+				return (await samePath(recordedPath, request.path))
+					? "agrees"
+					: "contradicts";
+			}
 			if (source === installed.directory) return "agrees";
 			// A lock row for this archive keeps its digest: a rebuilt archive
 			// no longer shows what npm installed.
@@ -2290,12 +2307,18 @@ async function matchesOptionalLocalRequest(
 	// preferring its hidden lockfile over an older package-lock.json row.
 	const remote = request ? undefined : remoteRequest(name, spec);
 	if (remote) {
+		// An older row counts only while it describes this copy.
+		const row = lock
+			? lock.packages?.[lockKey(lock, installed.location)]
+			: undefined;
 		const recorded =
 			(await npmOrigin(installed.location, installed.manifest))
 				?.resolved ??
-			(lock
-				? lock.packages?.[lockKey(lock, installed.location)]
-						?.resolved
+			(row?.resolved &&
+			row.version === installed.version &&
+			(row.name ?? installed.manifest.name) ===
+				installed.manifest.name
+				? row.resolved
 				: undefined);
 		if (recorded !== undefined) return recorded === remote;
 	}

@@ -3940,6 +3940,198 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
+	it.each(["old.tgz", "new.tgz"])(
+		"checks a removed required archive against the row describing the copy (%s)",
+		async (archive) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-removed-required-"),
+				),
+			);
+			try {
+				const leaf = "node_modules/carrier/node_modules/leaf";
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						dependencies: { carrier: "1.0.0" },
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						dependencies: { leaf: "file:./new.tgz" },
+					},
+					[leaf]: { name: "leaf", version: "1.0.0" },
+				});
+				// Both archives were removed after npm installed leaf.
+				await writeFile(
+					join(root, "package-lock.json"),
+					JSON.stringify({
+						lockfileVersion: 3,
+						packages: {
+							"": { name: "app" },
+							"node_modules/carrier": {
+								version: "1.0.0",
+								resolved:
+									"https://registry.example.test/carrier-1.0.0.tgz",
+							},
+							[leaf]: {
+								version: "1.0.0",
+								resolved: `file:node_modules/carrier/${archive}`,
+							},
+						},
+					}),
+				);
+				const planning = resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				);
+				if (archive === "new.tgz")
+					expect(
+						(await planning).find(({ name }) => name === "leaf"),
+					).toMatchObject({ localDirectory: join(root, leaf) });
+				else await expect(planning).rejects.toThrow(/"leaf"/);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("takes only the archive base npm's current record names for another consumer", async () => {
+		const workspace = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-provider-current-base-"),
+			),
+		);
+		try {
+			const root = join(workspace, "app");
+			await writeManifests(workspace, {
+				app: {
+					name: "app",
+					dependencies: {
+						carrier: "file:../vendor/carrier-1.0.0.tgz",
+						provider: "^1.0.0",
+					},
+				},
+				"app/node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: {
+						leaf: "file:./leaf-1.0.0.tgz",
+					},
+				},
+				"app/node_modules/provider": {
+					name: "provider",
+					version: "1.0.0",
+					dependencies: { leaf: "^1.0.0" },
+				},
+				"app/node_modules/leaf": {
+					name: "leaf",
+					version: "1.0.0",
+				},
+				fork: { name: "leaf", version: "1.0.0" },
+			});
+			// The matching tarball sits only inside the installed carrier folder;
+			// npm resolves carrier's request beside its archive in vendor/.
+			await writeFile(
+				join(root, "node_modules/carrier/leaf-1.0.0.tgz"),
+				await packed(join(workspace, "fork")),
+			);
+			const before = new Date(Date.now() - 60_000);
+			for (const folder of ["carrier", "provider", "leaf", ""])
+				await utimes(
+					join(root, "node_modules", folder),
+					before,
+					before,
+				);
+			await writeFile(
+				join(root, "node_modules/.package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"node_modules/carrier": {
+							version: "1.0.0",
+							resolved: "file:../vendor/carrier-1.0.0.tgz",
+						},
+						"node_modules/provider": {
+							version: "1.0.0",
+							resolved:
+								"https://registry.example.test/provider-1.0.0.tgz",
+						},
+						"node_modules/leaf": {
+							version: "1.0.0",
+							extraneous: true,
+						},
+					},
+				}),
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["provider"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "leaf"),
+			).toMatchObject({
+				resolved: "https://registry.example.test/leaf-1.0.0.tgz",
+			});
+		} finally {
+			await rm(workspace, { recursive: true, force: true });
+		}
+	});
+
+	it("does not take package-lock.json's URL for another version of an optional remote child", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-optional-remote-identity-"),
+			),
+		);
+		try {
+			const leaf = "node_modules/carrier/node_modules/leaf";
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { carrier: "1.0.0" } },
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: {
+						leaf: "https://mirror.example.test/leaf.tgz",
+					},
+				},
+				// leaf@2.0.0 from elsewhere replaced the recorded 1.0.0.
+				[leaf]: { name: "leaf", version: "2.0.0" },
+			});
+			await writeFile(
+				join(root, "package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"": { name: "app" },
+						"node_modules/carrier": {
+							version: "1.0.0",
+							resolved:
+								"https://registry.example.test/carrier-1.0.0.tgz",
+						},
+						[leaf]: {
+							version: "1.0.0",
+							resolved: "https://mirror.example.test/leaf.tgz",
+							optional: true,
+						},
+					},
+				}),
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier"]),
+				registryStub(),
+			);
+			expect(graph.some(({ name }) => name === "leaf")).toBe(
+				false,
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("keeps a local tarball's origin after npm install --package-lock-only", async () => {
 		const root = await realpath(
 			await mkdtemp(join(tmpdir(), "yandex-lock-only-origin-")),
@@ -5068,6 +5260,19 @@ describe("runtime dependency regressions", () => {
 				["package/index.js", "module.exports = 1;"],
 			]),
 			installed: [["index.js", "module.exports = 1;"]],
+		},
+		{
+			// node-tar on Linux keeps a backslash as part of one filename.
+			case: "backslash in a name",
+			file: "leaf.tgz",
+			archive: tarball([
+				[
+					"package/package.json",
+					'{"name":"leaf","version":"1.0.0"}',
+				],
+				["package/docs\\..\\notes.txt", "notes"],
+			]),
+			installed: [["docs\\..\\notes.txt", "notes"]],
 		},
 	] as const)(
 		"compares a local archive as npm extracts it ($case)",
