@@ -675,7 +675,11 @@ async function configuredTag(
 	// A configured tag such as 1.2 reads as a range in npm view, which lists
 	// every version it matches; npm install finds no dist-tag by that name and
 	// selects from the requested range alone.
-	if (Array.isArray(row)) return undefined;
+	// npm 12 wraps even one row in an array.
+	if (Array.isArray(row)) {
+		if (row.length !== 1) return undefined;
+		row = row[0];
+	}
 	const { version, "dist-tags": tags } = (row ?? {}) as {
 		version?: unknown;
 		"dist-tags"?: Record<string, string>;

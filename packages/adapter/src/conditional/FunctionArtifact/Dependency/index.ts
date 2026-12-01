@@ -298,6 +298,15 @@ export async function resolvePinnedRuntimeDependencies(
 				return "local";
 			const key = (await locators).get(location);
 			if (key === undefined) return undefined;
+			// Metadata left from an earlier install describes another version.
+			const recordedVersion = (
+				await pnpmLocalBindings(installation.directory)
+			).versionOf(key);
+			if (
+				recordedVersion !== undefined &&
+				recordedVersion !== manifest.version
+			)
+				return undefined;
 			const reference = withoutPeers(key).slice(
 				key.indexOf("@", 1) + 1,
 			);
@@ -1041,6 +1050,25 @@ export async function resolvePinnedRuntimeDependencies(
 								installedSource,
 								pnpmFileRequest,
 							);
+							// pnpm's record of a registry copy is no local request's copy.
+							const candidateInstall = installedAt(
+								candidate.location,
+							);
+							if (
+								pnpmBinding === undefined &&
+								!gitRequest(name, edgeSpec) &&
+								candidateInstall?.manager === "pnpm" &&
+								(
+									await pnpmLocalBindings(
+										candidateInstall.directory,
+									)
+								).registryInstall(
+									installedSource.directory,
+									installedSource.location,
+									installedSource.manifest,
+								)
+							)
+								continue;
 							// pnpm records the commit of a Git child in a slot it installed,
 							// also below an owner it did not install.
 							const pnpmGit =

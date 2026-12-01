@@ -689,6 +689,38 @@ describe("install registry metadata", () => {
 		});
 	});
 
+	it("reads npm 12's single-row array as the configured tag's row", async () => {
+		const tags = { next: "1.0.0", latest: "2.0.0" };
+		const rows = ["1.0.0", "1.1.0"].map((version) => ({
+			version,
+			"dist-tags": tags,
+		}));
+		command.mockImplementation((_file: string, args: string[]) =>
+			Promise.resolve({
+				stdout:
+					args[0] === "config"
+						? "next\n"
+						: JSON.stringify(
+								// npm 12 wraps even one row in an array.
+								tagRead(args)
+									? [{ version: "1.0.0", "dist-tags": tags }]
+									: args.includes("child@^1.0.0")
+										? rows
+										: [
+												rows.find((row) =>
+													args.includes(`child@${row.version}`),
+												),
+											],
+							),
+			}),
+		);
+		await expect(
+			npmRegistry.resolve("child", "^1.0.0"),
+		).resolves.toMatchObject({
+			version: "1.0.0",
+		});
+	});
+
 	it("prefers npm's configured tag inside a loose range like 01.x", async () => {
 		const tags = { latest: "1.0.0" };
 		metadata([
@@ -1034,8 +1066,11 @@ describe("install registry metadata", () => {
 				npmRegistry.resolve("child", requirement),
 			).resolves.toMatchObject({ version: "1.2.0" });
 			expect(
-				command.mock.calls.some(([, args]) =>
-					tagRead(args as string[]),
+				command.mock.calls.some(
+					([, args]) =>
+						// Neither npm view nor npm config reads the configured tag.
+						tagRead(args as string[]) ||
+						(args as string[])[0] === "config",
 				),
 			).toBe(false);
 		},
@@ -1066,8 +1101,11 @@ describe("install registry metadata", () => {
 			version: "1.1.0",
 		});
 		expect(
-			command.mock.calls.some(([, args]) =>
-				tagRead(args as string[]),
+			command.mock.calls.some(
+				([, args]) =>
+					// Neither npm view nor npm config reads the configured tag.
+					tagRead(args as string[]) ||
+					(args as string[])[0] === "config",
 			),
 		).toBe(false);
 	});

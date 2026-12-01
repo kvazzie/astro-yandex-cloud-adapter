@@ -108,7 +108,11 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 		nextPath = undefined;
 		// npm extracts regular ("0", NUL) and contiguous ("7") files; links are
 		// not contents.
-		if (type === 48 || type === 0 || type === 55)
+		// node-tar reads a file header whose name ends in "/" as a directory.
+		if (
+			(type === 48 || type === 0 || type === 55) &&
+			!name.endsWith("/")
+		)
 			files.push([name, contents]);
 	}
 	throw new Error("Invalid npm tarball end marker.");

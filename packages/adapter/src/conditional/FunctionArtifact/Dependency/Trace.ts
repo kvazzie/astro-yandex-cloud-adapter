@@ -149,10 +149,12 @@ export async function traceRuntimeDependencies(
           : undefined);
     if (contents === undefined) return undefined;
     try {
-      const { name } = JSON.parse(contents.replace(/^\uFEFF/, "")) as {
+      const { name, exports } = JSON.parse(contents.replace(/^\uFEFF/, "")) as {
         name?: unknown;
+        exports?: unknown;
       };
-      return typeof name === "string" ? name : undefined;
+      // Node resolves a package's own name only through its exports.
+      return typeof name === "string" && exports !== undefined ? name : undefined;
     } catch {
       return undefined;
     }

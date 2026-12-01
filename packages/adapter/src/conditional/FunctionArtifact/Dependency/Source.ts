@@ -224,10 +224,13 @@ export async function readInstallationManagers(
 					const { virtualStoreDir } = ((await readModulesYaml(
 						modules,
 					)) ?? {}) as { virtualStoreDir?: unknown };
-					const store =
+					const configured =
 						typeof virtualStoreDir === "string"
 							? resolve(modules, virtualStoreDir)
 							: undefined;
+					const store =
+						configured &&
+						(await realpath(configured).catch(() => configured));
 					if (store && !stores.has(store))
 						stores.set(store, modules);
 				}
@@ -619,11 +622,15 @@ export async function readPnpmLocalBindings(modules: string) {
 		virtualStoreDirMaxLength?: number | string;
 		hoistedLocations?: Record<string, string[]>;
 	} | null;
-	const virtualStore = resolve(
+	// Installed folders are real paths; so is a store reached through a link.
+	const configuredStore = resolve(
 		modules,
 		typeof metadata?.virtualStoreDir === "string"
 			? metadata.virtualStoreDir
 			: ".pnpm",
+	);
+	const virtualStore = await realpath(configuredStore).catch(
+		() => configuredStore,
 	);
 	// Lockfile references are relative to the directory holding node_modules.
 	const lockRoot = dirname(modules);
@@ -631,6 +638,7 @@ export async function readPnpmLocalBindings(modules: string) {
 		packages?: Record<
 			string,
 			{
+				version?: string;
 				resolution?: {
 					directory?: string;
 					tarball?: string;
@@ -934,9 +942,21 @@ export async function readPnpmLocalBindings(modules: string) {
 				manifest.name === undefined)
 		);
 	};
+	/**
+	 * The version pnpm installed for a lockfile key: its registry version, or
+	 * the recorded version of a local package.
+	 */
+	const versionOf = (key: string): string | undefined => {
+		const name = withoutPeers(key);
+		const reference = name.slice(name.indexOf("@", 1) + 1);
+		return semver.valid(reference)
+			? reference
+			: lock?.packages?.[name]?.version;
+	};
 	return Object.assign(binding, {
 		gitOrigin,
 		registryInstall,
+		versionOf,
 		/** pnpm's lockfile key for an installed folder, in either linker. */
 		keyOf: (directory: string, location: string) =>
 			locator(directory, location),

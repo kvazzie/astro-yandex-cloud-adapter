@@ -3482,6 +3482,142 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
+	it("reads pnpm keys through a virtual store reached by a link", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-pnpm-linked-store-")),
+		);
+		try {
+			const real = join(root, "real-store");
+			const leaf = join(real, "leaf@1.0.0/node_modules/leaf");
+			await writeManifests(root, {
+				[relative(root, leaf)]: {
+					name: "leaf",
+					version: "1.0.0",
+				},
+			});
+			await symlink(real, join(root, "store-link"), "dir");
+			await mkdir(join(root, "node_modules"));
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "isolated",
+					virtualStoreDir: join(root, "store-link"),
+				}),
+			);
+			await writeFile(
+				join(real, "lock.yaml"),
+				JSON.stringify({ snapshots: { "leaf@1.0.0": {} } }),
+			);
+			const bindings = await readPnpmLocalBindings(
+				join(root, "node_modules"),
+			);
+			expect(bindings.keyOf(leaf, leaf)).toBe("leaf@1.0.0");
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not take stale pnpm hoisted metadata as a replacement's local origin", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-pnpm-stale-local-locator-"),
+			),
+		);
+		try {
+			// widget@2.0.0 from the registry replaced the recorded local 1.0.0.
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { widget: "2.0.0" } },
+				"node_modules/widget": {
+					name: "widget",
+					version: "2.0.0",
+				},
+			});
+			const key = "widget@file:../widget.tgz";
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: { [key]: ["node_modules/widget"] },
+				}),
+			);
+			await mkdir(join(root, "node_modules/.pnpm"));
+			await writeFile(
+				join(root, "node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					packages: {
+						[key]: {
+							version: "1.0.0",
+							resolution: { tarball: "file:../widget.tgz" },
+						},
+					},
+					snapshots: { [key]: {} },
+				}),
+			);
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/`),
+				new Set(["widget"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "widget"),
+			).toMatchObject({
+				resolved:
+					"https://registry.example.test/widget-2.0.0.tgz",
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("skips an optional file: child that pnpm records as a registry install", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-optional-pnpm-registry-"),
+			),
+		);
+		try {
+			const app = join(root, "app");
+			// npm installed carrier; pnpm hoisted a registry leaf with the same bytes.
+			await writeManifests(root, {
+				app: {
+					name: "app",
+					version: "1.0.0",
+					dependencies: { carrier: "1.0.0" },
+				},
+				"app/node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: { leaf: "file:./leaf.tgz" },
+				},
+				"node_modules/leaf": { name: "leaf", version: "1.0.0" },
+				fork: { name: "leaf", version: "1.0.0" },
+			});
+			await writeFile(
+				join(app, "node_modules/carrier/leaf.tgz"),
+				await packed(join(root, "fork")),
+			);
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: {
+						"leaf@1.0.0": ["node_modules/leaf"],
+					},
+				}),
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${app}/`),
+				new Set(["carrier"]),
+				registryStub(),
+			);
+			expect(graph.some(({ name }) => name === "leaf")).toBe(
+				false,
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("assigns a pnpm store inside an npm node_modules to pnpm", async () => {
 		const root = await realpath(
 			await mkdtemp(join(tmpdir(), "yandex-nested-pnpm-store-")),
@@ -3573,6 +3709,20 @@ describe("runtime dependency regressions", () => {
 				["package/lib/./index.js", "new"],
 			]),
 			installed: [["lib/index.js", "new"]],
+		},
+		{
+			// A file header named with a trailing "/" is a directory to node-tar.
+			case: "legacy directory entry",
+			file: "leaf.tgz",
+			archive: tarball([
+				[
+					"package/package.json",
+					'{"name":"leaf","version":"1.0.0"}',
+				],
+				["package/lib/", ""],
+				["package/lib/index.js", "module.exports = 1;"],
+			]),
+			installed: [["lib/index.js", "module.exports = 1;"]],
 		},
 	] as const)(
 		"compares a local archive as npm extracts it ($case)",
@@ -8124,6 +8274,51 @@ describe("runtime dependency regressions", () => {
 				pathToFileURL(`${output}/`),
 			);
 			expect(trace.packages.has("app")).toBe(false);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("names a package with the emitted package's name when the emitted package has no exports", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-imports-same-name-")),
+		);
+		try {
+			const output = join(root, "server");
+			const plugin = join(output, "plugin-app");
+			await writeManifests(root, {
+				"server/plugin-app": {
+					name: "app",
+					version: "1.0.0",
+					exports: "./index.mjs",
+				},
+			});
+			await writeFile(
+				join(plugin, "index.mjs"),
+				"export default 1;",
+			);
+			await mkdir(join(root, "node_modules"));
+			await symlink(
+				plugin,
+				join(root, "node_modules/app"),
+				"dir",
+			);
+			// Without exports, Node cannot resolve "app" as a self-reference.
+			const trace = await traceRuntimeDependencies(
+				[
+					{
+						path: "package.json",
+						contents: JSON.stringify({
+							name: "app",
+							type: "module",
+							imports: { "#plugin": "app" },
+						}),
+					},
+					{ path: "index.mjs", contents: "import '#plugin';" },
+				],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.packages.has("app")).toBe(true);
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}
