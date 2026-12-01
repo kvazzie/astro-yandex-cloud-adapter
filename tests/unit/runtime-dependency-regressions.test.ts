@@ -28,7 +28,10 @@ import {
 	isRegistryAlias,
 	parseRegistryRequirement,
 } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
-import { readInstallationManagers } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Source.ts";
+import {
+	readInstallationManagers,
+	withoutPeers,
+} from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Source.ts";
 import { traceRuntimeDependencies } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Trace.ts";
 
 /** Packs a package folder with npm, as a local tarball request names it. */
@@ -2040,6 +2043,58 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
+	it.each(["archive", "registry"] as const)(
+		"checks an installed owner's required archive child without npm's record (installed %s)",
+		async (installed) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-required-archive-"),
+				),
+			);
+			try {
+				const leaf = "node_modules/carrier/node_modules/leaf";
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						dependencies: { carrier: "1.0.0" },
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						dependencies: { leaf: "file:./new.tgz" },
+					},
+					[leaf]: { name: "leaf", version: "1.0.0" },
+					source: { name: "leaf", version: "1.0.0" },
+				});
+				await writeFile(
+					join(root, "source/index.js"),
+					"module.exports = 'archive';",
+				);
+				await writeFile(
+					join(root, leaf, "index.js"),
+					`module.exports = '${installed}';`,
+				);
+				await writeFile(
+					join(root, "node_modules/carrier/new.tgz"),
+					await packed(join(root, "source")),
+				);
+				// No hidden lockfile records how leaf was installed.
+				const planning = resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				);
+				if (installed === "archive")
+					expect(
+						(await planning).find(({ name }) => name === "leaf"),
+					).toMatchObject({ localDirectory: join(root, leaf) });
+				else await expect(planning).rejects.toThrow(/"leaf"/);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("keeps a local tarball's origin after npm install --package-lock-only", async () => {
 		const root = await realpath(
 			await mkdtemp(join(tmpdir(), "yandex-lock-only-origin-")),
@@ -2398,6 +2453,73 @@ describe("runtime dependency regressions", () => {
 			}
 		},
 	);
+
+	it("removes pnpm's patch and peer suffixes to find a package's resolution", () => {
+		// pnpm 10.34.9 keys packages without either suffix.
+		expect(
+			withoutPeers(
+				`leaf@https://codeload.github.com/owner/leaf/tar.gz/${"a".repeat(40)}(patch_hash=abc)(peer@1.0.0)`,
+			),
+		).toBe(
+			`leaf@https://codeload.github.com/owner/leaf/tar.gz/${"a".repeat(40)}`,
+		);
+	});
+
+	it("does not read a pipe in a local tarball's installed copy", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-installed-pipe-")),
+		);
+		try {
+			await writeManifests(root, {
+				"": {
+					dependencies: {
+						carrier: "^1.0.0",
+						provider: "^1.0.0",
+					},
+				},
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: {
+						leaf: "file:../../vendor/leaf.tgz",
+					},
+				},
+				"node_modules/provider": {
+					name: "provider",
+					version: "1.0.0",
+					dependencies: { leaf: "^1.0.0" },
+				},
+				"node_modules/leaf": { name: "leaf", version: "1.0.0" },
+			});
+			await mkdir(join(root, "vendor"));
+			await writeFile(
+				join(root, "vendor/leaf.tgz"),
+				tarball([
+					[
+						"package/package.json",
+						'{"name":"leaf","version":"1.0.0"}',
+					],
+					["package/index.js", "module.exports = 1;"],
+				]),
+			);
+			// A pipe with no writer at the archive entry's path.
+			await promisify(execFile)("mkfifo", [
+				join(root, "node_modules/leaf/index.js"),
+			]);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["provider"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "leaf"),
+			).toMatchObject({
+				resolved: "https://registry.example.test/leaf-1.0.0.tgz",
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	}, 10_000);
 
 	it("assigns a pnpm store inside an npm node_modules to pnpm", async () => {
 		const root = await realpath(
@@ -4149,12 +4271,17 @@ describe("runtime dependency regressions", () => {
 					({ localDirectory }) =>
 						localDirectory === join(root, leaf),
 				);
-				if (request === "current")
-					expect(nested).toMatchObject({
-						name: "leaf",
-						...(edge === "optional" ? { optional: true } : {}),
-					});
-				else expect(nested).toBeUndefined();
+				if (request === "changed") {
+					expect(nested).toBeUndefined();
+					return;
+				}
+				expect(nested).toMatchObject({
+					name: "leaf",
+					...(edge === "optional" ? { optional: true } : {}),
+				});
+				// A required child stays required.
+				if (edge === "required")
+					expect(nested?.optional).not.toBe(true);
 			} finally {
 				await rm(root, { recursive: true, force: true });
 			}
@@ -6059,6 +6186,125 @@ describe("runtime dependency regressions", () => {
 			);
 			expect(trace.packages.has("dep-b")).toBe(true);
 			expect(trace.packages.has("dep-a")).toBe(false);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("matches an imports-map specifier containing * only against patterns", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-imports-star-specifier-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"node_modules/b": {
+					name: "b",
+					version: "1.0.0",
+					exports: {
+						"./entry": "./plain.mjs",
+						"./entry*": "./x*.mjs",
+					},
+				},
+			});
+			for (const file of ["plain.mjs", "x*.mjs"])
+				await writeFile(
+					join(root, "node_modules/b", file),
+					"export default 1;",
+				);
+			const output = join(root, "server");
+			await mkdir(output);
+			// Node 22.12 loads b/x*.mjs: the capture is "*", not an empty match.
+			const trace = await traceRuntimeDependencies(
+				[
+					{
+						path: "package.json",
+						contents: JSON.stringify({
+							type: "module",
+							imports: { "#tool*": "b/entry*" },
+						}),
+					},
+					{ path: "index.mjs", contents: "import '#tool*';" },
+				],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.files).toContain(
+				join(root, "node_modules/b/x*.mjs"),
+			);
+			expect(trace.files).not.toContain(
+				join(root, "node_modules/b/plain.mjs"),
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("checks a local package's ./ imports target as a path, not as the package it reaches", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-imports-relative-package-"),
+			),
+		);
+		try {
+			const local = join(root, "node_modules/a");
+			const vendored = join(local, "vendor/b");
+			await writeManifests(root, {
+				"node_modules/a": {
+					name: "a",
+					version: "1.0.0",
+					type: "module",
+					exports: "./index.mjs",
+					imports: { "#feature": "./vendor/b/index.mjs" },
+					// npm pack leaves out vendor/.
+					files: ["index.mjs"],
+				},
+				"node_modules/a/vendor/b": {
+					name: "b",
+					version: "1.0.0",
+				},
+			});
+			await writeFile(
+				join(local, "index.mjs"),
+				"import '#feature';",
+			);
+			await writeFile(
+				join(vendored, "index.mjs"),
+				"export default 1;",
+			);
+			// The installation also links b at the root, where the artifact puts it.
+			await symlink(
+				vendored,
+				join(root, "node_modules/b"),
+				"dir",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[{ path: "index.mjs", contents: "import 'a';" }],
+				pathToFileURL(`${output}/`),
+			);
+			await expect(
+				planLocalArchives(
+					[
+						{
+							name: "a",
+							version: "1.0.0",
+							location: "node_modules/a",
+							localDirectory: local,
+						},
+						{
+							name: "b",
+							version: "1.0.0",
+							location: "node_modules/b",
+							installedDirectory: vendored,
+						},
+					],
+					trace,
+				),
+			).rejects.toThrow(
+				/loads .*vendor\/b\/index\.mjs, but the artifact places its package/,
+			);
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}

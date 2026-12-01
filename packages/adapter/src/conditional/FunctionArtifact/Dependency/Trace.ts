@@ -259,14 +259,32 @@ export async function traceRuntimeDependencies(
         // nft resolves a package that an imports map selects without calling this
         // hook again and returns its canonical path, so name the binding that
         // Node's lookup from the importing file reaches it through.
+        // A "./" target is a path inside the declaring package, whatever
+        // package folder it happens to reach.
         if (specifier.startsWith("#") && !inServer(target)) {
-          const selected = mapped;
-          for (const binding of selected
-            ? [selected]
-            : await installedBindings(target, parent)) {
-            if (inServer(parent)) imports.push({ name: binding, parent });
-            loads.push({ parent, target, request: { name: binding } });
-          }
+          if (selection && !mapped && selection.target.startsWith("./"))
+            loads.push({
+              parent,
+              target,
+              request: {
+                path: await requestedPath(
+                  fileURLToPath(
+                    new URL(
+                      selection.target,
+                      pathToFileURL(join(selection.scope, "package.json")),
+                    ),
+                  ),
+                  target,
+                ),
+              },
+            });
+          else
+            for (const binding of mapped
+              ? [mapped]
+              : await installedBindings(target, parent)) {
+              if (inServer(parent)) imports.push({ name: binding, parent });
+              loads.push({ parent, target, request: { name: binding } });
+            }
         }
       }
       return resolved;
@@ -366,9 +384,11 @@ function selectImport(
   if (!imports || typeof imports !== "object" || Array.isArray(imports))
     return undefined;
   const map = imports as Record<string, unknown>;
-  let key: string | undefined = Object.hasOwn(map, specifier)
-    ? specifier
-    : undefined;
+  // Node matches a specifier containing "*" only against patterns.
+  let key: string | undefined =
+    Object.hasOwn(map, specifier) && !specifier.includes("*")
+      ? specifier
+      : undefined;
   let match = "";
   if (key === undefined) {
     // Node prefers the longest prefix before "*", then the longest key.

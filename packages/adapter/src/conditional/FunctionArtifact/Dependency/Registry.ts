@@ -498,6 +498,12 @@ async function selectOnce(
 			await unchanged(configured);
 			const again = await read("*").catch(() => undefined);
 			const current = again?.length === 1 ? again[0] : undefined;
+			// A tag that moved by the final read makes the reads run again.
+			if (
+				current?.version !== undefined &&
+				current.version !== head
+			)
+				throw changed();
 			if (current?.version === head && usable(current))
 				return head;
 		}

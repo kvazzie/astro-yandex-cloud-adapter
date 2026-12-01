@@ -474,7 +474,21 @@ export async function resolvePinnedRuntimeDependencies(
 		const current =
 			request &&
 			(await npmOrigin(installed.location, installed.manifest));
-		if (!request || !current) return false;
+		if (!request) return false;
+		// Without a current record, an existing requested archive or folder
+		// must have supplied the copy: by link, or by its packed contents.
+		if (!current) {
+			const source = await existingRealPath(request.path);
+			return (
+				source !== undefined &&
+				source !== installed.directory &&
+				!(await sourceMatches(
+					request.path,
+					request.type,
+					installed.directory,
+				))
+			);
+		}
 		const recorded =
 			current.entry.link === true
 				? resolve(current.directory, current.resolved)
