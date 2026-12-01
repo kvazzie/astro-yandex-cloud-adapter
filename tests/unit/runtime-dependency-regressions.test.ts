@@ -665,6 +665,101 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
+	it.each(["fork", "registry"] as const)(
+		"keeps pnpm's hoisted local tarball local when a registry range shares it (%s)",
+		async (installed) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-pnpm-shared-tarball-"),
+				),
+			);
+			try {
+				// pnpm 10.34.9 --config.node-linker=hoisted installs only the fork at
+				// node_modules/ms, although its lock pins provider to registry ms@2.1.3.
+				const fork = "ms@file:../carrier/ms-2.1.3.tgz";
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						version: "1.0.0",
+						dependencies: {
+							carrier: "file:../carrier",
+							provider: "file:../provider",
+						},
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						optionalDependencies: { ms: "file:./ms-2.1.3.tgz" },
+					},
+					"node_modules/provider": {
+						name: "provider",
+						version: "1.0.0",
+						dependencies: { ms: "^2.1.0" },
+					},
+					"node_modules/ms": { name: "ms", version: "2.1.3" },
+				});
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						nodeLinker: "hoisted",
+						virtualStoreDir: ".pnpm",
+						hoistedLocations: {
+							"carrier@file:../carrier": [
+								"node_modules/carrier",
+							],
+							"provider@file:../provider": [
+								"node_modules/provider",
+							],
+							[installed === "fork" ? fork : "ms@2.1.3"]: [
+								"node_modules/ms",
+							],
+						},
+					}),
+				);
+				await mkdir(join(root, "node_modules/.pnpm"));
+				await writeFile(
+					join(root, "node_modules/.pnpm/lock.yaml"),
+					JSON.stringify({
+						snapshots: {
+							"carrier@file:../carrier": {
+								optionalDependencies: {
+									ms: "file:../carrier/ms-2.1.3.tgz",
+								},
+							},
+							"ms@2.1.3": {},
+							[fork]: { optional: true },
+							"provider@file:../provider": {
+								dependencies: { ms: "2.1.3" },
+							},
+						},
+					}),
+				);
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["provider"]),
+					{
+						resolve: (name, version) =>
+							Promise.resolve({
+								name,
+								version,
+								dist: {
+									tarball: `https://registry.example.test/${name}-${version}.tgz`,
+								},
+							}),
+					},
+				);
+				const ms = graph.find(({ name }) => name === "ms");
+				if (installed === "fork")
+					expect(ms).toMatchObject({
+						localDirectory: join(root, "node_modules/ms"),
+					});
+				else expect(ms?.localDirectory).toBeUndefined();
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("does not attribute a hoisted registry package to an omitted optional local fork", async () => {
 		const root = await mkdtemp(
 			join(tmpdir(), "yandex-hoisted-registry-"),
@@ -1083,6 +1178,93 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
+	it.each(["npm", "pnpm"] as const)(
+		"checks the installation of the ancestor slot holding an absent optional pin (%s ancestor)",
+		async (ancestor) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-ancestor-pin-")),
+			);
+			try {
+				const app = join(root, "app");
+				await writeManifests(root, {
+					app: {
+						name: "app",
+						version: "1.0.0",
+						dependencies: { native: "1.0.0" },
+					},
+					"app/node_modules/native": {
+						name: "native",
+						version: "1.0.0",
+						optionalDependencies: { variant: "^1.0.0" },
+					},
+				});
+				// The nearest installation is managed by the other package manager.
+				await writeFile(
+					join(
+						app,
+						"node_modules",
+						ancestor === "npm"
+							? ".modules.yaml"
+							: ".package-lock.json",
+					),
+					ancestor === "npm"
+						? "layoutVersion: 5\n"
+						: '{"lockfileVersion":3,"packages":{}}',
+				);
+				await mkdir(join(root, "node_modules"));
+				await writeFile(
+					join(
+						root,
+						"node_modules",
+						ancestor === "npm"
+							? ".package-lock.json"
+							: ".modules.yaml",
+					),
+					ancestor === "npm"
+						? '{"lockfileVersion":3,"packages":{}}'
+						: "layoutVersion: 5\n",
+				);
+				// The only pin is in the ancestor slot.
+				await writeFile(
+					join(root, "package-lock.json"),
+					JSON.stringify({
+						lockfileVersion: 3,
+						packages: {
+							"node_modules/variant": {
+								version: "1.2.3",
+								resolved:
+									"https://registry.example.test/variant-1.2.3.tgz",
+								optional: true,
+								os: ["darwin"],
+							},
+						},
+					}),
+				);
+				const graph = await resolvePinnedRuntimeDependencies(
+					pathToFileURL(`${app}/`),
+					new Set(["native"]),
+					registryStub(),
+				);
+				const variant = graph.find(
+					({ name }) => name === "variant",
+				);
+				if (ancestor === "npm")
+					expect(variant).toMatchObject({
+						version: "1.2.3",
+						optional: true,
+					});
+				else
+					expect(variant).toMatchObject({
+						resolved:
+							"https://registry.example.test/variant-^1.0.0.tgz",
+						optional: true,
+					});
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("ignores a stale npm pin for an absent optional child of a pnpm installation", async () => {
 		const root = await mkdtemp(
 			join(tmpdir(), "yandex-pnpm-child-lock-"),
@@ -1191,6 +1373,44 @@ describe("runtime dependency regressions", () => {
 			}
 		},
 	);
+
+	it("names a CommonJS package that Node reaches past an empty nearer folder", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-empty-nearer-folder-"),
+			),
+		);
+		try {
+			// Node 22.12 require("dep") skips app/node_modules/dep, which has no
+			// manifest or index, and loads the farther workspace link. An imports-map
+			// target ("#dep") stops at the empty folder instead and fails.
+			const dep = join(root, "packages/dep");
+			const output = join(root, "app/server");
+			await mkdir(dep, { recursive: true });
+			await mkdir(join(root, "app/node_modules/dep"), {
+				recursive: true,
+			});
+			await mkdir(join(root, "node_modules"));
+			await mkdir(output, { recursive: true });
+			await writeFile(
+				join(dep, "package.json"),
+				'{"name":"dep","version":"1.0.0"}',
+			);
+			await writeFile(
+				join(dep, "index.js"),
+				"module.exports = 42;",
+			);
+			await symlink(dep, join(root, "node_modules/dep"), "dir");
+			const trace = await traceRuntimeDependencies(
+				[{ path: "index.cjs", contents: "require('dep');" }],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.packages).toEqual(new Set(["dep"]));
+			expect(trace.files).toContain(join(dep, "index.js"));
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 
 	it("preserves a nested optional Git override without an npm lock", async () => {
 		const root = await realpath(
@@ -1315,9 +1535,14 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
-	it.each([false, true])(
-		"resolves a shrinkwrapped optional file request from its declarer (overridden=%s)",
-		async (overridden) => {
+	it.each([
+		{ overridden: false, hoisted: false },
+		{ overridden: true, hoisted: false },
+		// A hoisted copy matching the override is not the shrinkwrapped binding.
+		{ overridden: true, hoisted: true },
+	])(
+		"resolves a shrinkwrapped optional file request from its declarer ($overridden, hoisted=$hoisted)",
+		async ({ overridden, hoisted }) => {
 			const root = await realpath(
 				await mkdtemp(join(tmpdir(), "yandex-shrinkwrap-file-")),
 			);
@@ -1331,7 +1556,11 @@ describe("runtime dependency regressions", () => {
 						dependencies: { carrier: "1.0.0" },
 						// npm checks a shrinkwrapped edge against its raw request.
 						...(overridden
-							? { overrides: { leaf: "file:./fork.tgz" } }
+							? {
+									overrides: {
+										leaf: hoisted ? "2.0.0" : "file:./fork.tgz",
+									},
+								}
 							: {}),
 					},
 					[carrier]: {
@@ -1342,6 +1571,14 @@ describe("runtime dependency regressions", () => {
 						},
 					},
 					[leaf]: { name: "leaf", version: "1.0.0" },
+					...(hoisted
+						? {
+								"node_modules/leaf": {
+									name: "leaf",
+									version: "2.0.0",
+								},
+							}
+						: {}),
 				});
 				await writeFile(
 					join(root, carrier, "npm-shrinkwrap.json"),
@@ -1383,12 +1620,17 @@ describe("runtime dependency regressions", () => {
 					new Set(["carrier"]),
 					{ resolve: () => Promise.resolve({}) },
 				);
+				// Both lookups of the edge bind Node's nearest slot, the nested copy.
 				expect(
-					graph.find(({ name }) => name === "leaf"),
-				).toMatchObject({
-					localDirectory: join(root, leaf),
-					optional: true,
-				});
+					graph
+						.filter(({ name }) => name === "leaf")
+						.map(({ localDirectory, optional }) => ({
+							localDirectory,
+							optional,
+						})),
+				).toEqual([
+					{ localDirectory: join(root, leaf), optional: true },
+				]);
 			} finally {
 				await rm(root, { recursive: true, force: true });
 			}

@@ -20,6 +20,7 @@ import {
 	readInstalledProvenance,
 	readInstallationManagers,
 	readPnpmLocalBindings,
+	readPnpmHoistedLocators,
 	createNpmOriginReader,
 	inspectInstalledSource,
 	readInstalledBindingPath,
@@ -176,21 +177,56 @@ export async function resolvePinnedRuntimeDependencies(
 		lock && installationManager(location) !== "pnpm"
 			? lock.packages?.[lockKey(lock, location)]
 			: undefined;
+	// Each slot Node may search is checked: an ancestor slot can belong to a
+	// different installation than the nearest one.
 	const findActiveLockedChild = (
 		directory: string,
 		name: string,
 	) =>
-		lock &&
-		installationManager(
-			join(directory, "node_modules", name),
-		) !== "pnpm"
-			? findLockedPackage(lock, directory, name)
+		lock
+			? findLockedPackage(
+					lock,
+					directory,
+					name,
+					(location) => installationManager(location) !== "pnpm",
+				)
 			: undefined;
+	const pnpmLocators = new Map<
+		string,
+		Promise<ReadonlyMap<string, string>>
+	>();
+	// The installing package manager records whether a folder holds a local copy:
+	// pnpm's hoisted linker can serve a registry range from a file: package.
+	const recordedLocalOrigin = async (
+		location: string,
+		manifest: PackageJson,
+	): Promise<boolean> => {
+		const installation = installedAt(location);
+		if (installation?.manager === "pnpm") {
+			let locators = pnpmLocators.get(installation.directory);
+			if (!locators) {
+				locators = readPnpmHoistedLocators(
+					installation.directory,
+				);
+				pnpmLocators.set(installation.directory, locators);
+			}
+			const key = (await locators).get(location);
+			return (
+				key !== undefined &&
+				/^(?:file|link):/.test(
+					key.slice(key.indexOf("@", 1) + 1),
+				)
+			);
+		}
+		const origin = await npmOrigin(location, manifest);
+		return origin?.resolved.startsWith("file:") === true;
+	};
 	const provenance = await readInstalledProvenance(
 		appRoot,
 		developmentFirst,
 		overrides,
 		inPublishedShrinkwrap,
+		recordedLocalOrigin,
 	);
 	const findInstalledPackage = async (
 		base: string,
@@ -858,8 +894,8 @@ export async function resolvePinnedRuntimeDependencies(
 			result = (async () => {
 				const owner = nodes.get(scope)?.source;
 				const locked =
-					!owner?.directory && owner?.lockLocation && lock
-						? findLockedPackage(lock, owner.lockLocation, name)
+					!owner?.directory && owner?.lockLocation
+						? findActiveLockedChild(owner.lockLocation, name)
 						: undefined;
 				const base = scope
 					? join(
@@ -1549,11 +1585,13 @@ function findLockedPackage(
 	lock: LocalLock,
 	directory: string,
 	name: string,
+	active: (location: string) => boolean = () => true,
 ): LockedSelection | undefined {
 	for (const modules of createRequire(
 		join(directory, "package.json"),
 	).resolve.paths(`${name}/package.json`) ?? []) {
 		const location = join(modules, name);
+		if (!active(location)) continue;
 		const metadata = lock.packages?.[lockKey(lock, location)];
 		if (metadata?.version)
 			return {

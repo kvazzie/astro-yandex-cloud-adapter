@@ -311,6 +311,24 @@ export function createNpmOriginReader() {
 	};
 }
 
+/** Maps pnpm's hoisted folders to the lockfile keys installed in them. */
+export async function readPnpmHoistedLocators(
+	modules: string,
+): Promise<ReadonlyMap<string, string>> {
+	const metadata = parseYaml(
+		await readFile(join(modules, ".modules.yaml"), "utf8"),
+	) as { hoistedLocations?: Record<string, string[]> } | null;
+	return new Map(
+		Object.entries(metadata?.hoistedLocations ?? {}).flatMap(
+			([key, locations]) =>
+				locations.map(
+					(location) =>
+						[resolve(dirname(modules), location), key] as const,
+				),
+		),
+	);
+}
+
 /** pnpm 10's virtual store directory name for a lockfile key (dependency-path). */
 function pnpmStoreName(key: string, maxLength: number): string {
 	let path = key;
@@ -544,6 +562,10 @@ export async function readInstalledProvenance(
 	developmentFirst: (installedLocation: string) => boolean,
 	overrides: ApplicationOverrides,
 	inPublishedShrinkwrap: (directory: string) => Promise<boolean>,
+	recordedLocalOrigin: (
+		location: string,
+		manifest: PackageJson,
+	) => Promise<boolean>,
 ): Promise<ReadonlyMap<string, BindingProvenance>> {
 	const applicationDirectory = fileURLToPath(applicationRoot);
 	const bindings = new Map<string, BindingProvenance>();
@@ -551,7 +573,6 @@ export async function readInstalledProvenance(
 	// edges can supply that slot through hoisting as well as by owning it.
 	const registryOwned = new Set<string>();
 	const inheritedLocal = new Set<string>();
-	const npmOrigin = createNpmOriginReader();
 	const visited = new Set<string>();
 	const manifests = new Map<
 		string,
@@ -672,13 +693,12 @@ export async function readInstalledProvenance(
 							name: installed.manifest.name,
 							version: installed.manifest.version,
 						}) &&
-						// A satisfied range does not make npm's recorded local copy registry code.
-						!(
-							await npmOrigin(
-								installed.location,
-								installed.manifest,
-							)
-						)?.resolved.startsWith("file:"))
+						// A satisfied range does not make a package manager's recorded
+						// local copy registry code.
+						!(await recordedLocalOrigin(
+							installed.location,
+							installed.manifest,
+						)))
 				)
 					registryOwned.add(selected);
 				if (root)
