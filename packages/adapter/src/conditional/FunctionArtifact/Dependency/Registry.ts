@@ -450,6 +450,14 @@ async function selectOnce(
 				(configured.names.length === 1 &&
 					configured.names[0] === name))
 		) {
+			// A tag whose target is no candidate, as when npm view found no
+			// manifest for it, does not take part in the pick.
+			if (
+				configured === undefined &&
+				tags[name] !== undefined &&
+				!rows.some(({ version }) => version === tags[name])
+			)
+				return undefined;
 			if (tags[name] !== configured?.version) throw changed();
 			return configured?.version;
 		}

@@ -609,6 +609,45 @@ describe("install registry metadata", () => {
 		).rejects.toThrow(/registry changed/);
 	});
 
+	it("selects from the range when the configured tag names a version with no manifest", async () => {
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({ stdout: "latest\n" });
+				// latest names 2.0.0, which npm view cannot find.
+				if (tagRead(args))
+					return Promise.reject(
+						Object.assign(
+							new Error("Command failed: npm view"),
+							{
+								stdout: JSON.stringify({
+									error: { code: "E404" },
+								}),
+							},
+						),
+					);
+				const tags = { latest: "2.0.0" };
+				const rows = ["1.0.0", "1.1.0"].map((version) => ({
+					version,
+					"dist-tags": tags,
+				}));
+				const specifier = args[args.indexOf("--") + 1];
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						specifier === "child@^1.0.0"
+							? rows
+							: rows.find(
+									(row) => `child@${row.version}` === specifier,
+								),
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "^1.0.0"),
+		).resolves.toMatchObject({ version: "1.1.0" });
+	});
+
 	it("prefers npm's configured tag inside a loose range like 01.x", async () => {
 		const tags = { latest: "1.0.0" };
 		metadata([

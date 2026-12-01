@@ -303,6 +303,10 @@ export async function traceRuntimeDependencies(
               loads.push({ parent, target, request: { name: binding } });
             }
         }
+        // A mapped package resolved into the server output is still loaded by
+        // name from a package outside it.
+        else if (specifier.startsWith("#") && mapped && !inServer(parent))
+          loads.push({ parent, target, request: { name: mapped } });
       }
       return resolved;
     },

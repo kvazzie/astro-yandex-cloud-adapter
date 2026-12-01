@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 import { chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { gzipSync } from "node:zlib";
-import { join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 
@@ -31,6 +31,7 @@ import {
 	parseRegistryRequirement,
 } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
 import {
+	createNpmOriginReader,
 	readInstallationManagers,
 	readPnpmHoistedLocators,
 	readPnpmLocalBindings,
@@ -3335,6 +3336,20 @@ describe("runtime dependency regressions", () => {
 			]),
 			installed: [[".npmignore", "second\n"]],
 		},
+		{
+			// lib/./index.js and lib/index.js name one extracted file.
+			case: "equivalent paths",
+			file: "leaf.tgz",
+			archive: tarball([
+				[
+					"package/package.json",
+					'{"name":"leaf","version":"1.0.0"}',
+				],
+				["package/lib/index.js", "old"],
+				["package/lib/./index.js", "new"],
+			]),
+			installed: [["lib/index.js", "new"]],
+		},
 	] as const)(
 		"compares a local archive as npm extracts it ($case)",
 		async ({ file, archive, installed }) => {
@@ -3369,11 +3384,18 @@ describe("runtime dependency regressions", () => {
 					join(root, "node_modules/leaf/package.json"),
 					'{"name":"leaf","version":"1.0.0"}',
 				);
-				for (const [path, text] of installed)
+				for (const [path, text] of installed) {
+					await mkdir(
+						dirname(join(root, "node_modules/leaf", path)),
+						{
+							recursive: true,
+						},
+					);
 					await writeFile(
 						join(root, "node_modules/leaf", path),
 						text,
 					);
+				}
 				await mkdir(join(root, "vendor"));
 				await writeFile(join(root, "vendor", file), archive);
 				const graph = await resolveWithLocalSources(
@@ -3514,6 +3536,179 @@ describe("runtime dependency regressions", () => {
 			).toMatchObject({
 				localDirectory: join(root, "packages/leaf"),
 			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("accepts a file the loading package's own archive delivers at the requested path", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-caller-archive-path-"),
+			),
+		);
+		try {
+			const local = join(root, "node_modules/a");
+			const vendored = join(local, "vendor/b");
+			await writeManifests(root, {
+				"node_modules/a": {
+					name: "a",
+					version: "1.0.0",
+					main: "index.cjs",
+				},
+				"node_modules/a/vendor/b": {
+					name: "b",
+					version: "1.0.0",
+				},
+			});
+			await writeFile(
+				join(local, "index.cjs"),
+				"require('./vendor/b/config.json');",
+			);
+			await writeFile(join(vendored, "config.json"), "{}");
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[{ path: "index.cjs", contents: "require('a');" }],
+				pathToFileURL(`${output}/`),
+			);
+			// The plan also places b by itself; a's archive still holds the file.
+			await expect(
+				planLocalArchives(
+					[
+						{
+							name: "a",
+							version: "1.0.0",
+							location: "node_modules/a",
+							localDirectory: local,
+						},
+						{
+							name: "b",
+							version: "1.0.0",
+							location: "node_modules/b",
+							installedDirectory: vendored,
+						},
+					],
+					trace,
+				),
+			).resolves.toBeDefined();
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not take npm's link row for a slot relinked to another folder", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-relinked-slot-")),
+		);
+		try {
+			await writeManifests(root, {
+				"packages/a": { name: "x", version: "1.0.0" },
+				"packages/b": { name: "x", version: "1.0.0" },
+			});
+			await mkdir(join(root, "node_modules"));
+			// The links were swapped after npm recorded them.
+			await symlink(
+				join(root, "packages/b"),
+				join(root, "node_modules/x"),
+				"dir",
+			);
+			await symlink(
+				join(root, "packages/a"),
+				join(root, "node_modules/y"),
+				"dir",
+			);
+			const before = new Date(Date.now() - 60_000);
+			for (const folder of [
+				"node_modules",
+				"packages/a",
+				"packages/b",
+			])
+				await utimes(join(root, folder), before, before);
+			await writeFile(
+				join(root, "node_modules/.package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"node_modules/x": {
+							resolved: "packages/a",
+							link: true,
+						},
+						"node_modules/y": {
+							resolved: "packages/b",
+							link: true,
+						},
+						"packages/a": { name: "x", version: "1.0.0" },
+						"packages/b": { name: "x", version: "1.0.0" },
+					},
+				}),
+			);
+			const origin = await createNpmOriginReader()(
+				join(root, "node_modules/x"),
+				{ name: "x", version: "1.0.0" },
+			);
+			expect(origin).toBeUndefined();
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not take pnpm's global-store key for a folder of another version", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-pnpm-global-version-"),
+			),
+		);
+		try {
+			const store = join(
+				root,
+				"store/v10/links/@/leaf/1.0.0/hash/node_modules",
+			);
+			// A partial restore linked the slot to a 2.0.0 folder.
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { leaf: "1.0.0" } },
+				[relative(root, join(store, "leaf"))]: {
+					name: "leaf",
+					version: "2.0.0",
+				},
+			});
+			await mkdir(join(root, "node_modules/.pnpm"), {
+				recursive: true,
+			});
+			await symlink(
+				join(store, "leaf"),
+				join(root, "node_modules/leaf"),
+				"dir",
+			);
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					virtualStoreDir: "../store/v10/links",
+				}),
+			);
+			await writeFile(
+				join(root, "node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					importers: {
+						".": { dependencies: { leaf: "1.0.0" } },
+					},
+					packages: {
+						"leaf@1.0.0": {
+							resolution: { integrity: "sha512-x" },
+						},
+					},
+					snapshots: { "leaf@1.0.0": {} },
+				}),
+			);
+			const bindings = await readPnpmLocalBindings(
+				join(root, "node_modules"),
+			);
+			expect(
+				bindings.keyOf(
+					join(store, "leaf"),
+					join(root, "node_modules/leaf"),
+				),
+			).toBeUndefined();
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}
@@ -7613,6 +7808,53 @@ describe("runtime dependency regressions", () => {
 				pathToFileURL(`${output}/`),
 			);
 			expect(trace.packages.has("feature")).toBe(false);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("records the package an outside package's imports map names, linked into the server output", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-imports-outside-linked-"),
+			),
+		);
+		try {
+			const output = join(root, "server");
+			const embedded = join(output, "embedded-b");
+			const local = join(root, "node_modules/a");
+			await writeManifests(root, {
+				"node_modules/a": {
+					name: "a",
+					version: "1.0.0",
+					type: "module",
+					exports: "./index.mjs",
+					imports: { "#b": "b" },
+				},
+				"server/embedded-b": {
+					name: "b",
+					version: "1.0.0",
+					exports: "./index.mjs",
+				},
+			});
+			await writeFile(join(local, "index.mjs"), "import '#b';");
+			await writeFile(
+				join(embedded, "index.mjs"),
+				"export default 1;",
+			);
+			await symlink(
+				embedded,
+				join(root, "node_modules/b"),
+				"dir",
+			);
+			const trace = await traceRuntimeDependencies(
+				[{ path: "index.mjs", contents: "import 'a';" }],
+				pathToFileURL(`${output}/`),
+			);
+			const requests = trace.requests
+				.get(join(embedded, "index.mjs"))
+				?.get(join(local, "index.mjs"));
+			expect(requests).toContainEqual({ name: "b" });
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}

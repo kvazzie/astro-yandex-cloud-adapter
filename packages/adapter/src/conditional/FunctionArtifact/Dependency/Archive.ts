@@ -112,10 +112,23 @@ function strippedName(name: string): string {
 function packedFiles(bytes: Buffer): Map<string, Buffer> {
 	const files = new Map<string, Buffer>();
 	for (const [name, contents] of packedEntries(bytes)) {
-		const inner = strippedName(name);
-		if (inner !== "") files.set(inner, contents);
+		const inner = extractedPath(strippedName(name));
+		if (inner !== undefined) files.set(inner, contents);
 	}
 	return files;
+}
+
+/**
+ * The path npm writes a stripped entry to: lib/./index.js and lib/index.js
+ * name one file. Entries outside the package are not extracted.
+ */
+function extractedPath(path: string): string | undefined {
+	if (path === "" || path.split(/[\\/]/).includes(".."))
+		return undefined;
+	const normalized = posix.normalize(path);
+	return normalized === "." || posix.isAbsolute(normalized)
+		? undefined
+		: normalized;
 }
 
 /**
@@ -147,8 +160,12 @@ export async function installedFromArchive(
 			entry = name.replace(/\.gitignore$/, ".npmignore");
 			if (ignores.has(entry)) continue;
 		}
-		const target = strippedName(entry);
-		if (target !== "") extracted.set(target, contents);
+		const stripped = strippedName(entry);
+		// npm extracts nothing outside the package; such an archive is not
+		// this copy's.
+		if (stripped.split(/[\\/]/).includes("..")) return false;
+		const target = extractedPath(stripped);
+		if (target !== undefined) extracted.set(target, contents);
 	}
 	if (!extracted.has("package.json")) return false;
 	const root = await realpath(directory).catch(() => undefined);
@@ -497,16 +514,18 @@ async function verifyTracedFilesArePacked(
 				}
 				const requested = request.path;
 				const deliverers = await ownersOf(requested);
-				if (inside(requested) && deliverers.length === 0) {
-					// npm pack omits links, so a path through one is not delivered.
+				if (inside(requested)) {
+					// This package's archive delivers the file at the requested
+					// path, whichever package also holds it. npm pack omits links,
+					// so a path through one is not delivered.
 					const archivedPath = toPosix(
 						relative(directory, requested),
 					);
-					if (!archived.has(archivedPath))
+					if (archived.has(archivedPath)) continue;
+					if (deliverers.length === 0)
 						throw new Error(
 							`The npm archive of the local runtime package at ${directory} omits ${archivedPath}. Include this file in the package.`,
 						);
-					continue;
 				}
 				const kept = (from: string) =>
 					deliverers.some(

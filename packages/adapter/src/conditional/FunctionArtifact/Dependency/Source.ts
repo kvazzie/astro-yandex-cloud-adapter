@@ -456,6 +456,16 @@ export function createNpmOriginReader() {
 						? loaded.entries[entry.resolved]
 						: undefined;
 				const identity = target ?? entry;
+				// A link row describes the folder it records; a slot relinked to
+				// another folder since then is not that row's.
+				if (
+					target &&
+					(await realpath(location).catch(() => location)) !==
+						(await realpath(
+							resolve(directory, entry.resolved as string),
+						).catch(() => undefined))
+				)
+					return undefined;
 				const recordedName =
 					identity.name ??
 					slotName(target ? (entry.resolved as string) : key);
@@ -697,6 +707,28 @@ export async function readPnpmLocalBindings(modules: string) {
 						() => undefined,
 					);
 					if (real === undefined) continue;
+					// A link restored to another version's folder is not the
+					// locked key's.
+					const locked = withoutPeers(key);
+					const lockedVersion = locked.slice(
+						locked.indexOf("@", 1) + 1,
+					);
+					if (semver.valid(lockedVersion)) {
+						const installed = await readFile(
+							join(real, "package.json"),
+							"utf8",
+						)
+							.then(
+								(text) =>
+									(
+										JSON.parse(stripJsonBom(text)) as {
+											version?: unknown;
+										}
+									).version,
+							)
+							.catch(() => undefined);
+						if (installed !== lockedVersion) continue;
+					}
 					const entry = dirname(storeModules(real));
 					if (entries.has(entry)) continue;
 					entries.set(entry, key);
