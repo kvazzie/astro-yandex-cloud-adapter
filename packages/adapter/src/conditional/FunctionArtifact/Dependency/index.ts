@@ -170,7 +170,12 @@ export async function resolvePinnedRuntimeDependencies(
 			source.directory,
 			locked?.integrity,
 		);
-		if (matches === undefined)
+		// A digest-confirmed archive beside changed installed files still is
+		// what npm installed: both bases stay possible.
+		if (
+			matches === undefined ||
+			(!matches && typeof locked?.integrity === "string")
+		)
 			return [dirname(archive.path), source.directory];
 		return matches
 			? [dirname(archive.path)]
@@ -309,9 +314,15 @@ export async function resolvePinnedRuntimeDependencies(
 			const recordedVersion = (
 				await pnpmLocalBindings(installation.directory)
 			).versionOf(key);
+			const recordedName = withoutPeers(key).slice(
+				0,
+				key.indexOf("@", 1),
+			);
 			if (
-				recordedVersion !== undefined &&
-				recordedVersion !== manifest.version
+				(recordedVersion !== undefined &&
+					recordedVersion !== manifest.version) ||
+				(typeof manifest.name === "string" &&
+					recordedName !== manifest.name)
 			)
 				return undefined;
 			const reference = withoutPeers(key).slice(
@@ -340,7 +351,17 @@ export async function resolvePinnedRuntimeDependencies(
 	): Promise<boolean> => {
 		// npm resolves an archive-installed declarer's requests beside its
 		// archive, which package-lock.json records for the declarer's folder.
-		const declarer = activeLockEntry(directory);
+		const declarerRow = activeLockEntry(directory);
+		// Only a row for the installed declarer's version names its archive.
+		const declarerVersion = await readJsonFile<{
+			version?: unknown;
+		}>(join(directory, "package.json"))
+			.then((manifest) => manifest?.version)
+			.catch(() => undefined);
+		const declarer =
+			declarerRow?.version === declarerVersion
+				? declarerRow
+				: undefined;
 		const archive =
 			lock && declarer?.resolved
 				? localRequestPath(
@@ -498,7 +519,12 @@ export async function resolvePinnedRuntimeDependencies(
 				);
 				return (
 					origin !== undefined &&
-					satisfiesGitRequest(git, origin, installed.version)
+					satisfiesGitRequest(
+						git,
+						origin,
+						installed.version,
+						true,
+					)
 				);
 			}
 			// pnpm's record of a registry copy refutes a local request.
@@ -529,7 +555,7 @@ export async function resolvePinnedRuntimeDependencies(
 			installed,
 		);
 	};
-	const lockedGitOrigin = (
+	const lockedOrigin = (
 		installed: InstalledSource,
 	): string | undefined => {
 		const row = activeLockEntry(installed.location);
@@ -605,15 +631,28 @@ export async function resolvePinnedRuntimeDependencies(
 						)?.resolved ??
 						// Without npm's hidden lockfile, package-lock.json records
 						// the installed copy's commit while its identity matches.
-						lockedGitOrigin(installed));
+						lockedOrigin(installed));
 			if (recordedGit === undefined) return "none";
 			return satisfiesGitRequest(
 				git,
 				recordedGit,
 				installed.version,
+				installation?.manager === "pnpm",
 			)
 				? "agrees"
 				: "contradicts";
+		}
+		// npm's dep-valid compares a remote tarball request with the URL it
+		// recorded for the installed copy.
+		const remote = request
+			? undefined
+			: remoteRequest(name, spec);
+		if (remote) {
+			const recorded =
+				(await npmOrigin(installed.location, installed.manifest))
+					?.resolved ?? lockedOrigin(installed);
+			if (recorded === undefined) return "none";
+			return recorded === remote ? "agrees" : "contradicts";
 		}
 		if (!request) return "none";
 		// pnpm's record of a registry copy refutes a local request.
@@ -2254,6 +2293,21 @@ async function matchesOptionalLocalRequest(
 	);
 }
 
+/** The URL of a remote tarball request, as npm-package-arg reads it. */
+function remoteRequest(
+	name: string,
+	spec: string,
+): string | undefined {
+	try {
+		const request = npa.resolve(name, spec);
+		return request.type === "remote"
+			? (request.fetchSpec ?? undefined)
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 function gitRequest(
 	name: string,
 	spec: string,
@@ -2272,10 +2326,14 @@ type HostedRepository = {
 };
 
 /** npm's dep-valid Git check: one repository, the requested commit if exact, and its semver range. */
+/** npm-package-arg's ::path: subdirectory, which its types leave out. */
+type GitSubdirectory = { gitSubdir?: string };
+
 function satisfiesGitRequest(
 	request: npa.Result,
 	resolved: string,
 	version: string,
+	installedByPnpm = false,
 ): boolean {
 	let locked: npa.Result;
 	try {
@@ -2302,8 +2360,14 @@ function satisfiesGitRequest(
 				commit.toLowerCase());
 	// npm's dep-valid checks an installed Git binding's manifest version
 	// against a #semver: range, whatever tag a fresh fetch would choose.
+	// pnpm installs the requested subdirectory; npm's dep-valid ignores it.
+	const subdirectory = (value: string | undefined) =>
+		(value ?? "").replace(/^\/+/, "");
 	return (
 		sameRepository &&
+		(!installedByPnpm ||
+			subdirectory((request as GitSubdirectory).gitSubdir) ===
+				subdirectory((locked as GitSubdirectory).gitSubdir)) &&
 		(!request.gitRange ||
 			semver.satisfies(version, request.gitRange, {
 				loose: true,

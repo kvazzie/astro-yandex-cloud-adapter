@@ -263,7 +263,8 @@ export async function traceRuntimeDependencies(
         mapped &&
         inServer(parent) &&
         [resolved].flat().every(inServer) &&
-        mapped !== emittedName
+        // Only the emitted manifest's own imports map can reach itself.
+        !(mapped === emittedName && selection?.scope === server)
       )
         imports.push({ name: mapped, parent });
       // Publish the parent's edge set before any await, so sibling resolutions

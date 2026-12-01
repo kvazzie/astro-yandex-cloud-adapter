@@ -50,10 +50,12 @@ function metadata(value: unknown, tag = "latest") {
 
 /** npm view name version reads the configured tag; a missing tag is E404. */
 function tagRead(args: string[]): boolean {
-	return (
-		args[0] === "view" &&
-		!args[args.indexOf("--") + 1]!.slice(1).includes("@")
-	);
+	if (args[0] !== "view") return false;
+	// The adapter always separates the package argument with "--".
+	const separator = args.indexOf("--");
+	if (separator === -1)
+		throw new Error(`npm view without "--": ${args.join(" ")}`);
+	return !args[separator + 1]!.slice(1).includes("@");
 }
 
 function tagVersion(rows: unknown, tag: string) {

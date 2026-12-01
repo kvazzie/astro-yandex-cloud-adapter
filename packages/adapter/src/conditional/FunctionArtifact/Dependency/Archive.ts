@@ -99,7 +99,12 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 			nextPath = readString(contents);
 			continue;
 		}
-		const prefix = readString(header.subarray(345, 500));
+		// Only a POSIX ustar header has a filename prefix; an old GNU header
+		// keeps timestamps there.
+		const prefix =
+			header.toString("latin1", 257, 263) === "ustar\0"
+				? readString(header.subarray(345, 500))
+				: "";
 		const name =
 			nextPath ??
 			[prefix, readString(header.subarray(0, 100))]

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
 	type FileHandle,
+	lstat,
 	open,
 	readdir,
 	readFile,
@@ -459,6 +460,16 @@ export function createNpmOriginReader() {
 						? loaded.entries[entry.resolved]
 						: undefined;
 				const identity = target ?? entry;
+				// A regular row does not describe a slot that is now a link.
+				if (
+					!target &&
+					entry.link !== true &&
+					(await lstat(location).then(
+						(info) => info.isSymbolicLink(),
+						() => false,
+					))
+				)
+					return undefined;
 				// A link row describes the folder it records; a slot relinked to
 				// another folder since then is not that row's.
 				if (
@@ -733,8 +744,13 @@ export async function readPnpmLocalBindings(modules: string) {
 				for (const [name, value] of Object.entries(
 					group ?? {},
 				)) {
+					// An empty value parses as null and records no edge.
 					const reference =
-						typeof value === "string" ? value : value.version;
+						typeof value === "string"
+							? value
+							: typeof value?.version === "string"
+								? value.version
+								: undefined;
 					const key = reference && keyOf(name, reference);
 					if (!key) continue;
 					const real = await realpath(join(from, name)).catch(
@@ -844,8 +860,12 @@ export async function readPnpmLocalBindings(modules: string) {
 			key === undefined
 				? undefined
 				: lock?.packages?.[withoutPeers(key)]?.resolution;
-		// npm's Git specifiers cannot name pnpm's repository subdirectory.
-		if (resolution?.path !== undefined) return undefined;
+		// pnpm installs a repository subdirectory, which npm-package-arg names
+		// with ::path:.
+		const subdirectory =
+			typeof resolution?.path === "string"
+				? `::path:${resolution.path}`
+				: "";
 		if (
 			resolution?.type === "git" &&
 			resolution.repo &&
@@ -853,8 +873,8 @@ export async function readPnpmLocalBindings(modules: string) {
 		)
 			// npm reads git:// as written and other transports with git+.
 			return resolution.repo.startsWith("git://")
-				? `${resolution.repo}#${resolution.commit}`
-				: `git+${resolution.repo.replace(/^git\+/, "")}#${resolution.commit}`;
+				? `${resolution.repo}#${resolution.commit}${subdirectory}`
+				: `git+${resolution.repo.replace(/^git\+/, "")}#${resolution.commit}${subdirectory}`;
 		const hosted = resolution?.tarball
 			? /^https:\/\/codeload\.github\.com\/([^/]+)\/([^/]+)\/tar\.gz\/([0-9a-f]{40})$/i.exec(
 					resolution.tarball,
@@ -863,8 +883,8 @@ export async function readPnpmLocalBindings(modules: string) {
 		// GitHub serves a Gist's tarball under codeload.github.com/gist.
 		return hosted
 			? hosted[1]!.toLowerCase() === "gist"
-				? `gist:${hosted[2]}#${hosted[3]}`
-				: `github:${hosted[1]}/${hosted[2]}#${hosted[3]}`
+				? `gist:${hosted[2]}#${hosted[3]}${subdirectory}`
+				: `github:${hosted[1]}/${hosted[2]}#${hosted[3]}${subdirectory}`
 			: undefined;
 	};
 	const binding = (
