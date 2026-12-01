@@ -303,6 +303,8 @@ async function fetchRegistryMetadata(
 	requirement: string,
 	appRoot?: URL,
 ): Promise<RegistryVersionMetadata> {
+	// npm-pick-manifest selects an empty range like "*".
+	if (requirement.trim() === "") requirement = "*";
 	// npm-package-arg reads a loose version such as =1.2.3 or v1.2.3 as an
 	// exact version, which npm-pick-manifest takes without any tag.
 	const exact = semver.valid(requirement, { loose: true });
@@ -385,6 +387,17 @@ async function selectRegistryVersion(
 	}
 }
 
+/** Not deprecated, with engines the function runtime satisfies. */
+function usable(row: PublishedVersion): boolean {
+	return (
+		!row.deprecated &&
+		(row.engines?.node === undefined ||
+			semver.satisfies(FUNCTION_NODE_VERSION, row.engines.node, {
+				includePrerelease: true,
+			}))
+	);
+}
+
 async function selectOnce(
 	packageName: string,
 	requirement: string,
@@ -412,10 +425,11 @@ async function selectOnce(
 		];
 		if (!configured || configured.names.length === 0 || !tags)
 			return configured?.version;
-		// Both tag reads agree, so a snapshot naming another version is stale.
+		// Both tag reads agree. npm names only the version, not which of its
+		// tags it took, so the snapshot is stale only when none still names it.
 		if (
-			configured.names.some(
-				(name) => tags[name] !== configured.version,
+			!configured.names.some(
+				(name) => tags[name] === configured.version,
 			)
 		)
 			throw changed();
@@ -473,23 +487,15 @@ async function selectOnce(
 		);
 	} catch (cause) {
 		// npm-pick-manifest takes a usable configured tag without reading
-		// other versions: not deprecated, with engines the runtime satisfies.
-		if (
-			head &&
-			row &&
-			!row.deprecated &&
-			(row.engines?.node === undefined ||
-				semver.satisfies(
-					FUNCTION_NODE_VERSION,
-					row.engines.node,
-					{
-						includePrerelease: true,
-					},
-				))
-		) {
-			// The configured tag must still name the version npm would take.
+		// other versions.
+		if (head && row && usable(row)) {
+			// The configured tag must still name the version npm would take,
+			// and that version must still be usable when the fallback returns.
 			await unchanged(configured);
-			return head;
+			const again = await read("*").catch(() => undefined);
+			const current = again?.length === 1 ? again[0] : undefined;
+			if (current?.version === head && usable(current))
+				return head;
 		}
 		throw cause;
 	}

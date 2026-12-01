@@ -410,6 +410,47 @@ describe("install registry metadata", () => {
 		).rejects.toThrow(/registry changed/);
 	});
 
+	it("rejects a wildcard tag deprecated while the other candidates could not be read", async () => {
+		let wildcardReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args.includes("child@>=0.0.0"))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				// latest still names 2.0.0, which was deprecated after the first read.
+				const deprecated =
+					args.includes("child@*") && ++wildcardReads > 1;
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version: "2.0.0",
+						...(deprecated ? { deprecated: "use 1.0.0" } : {}),
+						"dist-tags": { latest: "2.0.0" },
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).rejects.toThrow('"child@>=0.0.0"');
+	});
+
+	it("selects an empty requirement like *", async () => {
+		views({
+			"*": {
+				version: "1.1.0",
+				"dist-tags": { latest: "1.1.0" },
+			},
+			">=0.0.0": [
+				{ version: "1.0.0", "dist-tags": { latest: "1.1.0" } },
+				{ version: "1.1.0", "dist-tags": { latest: "1.1.0" } },
+			],
+		});
+		await expect(
+			npmRegistry.resolve("child", ""),
+		).resolves.toMatchObject({
+			version: "1.1.0",
+		});
+	});
+
 	it("does not choose a deprecated wildcard tag if the other candidates cannot be read", async () => {
 		command.mockImplementation(
 			(_file: string, args: string[]) => {
@@ -529,9 +570,9 @@ describe("install registry metadata", () => {
 
 	it.each([
 		{ moves: 1, version: "1.2.0" },
-		{ moves: 3, version: undefined },
+		{ moves: 3, version: "1.2.0" },
 	])(
-		"reads again when tags that shared npm's version diverge (moves=$moves)",
+		"keeps npm's version when another tag that shared it moves (moves=$moves)",
 		async ({ moves, version }) => {
 			let wildcardReads = 0;
 			command.mockImplementation(
@@ -574,15 +615,9 @@ describe("install registry metadata", () => {
 					});
 				},
 			);
-			const resolved = npmRegistry.resolve("child", "*");
-			if (version)
-				await expect(resolved).resolves.toMatchObject({
-					version,
-				});
-			else
-				await expect(resolved).rejects.toThrow(
-					/registry changed/,
-				);
+			await expect(
+				npmRegistry.resolve("child", "*"),
+			).resolves.toMatchObject({ version });
 		},
 	);
 

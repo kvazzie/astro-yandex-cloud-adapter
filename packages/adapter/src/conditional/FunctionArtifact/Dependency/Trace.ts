@@ -390,8 +390,12 @@ function selectImport(
   // an array moves on to its next entry.
   const pick = (value: unknown): string | null | undefined => {
     if (value === null) return null;
-    // Node inserts the capture literally, "$" included.
-    if (typeof value === "string") return value.replaceAll("*", () => match);
+    // Node rejects an invalid target, which blocks like null and lets an
+    // array move on; it inserts the capture literally, "$" included.
+    if (typeof value === "string")
+      return invalidImportTarget(value)
+        ? null
+        : value.replaceAll("*", () => match);
     // Node blocks with an empty array, or one whose entries end without a
     // target after a null one; entries that match nothing fall through.
     if (Array.isArray(value)) {
@@ -412,6 +416,23 @@ function selectImport(
     return undefined;
   };
   return key === undefined ? undefined : (pick(map[key]) ?? undefined);
+}
+
+/** Node 22.12's segments that no package target may contain. */
+const invalidSegment =
+  /(^|\\|\/)((\.|%2e)(\.|%2e)?|(n|%6e|%4e)(o|%6f|%4f)(d|%64|%44)(e|%65|%45)(_|%5f)(m|%6d|%4d)(o|%6f|%4f)(d|%64|%44)(u|%75|%55)(l|%6c|%4c)(e|%65|%45)(s|%73|%53))(\\|\/|$)/i;
+
+/**
+ * Whether Node 22.12's PACKAGE_TARGET_RESOLVE rejects an imports-map target:
+ * a path that does not start with "./", a URL, or a path through ".", ".."
+ * or node_modules. A bare package name is valid.
+ */
+function invalidImportTarget(target: string): boolean {
+  if (!target.startsWith("./")) {
+    if (target.startsWith("../") || target.startsWith("/")) return true;
+    return URL.canParse(target);
+  }
+  return invalidSegment.test(target.slice(2));
 }
 
 /**

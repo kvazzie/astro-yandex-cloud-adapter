@@ -161,6 +161,14 @@ export async function resolvePinnedRuntimeDependencies(
 		string,
 		ReturnType<typeof readPnpmLocalBindings>
 	>();
+	const pnpmLocalBindings = (modules: string) => {
+		let lookup = pnpmBindings.get(modules);
+		if (!lookup) {
+			lookup = readPnpmLocalBindings(modules);
+			pnpmBindings.set(modules, lookup);
+		}
+		return lookup;
+	};
 	const hasPnpmLocalBinding = async (
 		owner: string | undefined,
 		slot: string,
@@ -170,12 +178,12 @@ export async function resolvePinnedRuntimeDependencies(
 		const installation = installedAt(child.location);
 		if (!owner || installation?.manager !== "pnpm")
 			return undefined;
-		let lookup = pnpmBindings.get(installation.directory);
-		if (!lookup) {
-			lookup = readPnpmLocalBindings(installation.directory);
-			pnpmBindings.set(installation.directory, lookup);
-		}
-		return (await lookup)(owner, slot, child, fileRequest);
+		return (await pnpmLocalBindings(installation.directory))(
+			owner,
+			slot,
+			child,
+			fileRequest,
+		);
 	};
 	// Prefer the nearest installation's metadata over the manifest's package manager hint.
 	const developmentFirst = (location: string) =>
@@ -327,6 +335,27 @@ export async function resolvePinnedRuntimeDependencies(
 			installed.manifest,
 		);
 		const entry = activeLockEntry(installed.location);
+		// An older row's archive or folder that still exists must hold this
+		// copy: a registry copy can share the version of a fork it replaced.
+		const contradicted = async () => {
+			const located =
+				lock && entry?.resolved && !entry.link
+					? localRequestPath(
+							name,
+							entry.resolved,
+							lock.directory,
+						)
+					: undefined;
+			return (
+				located !== undefined &&
+				(await existingRealPath(located.path)) !== undefined &&
+				!(await sourceMatches(
+					located.path,
+					located.type,
+					installed.directory,
+				))
+			);
+		};
 		if (
 			current
 				? !hasLocalLockOrigin({ resolved: current.resolved })
@@ -337,7 +366,8 @@ export async function resolvePinnedRuntimeDependencies(
 						lock,
 						entry,
 						installed,
-					))
+					)) ||
+					(await contradicted())
 		)
 			return installed;
 		if (!includeLocal && (compatible?.(installed) ?? true))
@@ -378,9 +408,19 @@ export async function resolvePinnedRuntimeDependencies(
 				recordedGit.resolved,
 				installed.version,
 			);
-		// npm's rows say nothing about a pnpm slot; only its contents can show
-		// that the requested source supplied it.
-		if (installationManager(installed.location) === "pnpm")
+		// npm's rows say nothing about a pnpm slot: pnpm's own record names a
+		// Git commit, and only its contents can show a local source supplied it.
+		const installation = installedAt(installed.location);
+		if (installation?.manager === "pnpm") {
+			if (git) {
+				const origin = (
+					await pnpmLocalBindings(installation.directory)
+				).gitOrigin(installed.directory, installed.location);
+				return (
+					origin !== undefined &&
+					satisfiesGitRequest(git, origin, installed.version)
+				);
+			}
 			return (
 				request !== undefined &&
 				(await sourceMatches(
@@ -389,6 +429,7 @@ export async function resolvePinnedRuntimeDependencies(
 					installed.directory,
 				))
 			);
+		}
 		return ownsLockOnlyLocalChild(
 			lock,
 			specBase,
@@ -560,11 +601,16 @@ export async function resolvePinnedRuntimeDependencies(
 								version: source.version,
 							})
 						: undefined;
+				// A current registry row without its URL leaves the pin to the registry.
+				// A copy planned from the registry never takes a local row's origin.
 				const entry = current
-					? current.resolved.startsWith("file:")
+					? current.resolved === "" ||
+						current.resolved.startsWith("file:")
 						? undefined
 						: (current.entry as LockedPackage)
-					: locked;
+					: locked && !source.local && hasLocalLockOrigin(locked)
+						? undefined
+						: locked;
 				const selected =
 					(source.local || source.inBundle
 						? (local as RegistryVersionMetadata)
@@ -1728,7 +1774,6 @@ async function matchesOptionalLocalRequest(
 			spec,
 			installed,
 		);
-	if (request?.type === "directory") return false;
 	// A nested installation belongs to the package declaring the edge. Without
 	// a lock or matching local path, an ancestor's slot is not ownership
 	// evidence, but npm can hoist the requested archive there.
@@ -1737,7 +1782,8 @@ async function matchesOptionalLocalRequest(
 		installed.location ===
 			join(ownerDirectory, "node_modules", name);
 	if (!nested && request === undefined) return false;
-	// Without install records, the requested tarball must name this copy.
+	// Without install records, the requested tarball or folder (npm's
+	// --install-links copy) must hold exactly this copy's packed files.
 	return (
 		request === undefined ||
 		(await sourceMatches(

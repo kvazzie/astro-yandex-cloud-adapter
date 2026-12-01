@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import {
 	type FileHandle,
 	open,
+	readdir,
 	readFile,
+	readlink,
 	realpath,
 	stat,
 } from "node:fs/promises";
@@ -272,6 +274,78 @@ function slotName(location: string): string {
 	return scope?.startsWith("@") ? `${scope}/${name}` : name;
 }
 
+/**
+ * npm 10.9's assertNoNewer for its hidden lockfile: every package folder
+ * under node_modules, followed through links, must have a row and be no newer
+ * than the lockfile, and every row must name a folder that exists.
+ */
+async function assertNoNewer(
+	root: string,
+	packages: Record<string, unknown>,
+	lockTime: number,
+): Promise<void> {
+	const seen = new Set<string>();
+	const key = (path: string) =>
+		relative(root, path).replaceAll("\\", "/");
+	const visit = async (directory: string): Promise<void> => {
+		const base = basename(directory);
+		const isModules =
+			directory !== root && base === "node_modules";
+		const isScope = directory !== root && base.startsWith("@");
+		const parent =
+			directory === root || isModules || isScope
+				? directory
+				: join(directory, "node_modules");
+		seen.add(key(directory));
+		let entries: {
+			name: string;
+			directory: boolean;
+			link: boolean;
+		}[];
+		if (directory === root)
+			entries = [
+				{ name: "node_modules", directory: true, link: false },
+			];
+		else {
+			if ((await stat(directory)).mtime.getTime() > lockTime)
+				throw new Error(`out of date: ${key(directory)}`);
+			if (!isScope && !isModules && !packages[key(directory)])
+				throw new Error(
+					`missing from lockfile: ${key(directory)}`,
+				);
+			entries = (
+				await readdir(parent, { withFileTypes: true }).catch(
+					() => [],
+				)
+			).map((entry) => ({
+				name: entry.name,
+				directory: entry.isDirectory(),
+				link: entry.isSymbolicLink(),
+			}));
+		}
+		await Promise.all(
+			entries.map(async (entry) => {
+				const child = join(parent, entry.name);
+				if (entry.directory && !entry.name.startsWith("."))
+					await visit(child);
+				else if (entry.link) {
+					const target = resolve(parent, await readlink(child));
+					const linked = await stat(target).catch(
+						() => undefined,
+					);
+					seen.add(key(child));
+					if (linked?.isDirectory() && !seen.has(key(target)))
+						await visit(target);
+				}
+			}),
+		);
+	};
+	await visit(root);
+	for (const location of Object.keys(packages))
+		if (!seen.has(location))
+			throw new Error(`missing from node_modules: ${location}`);
+}
+
 export function createNpmOriginReader() {
 	type Entries = Record<
 		string,
@@ -310,10 +384,11 @@ export function createNpmOriginReader() {
 			} | null;
 			if (!lock?.packages) return undefined;
 			// npm allows 10 ms of jitter when comparing package folders to it.
-			return {
-				entries: lock.packages,
-				time: after.mtimeMs + 10,
-			};
+			const time = after.mtime.getTime() + 10;
+			// npm discards the whole hidden lockfile unless it still describes
+			// every installed package folder.
+			await assertNoNewer(directory, lock.packages, time);
+			return { entries: lock.packages, time };
 		} catch {
 			// npm reads the actual tree when its hidden lockfile is unavailable.
 			return undefined;
@@ -354,11 +429,14 @@ export function createNpmOriginReader() {
 					({ mtimeMs }) => mtimeMs > loaded.time,
 					() => true,
 				);
+				// npm omits a registry row's resolved URL with
+				// omit-lockfile-registry-resolved; "" names that registry origin.
 				return !changed &&
 					recordedName === manifest.name &&
 					entry.version === manifest.version &&
-					typeof entry.resolved === "string"
-					? { resolved: entry.resolved, directory, entry }
+					(entry.resolved === undefined ||
+						typeof entry.resolved === "string")
+					? { resolved: entry.resolved ?? "", directory, entry }
 					: undefined;
 			}
 			const parent = dirname(directory);
@@ -438,7 +516,16 @@ export async function readPnpmLocalBindings(modules: string) {
 	type PnpmLock = {
 		packages?: Record<
 			string,
-			{ resolution?: { directory?: string } }
+			{
+				resolution?: {
+					directory?: string;
+					tarball?: string;
+					gitHosted?: boolean;
+					type?: string;
+					repo?: string;
+					commit?: string;
+				};
+			}
 		>;
 		importers?: Record<string, Edges>;
 		snapshots?: Record<string, Edges>;
@@ -574,7 +661,37 @@ export async function readPnpmLocalBindings(modules: string) {
 			/@file:(.+)$/.exec(name)?.[1]
 		);
 	};
-	return (
+	/**
+	 * The Git source pnpm recorded for an installed folder, as a resolved
+	 * specifier: a commit of a Git repository, or a GitHub codeload tarball,
+	 * as pnpm 10.34.9 records a hosted dependency.
+	 */
+	const gitOrigin = (
+		directory: string,
+		location: string,
+	): string | undefined => {
+		const key = locator(directory, location);
+		const resolution =
+			key === undefined
+				? undefined
+				: lock?.packages?.[withoutPeers(key)]?.resolution;
+		if (
+			resolution?.type === "git" &&
+			resolution.repo &&
+			resolution.commit
+		)
+			return `git+${resolution.repo.replace(/^git\+/, "")}#${resolution.commit}`;
+		const hosted =
+			resolution?.gitHosted && resolution.tarball
+				? /^https:\/\/codeload\.github\.com\/([^/]+)\/([^/]+)\/tar\.gz\/([0-9a-f]{40})$/i.exec(
+						resolution.tarball,
+					)
+				: null;
+		return hosted
+			? `github:${hosted[1]}/${hosted[2]}#${hosted[3]}`
+			: undefined;
+	};
+	const binding = (
 		owner: string,
 		slot: string,
 		child: InstalledSource,
@@ -647,6 +764,7 @@ export async function readPnpmLocalBindings(modules: string) {
 			resolve(lockRoot, withoutPeers(spec).slice("file:".length))
 		);
 	};
+	return Object.assign(binding, { gitOrigin });
 }
 
 async function findInstalledManifest(
