@@ -827,9 +827,11 @@ describe("install registry metadata", () => {
 				});
 			},
 		);
+		// The deprecated 1.0.0 supports the runtime; 2.0.0 does not, and npm
+		// ranks engine support ahead of deprecation.
 		await expect(
 			npmRegistry.resolve("child", "*"),
-		).resolves.toBeDefined();
+		).resolves.toMatchObject({ version: "1.0.0" });
 		// The confirming read disagreed with the first snapshot, so it ran again.
 		expect(stableReads).toBe(2);
 	});
@@ -1878,6 +1880,72 @@ describe("install registry metadata", () => {
 		},
 	);
 
+	// npm view applies no before cutoff; npm install's npm-pick-manifest
+	// takes only versions published by then, the configured tag's included.
+	describe("npm's before cutoff", () => {
+		const tags = { latest: "1.1.0", beta: "1.1.0" };
+		const time = {
+			"1.0.0": "2020-01-01T00:00:00.000Z",
+			"1.1.0": "2021-01-01T00:00:00.000Z",
+		};
+		const rows = [
+			{ version: "1.0.0", "dist-tags": tags, time },
+			{ version: "1.1.0", "dist-tags": tags, time },
+		];
+		const answer = (before: string) =>
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args[0] === "config")
+						return Promise.resolve({
+							stdout: `${args[2] === "before" ? before : "latest"}\n`,
+							stderr: "",
+						});
+					const specifier = args[args.indexOf("--") + 1]!;
+					const version = specifier.slice("child@".length);
+					const exact = rows.find(
+						(row) => row.version === version,
+					);
+					return Promise.resolve({
+						stdout: JSON.stringify(
+							exact
+								? {
+										...exact,
+										dist: {
+											tarball: `https://registry.example.test/child-${version}.tgz`,
+										},
+									}
+								: // npm view name@* reads the configured tag's row.
+									["beta", "*"].includes(version) ||
+									  tagRead(args)
+									? rows[1]
+									: rows,
+						),
+						stderr: "",
+					});
+				},
+			);
+
+		it.each([
+			// npm config prints the date in the host's local form.
+			["Mon Jun 01 2020 03:00:00 GMT+0300", "^1.0.0", "1.0.0"],
+			["null", "^1.0.0", "1.1.0"],
+			["Mon Jun 01 2020 03:00:00 GMT+0300", "*", "1.0.0"],
+			["null", "*", "1.1.0"],
+			// A tag published after the cutoff gives way to the highest
+			// earlier version below it.
+			["Mon Jun 01 2020 03:00:00 GMT+0300", "beta", "1.0.0"],
+			["null", "beta", "1.1.0"],
+		])(
+			"with before=%s selects child@%s as %s",
+			async (before, range, version) => {
+				answer(before);
+				await expect(
+					npmRegistry.resolve("child", range),
+				).resolves.toMatchObject({ version });
+			},
+		);
+	});
+
 	it("does not read npm's configured tag for an explicit tag request", async () => {
 		const tags = { latest: "1.0.0", beta: "1.1.0" };
 		command.mockImplementation(
@@ -1907,7 +1975,8 @@ describe("install registry metadata", () => {
 				([, args]) =>
 					// Neither npm view nor npm config reads the configured tag.
 					tagRead(args as string[]) ||
-					(args as string[])[0] === "config",
+					((args as string[])[0] === "config" &&
+						(args as string[])[2] === "tag"),
 			),
 		).toBe(false);
 	});

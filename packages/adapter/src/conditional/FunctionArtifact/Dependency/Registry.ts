@@ -237,6 +237,8 @@ function npmSelection(
 	requirement: string,
 	versions: readonly PublishedVersion[],
 	configuredVersion: string | undefined,
+	// npm's before cutoff, with the publication times npm view reported.
+	before?: Date,
 ): string | undefined {
 	const manifests = versions.filter(
 		(entry): entry is PublishedVersion & { version: string } =>
@@ -259,12 +261,16 @@ function npmSelection(
 				versions: Object.fromEntries(
 					manifests.map((entry) => [entry.version, entry]),
 				),
+				...(before
+					? { time: manifests.find((entry) => entry.time)?.time }
+					: {}),
 			},
 			requirement,
 			// Engines are checked against the function runtime, not the build host.
 			{
 				defaultTag: CONFIGURED_TAG,
 				nodeVersion: FUNCTION_NODE_VERSION,
+				...(before ? { before } : {}),
 			},
 		)?.version;
 	} catch {
@@ -274,6 +280,8 @@ function npmSelection(
 
 interface PublishedVersion {
 	"dist-tags"?: Record<string, string>;
+	/** Publication times, which npm view repeats in every row. */
+	time?: Record<string, string>;
 	deprecated?: string;
 	bundleDependencies?: boolean | string[];
 	bundledDependencies?: boolean | string[];
@@ -329,12 +337,20 @@ async function fetchRegistryMetadata(
 		// did; a deprecation or engines change in between makes the reads
 		// incoherent, so the selection runs again. npm view repeats the tags in
 		// that row, so an explicitly requested tag must still name the version.
+		const before = await configuredBefore(appRoot);
 		for (let attempt = 1; ; attempt++) {
-			const selected = await selectRegistryVersion(
-				packageName,
-				requirement,
-				appRoot,
-			);
+			const selected = before
+				? await selectBefore(
+						packageName,
+						requirement,
+						before,
+						appRoot,
+					)
+				: await selectRegistryVersion(
+						packageName,
+						requirement,
+						appRoot,
+					);
 			version = selected?.version;
 			if (!version) break;
 			const published = await requestMetadata<
@@ -344,8 +360,10 @@ async function fetchRegistryMetadata(
 				.flat()
 				.find((entry) => entry.version === version);
 			const ranked = selected?.row;
+			// Under a before cutoff, a tag's later target takes no part.
 			const moved =
 				metadata !== undefined &&
+				!before &&
 				isRegistryTag(requirement) &&
 				(metadata["dist-tags"]?.[requirement] ?? version) !==
 					version;
@@ -399,6 +417,95 @@ async function fetchRegistryMetadata(
 
 /** Signals tags and candidates read from different registry states. */
 class RegistryChanged extends Error {}
+
+/**
+ * npm's before setting, as npm config reports it for the project: npm
+ * install then picks only versions published by that time. An unset or
+ * unreadable value applies no cutoff.
+ */
+async function configuredBefore(
+	appRoot?: URL,
+): Promise<Date | undefined> {
+	try {
+		const { stdout } = await runNpm(
+			["config", "get", "before"],
+			appRoot,
+		);
+		const value = stdout.trim();
+		const date = new Date(value);
+		return value === "" ||
+			value === "null" ||
+			Number.isNaN(+date)
+			? undefined
+			: date;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * npm install's pick under a before cutoff (npm-pick-manifest): only
+ * versions published by then take part, including the configured tag's, so
+ * publishes and tag moves after the cutoff do not change the pick. npm view
+ * applies no cutoff, so the candidates carry their publication times.
+ */
+async function selectBefore(
+	packageName: string,
+	requirement: string,
+	before: Date,
+	appRoot?: URL,
+): Promise<Selected | undefined> {
+	const name = await configuredTagName(appRoot);
+	const read = (request: string) =>
+		requestMetadata<unknown>(packageName, request, appRoot, [
+			...SELECTION_FIELDS,
+			"time",
+		]).then(selectionRows);
+	const publishedBy = (row: PublishedVersion) => {
+		const time = row.version && row.time?.[row.version];
+		return !time || Date.parse(time) <= before.getTime();
+	};
+	let range = requirement;
+	// An explicit tag published after the cutoff falls back to the highest
+	// earlier version below it.
+	if (requirement !== "*" && isRegistryTag(requirement)) {
+		const [row] = await read(requirement);
+		if (!row?.version) return undefined;
+		if (publishedBy(row)) return { version: row.version, row };
+		range = `<=${row.version}`;
+	}
+	// npm view name@* reads the configured tag alone; npm view omits
+	// prereleases from a range, so a prerelease tag target is read beside it.
+	const candidates = range === "*" ? ">=0.0.0" : range;
+	let rows = await read(candidates);
+	const head =
+		name === undefined
+			? undefined
+			: rows.find((row) => row["dist-tags"])?.["dist-tags"]?.[
+					name
+				];
+	if (
+		head !== undefined &&
+		semver.prerelease(head) &&
+		!rows.some(({ version }) => version === head) &&
+		(range === "*" ||
+			semver.satisfies(head, range, { loose: true }))
+	)
+		rows = await read(`${candidates} || ${head}`);
+	const version = npmSelection(
+		packageName,
+		range,
+		rows,
+		rows.some((row) => row.version === head) ? head : undefined,
+		before,
+	);
+	return version === undefined
+		? undefined
+		: {
+				version,
+				row: rows.find((row) => row.version === version),
+			};
+}
 
 /** Selects a range or tag from selection fields only. */
 /** A selected version and the candidate row its selection ranked. */

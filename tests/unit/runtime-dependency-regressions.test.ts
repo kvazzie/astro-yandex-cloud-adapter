@@ -6763,6 +6763,131 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
+	it("applies the overrides of the shared-store installation that records the package", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-pnpm-shared-overrides-"),
+			),
+		);
+		try {
+			const links = join(root, "store/v10/links/@");
+			const top = join(links, "top/1.0.0/hash/node_modules");
+			const carrier = join(
+				links,
+				"carrier/1.0.0/hash/node_modules",
+			);
+			const leaf = join(links, "leaf/2.0.0/hash/node_modules");
+			// pnpm applied the outer project's carrier>leaf rule while reading
+			// carrier, whose manifest still declares ^1.
+			await writeManifests(root, {
+				"": { name: "outer", dependencies: { top: "1.0.0" } },
+				app: { name: "app", version: "1.0.0" },
+				[relative(root, join(top, "top"))]: {
+					name: "top",
+					version: "1.0.0",
+					dependencies: { carrier: "1.0.0" },
+				},
+				[relative(root, join(carrier, "carrier"))]: {
+					name: "carrier",
+					version: "1.0.0",
+					dependencies: { leaf: "^1.0.0" },
+				},
+				[relative(root, join(leaf, "leaf"))]: {
+					name: "leaf",
+					version: "2.0.0",
+				},
+			});
+			await symlink(
+				join(leaf, "leaf"),
+				join(carrier, "leaf"),
+				"dir",
+			);
+			await symlink(
+				join(carrier, "carrier"),
+				join(top, "carrier"),
+				"dir",
+			);
+			// Only the outer project's lockfile records carrier and the rule.
+			for (const [modules, outer] of [
+				[join(root, "node_modules"), true],
+				[join(root, "app/node_modules"), false],
+			] as const) {
+				await mkdir(join(modules, ".pnpm"), { recursive: true });
+				await writeFile(
+					join(modules, ".modules.yaml"),
+					JSON.stringify({
+						nodeLinker: "isolated",
+						virtualStoreDir: relative(
+							modules,
+							join(root, "store/v10/links"),
+						),
+					}),
+				);
+				await writeFile(
+					join(modules, ".pnpm/lock.yaml"),
+					JSON.stringify(
+						outer
+							? {
+									lockfileVersion: "9.0",
+									overrides: { "carrier>leaf": "2.0.0" },
+									importers: {
+										".": {
+											dependencies: {
+												top: {
+													specifier: "1.0.0",
+													version: "1.0.0",
+												},
+											},
+										},
+									},
+									packages: {
+										"top@1.0.0": {
+											resolution: { integrity: "sha512-top" },
+										},
+										"carrier@1.0.0": {
+											resolution: {
+												integrity: "sha512-carrier",
+											},
+										},
+										"leaf@2.0.0": {
+											resolution: { integrity: "sha512-leaf" },
+										},
+									},
+									snapshots: {
+										"top@1.0.0": {
+											dependencies: { carrier: "1.0.0" },
+										},
+										"carrier@1.0.0": {
+											dependencies: { leaf: "2.0.0" },
+										},
+										"leaf@2.0.0": {},
+									},
+								}
+							: {
+									lockfileVersion: "9.0",
+									importers: { ".": {} },
+								},
+					),
+				);
+			}
+			await symlink(
+				join(top, "top"),
+				join(root, "node_modules/top"),
+				"dir",
+			);
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/app/`),
+				new Set(["top"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "leaf"),
+			).toMatchObject({ version: "2.0.0" });
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("ignores pnpm Git and tarball resolutions with non-string fields", async () => {
 		const root = await realpath(
 			await mkdtemp(
@@ -7750,6 +7875,55 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
+	// npm's arborist 8 loads an unparseable lockfile as empty, and pnpm never
+	// reads one, so neither install takes evidence from it.
+	it.each(["npm", "pnpm"])(
+		"plans a %s installation beside a truncated package-lock.json",
+		async (manager) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-truncated-npm-lock-"),
+				),
+			);
+			try {
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						dependencies: { carrier: "^1.0.0" },
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+					},
+				});
+				if (manager === "pnpm")
+					await writeFile(
+						join(root, "node_modules/.modules.yaml"),
+						JSON.stringify({
+							nodeLinker: "hoisted",
+							hoistedLocations: {
+								"carrier@1.0.0": ["node_modules/carrier"],
+							},
+						}),
+					);
+				await writeFile(
+					join(root, "package-lock.json"),
+					'{"lockfileVersion": 3, "packages": {',
+				);
+				const graph = await resolvePinnedRuntimeDependencies(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				);
+				expect(
+					graph.find(({ name }) => name === "carrier"),
+				).toMatchObject({ version: "1.0.0" });
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("reads a pnpm global store whose lockfile has an empty dependency value", async () => {
 		const root = await realpath(
 			await mkdtemp(join(tmpdir(), "yandex-pnpm-null-ref-")),
@@ -8168,6 +8342,79 @@ describe("runtime dependency regressions", () => {
 		});
 	});
 
+	describe("node-tar 6.2.1 metadata records", () => {
+		const block = (name: string, size: number, type: string) => {
+			const header = Buffer.alloc(512);
+			header.write(name, 0);
+			header.write("0000644\0", 100);
+			header.write(
+				`${size.toString(8).padStart(11, "0")}\0`,
+				124,
+			);
+			header.write(type, 156);
+			header.write("ustar\0", 257);
+			header.write("00", 263);
+			header.fill(" ", 148, 156);
+			let sum = 0;
+			for (const byte of header) sum += byte;
+			header.write(
+				`${sum.toString(8).padStart(6, "0")}\0 `,
+				148,
+			);
+			return header;
+		};
+		const padded = (body: Buffer) =>
+			Buffer.concat([
+				body,
+				Buffer.alloc((512 - (body.length % 512)) % 512),
+			]);
+		const record = (key: string, value: string) => {
+			const line = ` ${key}=${value}\n`;
+			let length = line.length;
+			length += String(length + String(length).length).length;
+			return `${length}${line}`;
+		};
+		const manifest = Buffer.from(
+			'{"name":"leaf","version":"1.0.0"}',
+		);
+		const meta = (name: string, type: string, body: string) => {
+			const contents = Buffer.from(body);
+			return [
+				block(name, contents.length, type),
+				padded(contents),
+			];
+		};
+
+		// node-tar 6.2.1 stores `size || null`, so a zero size leaves the
+		// header's own size in place (probe).
+		it.each(["x", "g"])(
+			"ignores a zero PAX size (type %s)",
+			(type) => {
+				const archive = Buffer.concat([
+					...meta("PaxHeader/size", type, record("size", "0")),
+					block("package/package.json", manifest.length, "0"),
+					padded(manifest),
+					Buffer.alloc(1024),
+				]);
+				expect(readPackedManifest(archive)).toMatchObject({
+					name: "leaf",
+				});
+			},
+		);
+
+		it("names the next file from an old GNU long-name record", () => {
+			const archive = Buffer.concat([
+				...meta("././@LongLink", "N", "package/package.json\0"),
+				block("package/placeholder", manifest.length, "0"),
+				padded(manifest),
+				Buffer.alloc(1024),
+			]);
+			expect(readPackedManifest(archive)).toMatchObject({
+				name: "leaf",
+			});
+		});
+	});
+
 	it("reads tar entries past a single zero block, as node-tar does", async () => {
 		const root = await realpath(
 			await mkdtemp(join(tmpdir(), "yandex-tar-single-null-")),
@@ -8431,92 +8678,98 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
-	it.each([
-		{
-			case: "plain tar",
-			file: "leaf.tar",
-			archive: tarball(
-				[
-					[
-						"package/package.json",
-						'{"name":"leaf","version":"1.0.0"}',
-					],
-					["package/index.js", "module.exports = 1;"],
-				],
-				false,
-			),
-			installed: [["index.js", "module.exports = 1;"]],
-		},
-		{
-			// pacote renames two/.gitignore before stripping prefixes, so it
-			// replaces one/.npmignore at the extracted .npmignore.
-			case: "ignore files under two prefixes",
-			file: "leaf.tgz",
-			archive: tarball([
-				[
-					"one/package.json",
-					'{"name":"leaf","version":"1.0.0"}',
-				],
-				["one/.npmignore", "first\n"],
-				["two/.gitignore", "second\n"],
-			]),
-			installed: [[".npmignore", "second\n"]],
-		},
-		{
-			// lib/./index.js and lib/index.js name one extracted file.
-			case: "equivalent paths",
-			file: "leaf.tgz",
-			archive: tarball([
-				[
-					"package/package.json",
-					'{"name":"leaf","version":"1.0.0"}',
-				],
-				["package/lib/index.js", "old"],
-				["package/lib/./index.js", "new"],
-			]),
-			installed: [["lib/index.js", "new"]],
-		},
-		{
-			// A file header named with a trailing "/" is a directory to node-tar.
-			case: "legacy directory entry",
-			file: "leaf.tgz",
-			archive: tarball([
-				[
-					"package/package.json",
-					'{"name":"leaf","version":"1.0.0"}',
-				],
-				["package/lib/", ""],
-				["package/lib/index.js", "module.exports = 1;"],
-			]),
-			installed: [["lib/index.js", "module.exports = 1;"]],
-		},
-		{
-			// node-tar writes a doubled separator inside the package as one.
-			case: "doubled separator",
-			file: "leaf.tgz",
-			archive: tarball([
-				[
-					"package/package.json",
-					'{"name":"leaf","version":"1.0.0"}',
-				],
-				["package/lib//index.js", "module.exports = 1;"],
-			]),
-			installed: [["lib/index.js", "module.exports = 1;"]],
-		},
-		{
-			// node-tar on Linux keeps a backslash as part of one filename.
-			case: "backslash in a name",
-			file: "leaf.tgz",
-			archive: tarball([
-				[
-					"package/package.json",
-					'{"name":"leaf","version":"1.0.0"}',
-				],
-				["package/docs\\..\\notes.txt", "notes"],
-			]),
-			installed: [["docs\\..\\notes.txt", "notes"]],
-		},
-	] as const)(
+	it.each(
+		(
+			[
+				{
+					case: "plain tar",
+					file: "leaf.tar",
+					archive: tarball(
+						[
+							[
+								"package/package.json",
+								'{"name":"leaf","version":"1.0.0"}',
+							],
+							["package/index.js", "module.exports = 1;"],
+						],
+						false,
+					),
+					installed: [["index.js", "module.exports = 1;"]],
+				},
+				{
+					// pacote renames two/.gitignore before stripping prefixes, so it
+					// replaces one/.npmignore at the extracted .npmignore.
+					case: "ignore files under two prefixes",
+					file: "leaf.tgz",
+					archive: tarball([
+						[
+							"one/package.json",
+							'{"name":"leaf","version":"1.0.0"}',
+						],
+						["one/.npmignore", "first\n"],
+						["two/.gitignore", "second\n"],
+					]),
+					installed: [[".npmignore", "second\n"]],
+				},
+				{
+					// lib/./index.js and lib/index.js name one extracted file.
+					case: "equivalent paths",
+					file: "leaf.tgz",
+					archive: tarball([
+						[
+							"package/package.json",
+							'{"name":"leaf","version":"1.0.0"}',
+						],
+						["package/lib/index.js", "old"],
+						["package/lib/./index.js", "new"],
+					]),
+					installed: [["lib/index.js", "new"]],
+				},
+				{
+					// A file header named with a trailing "/" is a directory to node-tar.
+					case: "legacy directory entry",
+					file: "leaf.tgz",
+					archive: tarball([
+						[
+							"package/package.json",
+							'{"name":"leaf","version":"1.0.0"}',
+						],
+						["package/lib/", ""],
+						["package/lib/index.js", "module.exports = 1;"],
+					]),
+					installed: [["lib/index.js", "module.exports = 1;"]],
+				},
+				{
+					// node-tar writes a doubled separator inside the package as one.
+					case: "doubled separator",
+					file: "leaf.tgz",
+					archive: tarball([
+						[
+							"package/package.json",
+							'{"name":"leaf","version":"1.0.0"}',
+						],
+						["package/lib//index.js", "module.exports = 1;"],
+					]),
+					installed: [["lib/index.js", "module.exports = 1;"]],
+				},
+				{
+					// node-tar on Linux keeps a backslash as part of one filename;
+					// Windows reads it as a separator, so the row is POSIX-only.
+					case: "backslash in a name",
+					posix: true,
+					file: "leaf.tgz",
+					archive: tarball([
+						[
+							"package/package.json",
+							'{"name":"leaf","version":"1.0.0"}',
+						],
+						["package/docs\\..\\notes.txt", "notes"],
+					]),
+					installed: [["docs\\..\\notes.txt", "notes"]],
+				},
+			] as const
+		).filter((row) => !windows || !("posix" in row)),
+	)(
 		"compares a local archive as npm extracts it ($case)",
 		async ({ file, archive, installed }) => {
 			const root = await realpath(
@@ -8837,6 +9090,62 @@ describe("runtime dependency regressions", () => {
 			expect(trace.files).not.toContain(
 				join(local, "preview.mjs"),
 			);
+			await expect(
+				planLocalArchives(
+					[
+						{
+							name: "a",
+							version: "1.0.0",
+							location: "node_modules/a",
+							localDirectory: local,
+						},
+					],
+					trace,
+				),
+			).resolves.toBeDefined();
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not check a text-only template's import of a file the server loads", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-text-template-parent-"),
+			),
+		);
+		try {
+			const local = join(root, "node_modules/a");
+			await writeManifests(root, {
+				"node_modules/a": {
+					name: "a",
+					version: "1.0.0",
+					main: "index.cjs",
+					files: ["index.cjs", "template.mjs"],
+				},
+			});
+			await writeFile(
+				join(local, "index.cjs"),
+				"module.exports = require('fs').readFileSync(require('path').join(__dirname, 'template.mjs'), 'utf8');",
+			);
+			// Node never runs this import: the template is only read as text.
+			await writeFile(
+				join(local, "template.mjs"),
+				"import '../../server/shared.mjs';",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[
+					{
+						path: "index.mjs",
+						contents: "import './shared.mjs'; import 'a';",
+					},
+					{ path: "shared.mjs", contents: "export {};" },
+				],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.files).toContain(join(local, "template.mjs"));
 			await expect(
 				planLocalArchives(
 					[
@@ -11628,6 +11937,130 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
+	it("accepts an injected workspace child that its owner requests by workspace: range", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-pnpm-injected-")),
+		);
+		try {
+			// The layout of a real pnpm 10.33.2 install with injected workspace
+			// packages and dedupeInjectedDeps off: the injected carrier keeps
+			// leaf's workspace:* range, which pnpm records as file:packages/leaf.
+			const store = join(root, "node_modules/.pnpm");
+			const carrier = join(
+				store,
+				"carrier@file+packages+carrier/node_modules",
+			);
+			const leaf = join(
+				store,
+				"leaf@file+packages+leaf/node_modules",
+			);
+			const carrierManifest = {
+				name: "carrier",
+				version: "1.0.0",
+				main: "index.js",
+				dependencies: { leaf: "workspace:*" },
+				dependenciesMeta: { leaf: { injected: true } },
+			};
+			await writeManifests(root, {
+				"": { name: "root", private: true },
+				"packages/site": {
+					name: "site",
+					version: "1.0.0",
+					dependencies: { carrier: "workspace:*" },
+					dependenciesMeta: { carrier: { injected: true } },
+				},
+				"packages/carrier": carrierManifest,
+				"packages/leaf": {
+					name: "leaf",
+					version: "1.0.0",
+					main: "index.js",
+				},
+				[relative(root, join(carrier, "carrier"))]:
+					carrierManifest,
+				[relative(root, join(leaf, "leaf"))]: {
+					name: "leaf",
+					version: "1.0.0",
+					main: "index.js",
+				},
+			});
+			await symlink(
+				"../../leaf@file+packages+leaf/node_modules/leaf",
+				join(carrier, "leaf"),
+				"dir",
+			);
+			await mkdir(join(root, "packages/site/node_modules"));
+			await symlink(
+				"../../../node_modules/.pnpm/carrier@file+packages+carrier/node_modules/carrier",
+				join(root, "packages/site/node_modules/carrier"),
+				"dir",
+			);
+			await writeFile(
+				join(root, "pnpm-workspace.yaml"),
+				"packages:\n  - packages/*\ndedupeInjectedDeps: false\n",
+			);
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					injectedDeps: {
+						"packages/carrier": [
+							"node_modules/.pnpm/carrier@file+packages+carrier/node_modules/carrier",
+						],
+						"packages/leaf": [
+							"node_modules/.pnpm/leaf@file+packages+leaf/node_modules/leaf",
+						],
+					},
+					layoutVersion: 5,
+					nodeLinker: "isolated",
+					packageManager: "pnpm@10.33.2",
+					virtualStoreDir: ".pnpm",
+				}),
+			);
+			await writeFile(
+				join(store, "lock.yaml"),
+				[
+					"lockfileVersion: '9.0'",
+					"importers:",
+					"  .: {}",
+					"  packages/carrier:",
+					"    dependencies:",
+					"      leaf:",
+					"        specifier: workspace:*",
+					"        version: file:packages/leaf",
+					"  packages/leaf: {}",
+					"  packages/site:",
+					"    dependencies:",
+					"      carrier:",
+					"        specifier: workspace:*",
+					"        version: file:packages/carrier",
+					"packages:",
+					"  carrier@file:packages/carrier:",
+					"    resolution: {directory: packages/carrier, type: directory}",
+					"  leaf@file:packages/leaf:",
+					"    resolution: {directory: packages/leaf, type: directory}",
+					"snapshots:",
+					"  carrier@file:packages/carrier:",
+					"    dependencies:",
+					"      leaf: file:packages/leaf",
+					"  leaf@file:packages/leaf: {}",
+					"",
+				].join("\n"),
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/packages/site/`),
+				new Set(["carrier"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "leaf"),
+			).toMatchObject({
+				version: "1.0.0",
+				localDirectory: join(leaf, "leaf"),
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it.each([
 		{ rules: "pnpm", installed: "2.0.0" },
 		{ rules: "npm", installed: "1.0.0" },
@@ -11716,6 +12149,88 @@ describe("runtime dependency regressions", () => {
 			}
 		},
 	);
+
+	it('drops a peer that a pnpm "-" override removes', async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-pnpm-removed-peer-")),
+		);
+		try {
+			// pnpm 10.33.2 deletes carrier's leaf peer while reading its manifest,
+			// so the installation supplies no leaf.
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { carrier: "1.0.0" } },
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					peerDependencies: { leaf: "^1.0.0", other: "^1.0.0" },
+				},
+				"node_modules/other": {
+					name: "other",
+					version: "1.0.0",
+				},
+			});
+			await mkdir(join(root, "node_modules/.pnpm"));
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					virtualStoreDir: ".pnpm",
+					hoistedLocations: {
+						"carrier@1.0.0": ["node_modules/carrier"],
+						"other@1.0.0": ["node_modules/other"],
+					},
+				}),
+			);
+			await writeFile(
+				join(root, "node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					lockfileVersion: "9.0",
+					overrides: { "carrier>leaf": "-" },
+					importers: {
+						".": {
+							dependencies: {
+								carrier: {
+									specifier: "1.0.0",
+									version: "1.0.0",
+								},
+							},
+						},
+					},
+					packages: {
+						"carrier@1.0.0": {
+							resolution: { integrity: "sha512-carrier" },
+							peerDependencies: { other: "^1.0.0" },
+						},
+						"other@1.0.0": {
+							resolution: { integrity: "sha512-other" },
+						},
+					},
+					snapshots: {
+						"carrier@1.0.0(other@1.0.0)": {
+							dependencies: { other: "1.0.0" },
+						},
+						"other@1.0.0": {},
+					},
+				}),
+			);
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier"]),
+				registryStub(),
+			);
+			const carrier = graph.find(
+				({ name }) => name === "carrier",
+			);
+			expect(carrier?.peerDependencies).toEqual({
+				other: "1.0.0",
+			});
+			expect(
+				graph.find(({ name }) => name === "leaf"),
+			).toBeUndefined();
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 
 	it("places a hoisted package once when the carrier's archive omits its bundled copy", async () => {
 		const root = await realpath(
@@ -12588,6 +13103,23 @@ describe("runtime dependency regressions", () => {
 			code: "require(require('path').join(__dirname, '../b/index.cjs'));",
 			error: undefined,
 		},
+		{
+			load: "dirname own file",
+			code: "require(require('path').join(__dirname, 'helper.cjs'));",
+			error: undefined,
+		},
+		// nft reports a __dirname join and a literal absolute path alike; only
+		// the literal keeps naming the build machine's folder once relocated.
+		{
+			load: "absolute sibling",
+			code: "require('ROOT/node_modules/b/index.cjs');",
+			error: /absolute build path/,
+		},
+		{
+			load: "absolute own file",
+			code: "require('ROOT/node_modules/local/helper.cjs');",
+			error: /absolute build path/,
+		},
 	] as const)(
 		"checks every way a local archive loads a sibling: $load",
 		async ({ load, code, error }) => {
@@ -12609,7 +13141,14 @@ describe("runtime dependency regressions", () => {
 						main: "index.cjs",
 					},
 				});
-				await writeFile(join(localDirectory, "index.cjs"), code);
+				await writeFile(
+					join(localDirectory, "index.cjs"),
+					code.replaceAll("ROOT", root),
+				);
+				await writeFile(
+					join(localDirectory, "helper.cjs"),
+					"module.exports = 1;",
+				);
 				await writeFile(
 					join(owner, "index.cjs"),
 					"module.exports = 1;",
@@ -14231,56 +14770,74 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
-	it("moves past an imports-map package whose exports Node rejects", async () => {
-		const root = await realpath(
-			await mkdtemp(
-				join(tmpdir(), "yandex-imports-array-packages-"),
-			),
-		);
-		try {
-			await writeManifests(root, {
-				// Node 22.12 throws ERR_INVALID_PACKAGE_TARGET for bad-driver and
-				// loads good-driver, the array's next entry.
-				"node_modules/bad-driver": {
-					name: "bad-driver",
-					version: "1.0.0",
-					exports: "unused",
-				},
-				"node_modules/good-driver": {
-					name: "good-driver",
-					version: "1.0.0",
-					main: "index.js",
-				},
-			});
-			await writeFile(
-				join(root, "node_modules/good-driver/index.js"),
-				"module.exports = 1;",
+	// Node 22.12 (probe) throws ERR_INVALID_PACKAGE_TARGET for an invalid
+	// target and loads good-driver, the array's next entry; a null target
+	// blocks with ERR_PACKAGE_PATH_NOT_EXPORTED, which it does not skip.
+	it.each([
+		{ exports: "unused", moves: true },
+		{ exports: "../missing.mjs", moves: true },
+		{ exports: "./../x.mjs", moves: true },
+		{ exports: [null, "../a.mjs"], moves: true },
+		{ exports: ["../a.mjs", null], moves: false },
+		{ exports: { ".": null }, moves: false },
+	])(
+		"moves past an imports-map package only for an invalid exports target ($exports)",
+		async ({ exports, moves }) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-imports-array-packages-"),
+				),
 			);
-			const output = join(root, "server");
-			await mkdir(output);
-			const trace = await traceRuntimeDependencies(
-				[
-					{
-						path: "package.json",
-						contents: JSON.stringify({
-							name: "app",
-							imports: {
-								"#driver": ["bad-driver", "good-driver"],
-							},
-						}),
+			try {
+				await writeManifests(root, {
+					"node_modules/bad-driver": {
+						name: "bad-driver",
+						version: "1.0.0",
+						exports,
 					},
-					{ path: "index.mjs", contents: "import '#driver';" },
-				],
-				pathToFileURL(`${output}/`),
-			);
-			expect(trace.files).toContain(
-				join(root, "node_modules/good-driver/index.js"),
-			);
-			expect(trace.packages).toEqual(new Set(["good-driver"]));
-		} finally {
-			await rm(root, { recursive: true, force: true });
-		}
-	});
+					"node_modules/good-driver": {
+						name: "good-driver",
+						version: "1.0.0",
+						main: "index.js",
+					},
+				});
+				await writeFile(
+					join(root, "node_modules/good-driver/index.js"),
+					"module.exports = 1;",
+				);
+				const output = join(root, "server");
+				await mkdir(output);
+				const trace = await traceRuntimeDependencies(
+					[
+						{
+							path: "package.json",
+							contents: JSON.stringify({
+								name: "app",
+								imports: {
+									"#driver": ["bad-driver", "good-driver"],
+								},
+							}),
+						},
+						{ path: "index.mjs", contents: "import '#driver';" },
+					],
+					pathToFileURL(`${output}/`),
+				);
+				if (moves) {
+					expect(trace.files).toContain(
+						join(root, "node_modules/good-driver/index.js"),
+					);
+					expect(trace.packages).toEqual(
+						new Set(["good-driver"]),
+					);
+				} else
+					expect(trace.files).not.toContain(
+						join(root, "node_modules/good-driver/index.js"),
+					);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("moves past an imports-map self-reference whose exports Node rejects", async () => {
 		const root = await realpath(

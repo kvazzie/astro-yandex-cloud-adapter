@@ -114,11 +114,13 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 				const [key, ...value] = line
 					.slice(`${length} `.length)
 					.split("=");
+				// node-tar 6.2.1 stores `value || null`, so an empty path or a
+				// zero size clears the record and the header's own field applies.
 				if (key === "path" && !global)
-					nextPath = value.join("=");
+					nextPath = value.join("=") || undefined;
 				if (key === "size") {
 					const parsed = /^[0-9]+$/.test(value.join("="))
-						? Number(value.join("="))
+						? Number(value.join("=")) || undefined
 						: NaN;
 					if (global) globalSize = parsed;
 					else nextSize = parsed;
@@ -126,8 +128,8 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 			}
 			continue;
 		}
-		if (type === 76) {
-			// GNU long name
+		if (type === 76 || type === 78) {
+			// GNU long name, in its current (L) or old (N) form
 			nextPath = readString(contents);
 			continue;
 		}
@@ -585,6 +587,10 @@ async function verifyTracedFilesArePacked(
 		);
 		return owners.filter(({ root }) => root.length === longest);
 	};
+	const fixedPathLoad = (file: string) =>
+		new Error(
+			`The local runtime package at ${directory} loads ${file} by its absolute build path, which the deployed artifact does not have. Load it relative to the module, such as with __dirname or import.meta.url.`,
+		);
 	for (const file of files) {
 		const owners = await ownersOf(file);
 		if (inside(file) && owners.length === 0) {
@@ -593,6 +599,16 @@ async function verifyTracedFilesArePacked(
 				throw new Error(
 					`The npm archive of the local runtime package at ${directory} omits ${archivedPath}. Include this file in the package.`,
 				);
+			const real = await canonical(file);
+			for (const parent of parents.get(file) ?? [])
+				if (
+					inside(parent) &&
+					(
+						requests.get(real)?.get(await canonical(parent)) ??
+						[]
+					).some((request) => "path" in request && request.fixed)
+				)
+					throw fixedPathLoad(file);
 			continue;
 		}
 		// Only this package's own files load through its archive, including a
@@ -683,6 +699,9 @@ async function verifyTracedFilesArePacked(
 					continue;
 				}
 				const requested = request.path;
+				// The artifact relocates the package, so a load that names the
+				// build machine's path cannot reach the file after deployment.
+				if (request.fixed) throw fixedPathLoad(file);
 				const deliverers = await ownersOf(requested);
 				if (inside(requested)) {
 					// This package's archive delivers the file at the requested
