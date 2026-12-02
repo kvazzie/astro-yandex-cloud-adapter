@@ -1,4 +1,15 @@
-import { readFile, realpath, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import {
+	type FileHandle,
+	lstat,
+	open,
+	readdir,
+	readFile,
+	readlink,
+	realpath,
+	stat,
+} from "node:fs/promises";
+import { constants, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import {
 	basename,
@@ -6,6 +17,7 @@ import {
 	join,
 	relative,
 	isAbsolute,
+	resolve,
 } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -20,6 +32,7 @@ import {
 	isRegistryAlias,
 	normalizeBundleDependencies,
 	parseRegistryRequirement,
+	satisfiesRequirement,
 } from "./Registry.ts";
 
 export interface InstalledSource {
@@ -189,9 +202,19 @@ export async function readInstalledBindingPath(
 export async function readInstallationManagers(
 	appManifestPath: string,
 ): Promise<
-	(installedLocation: string) => "npm" | "pnpm" | undefined
+	(installedLocation: string) =>
+		| {
+				directory: string;
+				directories: readonly string[];
+				manager: "npm" | "pnpm";
+		  }
+		| undefined
 > {
 	const inherited = new Map<string, "npm" | "pnpm">();
+	// A pnpm virtual store outside node_modules, such as the global virtual
+	// store, holds the slots of the node_modules folders that link to it,
+	// nearest first; each keeps its own lockfile.
+	const stores = new Map<string, string[]>();
 	for (const modules of createRequire(
 		appManifestPath,
 	).resolve.paths("package.json") ?? []) {
@@ -203,6 +226,24 @@ export async function readInstallationManagers(
 				if (!(await stat(join(modules, marker))).isFile())
 					continue;
 				inherited.set(modules, manager);
+				if (manager === "pnpm") {
+					// Unreadable metadata names no store; it still marks pnpm.
+					const { virtualStoreDir } = ((await readModulesYaml(
+						modules,
+					)) ?? {}) as { virtualStoreDir?: unknown };
+					const configured =
+						typeof virtualStoreDir === "string"
+							? resolve(modules, virtualStoreDir)
+							: undefined;
+					const store =
+						configured &&
+						(await realpath(configured).catch(() => configured));
+					if (store)
+						stores.set(store, [
+							...(stores.get(store) ?? []),
+							modules,
+						]);
+				}
 				break;
 			} catch (cause) {
 				if (
@@ -214,20 +255,1006 @@ export async function readInstallationManagers(
 			}
 		}
 	}
-	return (installedLocation) => {
-		for (const [modules, manager] of inherited) {
-			const path = relative(modules, installedLocation);
-			if (
-				path &&
-				path !== ".." &&
-				!path.startsWith("../") &&
-				!path.startsWith("..\\") &&
-				!isAbsolute(path)
-			)
-				return manager;
-		}
-		return undefined;
+	const contains = (directory: string, location: string) => {
+		const path = relative(directory, location);
+		return (
+			path !== "" &&
+			path !== ".." &&
+			!path.startsWith("../") &&
+			!path.startsWith("..\\") &&
+			!isAbsolute(path)
+		);
 	};
+	// The most specific folder decides: a pnpm store inside an npm
+	// node_modules holds pnpm's slots.
+	return (installedLocation) => {
+		let match:
+			| {
+					base: string;
+					directories: readonly string[];
+					manager: "npm" | "pnpm";
+			  }
+			| undefined;
+		const consider = (
+			base: string,
+			directories: readonly string[],
+			manager: "npm" | "pnpm",
+		) => {
+			if (
+				contains(base, installedLocation) &&
+				(match === undefined || base.length > match.base.length)
+			)
+				match = { base, directories, manager };
+		};
+		for (const [modules, manager] of inherited)
+			consider(modules, [modules], manager);
+		for (const [store, modules] of stores)
+			consider(store, modules, "pnpm");
+		return (
+			match && {
+				directory: match.directories[0]!,
+				directories: match.directories,
+				manager: match.manager,
+			}
+		);
+	};
+}
+
+/**
+ * Reads npm's hidden lockfile entry for an installed package. npm writes it on
+ * every install, including with --no-package-lock, to record its actual tree.
+ */
+/** The package name of a node_modules slot: its last segment, with any scope. */
+function slotName(location: string): string {
+	const parts = location.split("/");
+	const name = parts.at(-1) ?? "";
+	const scope = parts.at(-2);
+	return scope?.startsWith("@") ? `${scope}/${name}` : name;
+}
+
+/**
+ * npm 10.9's assertNoNewer for its hidden lockfile: every package folder
+ * under node_modules, followed through links, must have a row and be no newer
+ * than the lockfile, and every row must name a folder that exists.
+ */
+async function assertNoNewer(
+	root: string,
+	packages: Record<string, unknown>,
+	lockTime: number,
+): Promise<void> {
+	const seen = new Set<string>();
+	const key = (path: string) =>
+		relative(root, path).replaceAll("\\", "/");
+	const visit = async (directory: string): Promise<void> => {
+		const base = basename(directory);
+		const isModules =
+			directory !== root && base === "node_modules";
+		const isScope = directory !== root && base.startsWith("@");
+		const parent =
+			directory === root || isModules || isScope
+				? directory
+				: join(directory, "node_modules");
+		seen.add(key(directory));
+		let entries: {
+			name: string;
+			directory: boolean;
+			link: boolean;
+		}[];
+		if (directory === root)
+			entries = [
+				{ name: "node_modules", directory: true, link: false },
+			];
+		else {
+			if ((await stat(directory)).mtime.getTime() > lockTime)
+				throw new Error(`out of date: ${key(directory)}`);
+			if (!isScope && !isModules && !packages[key(directory)])
+				throw new Error(
+					`missing from lockfile: ${key(directory)}`,
+				);
+			entries = (
+				await readdir(parent, { withFileTypes: true }).catch(
+					() => [],
+				)
+			).map((entry) => ({
+				name: entry.name,
+				directory: entry.isDirectory(),
+				link: entry.isSymbolicLink(),
+			}));
+		}
+		await Promise.all(
+			entries.map(async (entry) => {
+				const child = join(parent, entry.name);
+				if (entry.directory && !entry.name.startsWith("."))
+					await visit(child);
+				else if (entry.link) {
+					const target = resolve(parent, await readlink(child));
+					const linked = await stat(target).catch(
+						() => undefined,
+					);
+					seen.add(key(child));
+					if (linked?.isDirectory() && !seen.has(key(target)))
+						await visit(target);
+				}
+			}),
+		);
+	};
+	await visit(root);
+	for (const location of Object.keys(packages))
+		if (!seen.has(location))
+			throw new Error(`missing from node_modules: ${location}`);
+}
+
+export function createNpmOriginReader() {
+	type Entries = Record<
+		string,
+		{
+			name?: string;
+			version?: string;
+			resolved?: string;
+			[field: string]: unknown;
+		}
+	>;
+	const locks = new Map<
+		string,
+		Promise<{ entries: Entries; time: number } | undefined>
+	>();
+	const read = async (directory: string) => {
+		const path = join(
+			directory,
+			"node_modules",
+			".package-lock.json",
+		);
+		let handle: FileHandle | undefined;
+		try {
+			// Rows and timestamp come from one unchanged file, as npm judges
+			// whether the recorded tree is current by that timestamp.
+			// A non-blocking handle keeps a pipe at the path from waiting for
+			// a writer; npm writes a regular file there.
+			handle = await open(
+				path,
+				constants.O_RDONLY | (constants.O_NONBLOCK ?? 0),
+			);
+			const before = await handle.stat();
+			if (!before.isFile()) return undefined;
+			const text = await handle.readFile("utf8");
+			const after = await handle.stat();
+			// npm writes the file anew; the path must still name the file read.
+			const current = await stat(path);
+			if (
+				before.mtimeMs !== after.mtimeMs ||
+				before.size !== after.size ||
+				current.ino !== after.ino ||
+				current.dev !== after.dev
+			)
+				return undefined;
+			const lock = JSON.parse(stripJsonBom(text)) as {
+				packages?: Entries;
+			} | null;
+			if (!lock?.packages) return undefined;
+			// npm allows 10 ms of jitter when comparing package folders to it.
+			const time = after.mtime.getTime() + 10;
+			// npm discards the whole hidden lockfile unless it still describes
+			// every installed package folder.
+			await assertNoNewer(directory, lock.packages, time);
+			return { entries: lock.packages, time };
+		} catch {
+			// npm reads the actual tree when its hidden lockfile is unavailable.
+			return undefined;
+		} finally {
+			await handle?.close();
+		}
+	};
+	return async (
+		location: string,
+		manifest: { name?: string; version?: string },
+	): Promise<
+		| {
+				resolved: string;
+				directory: string;
+				/** npm's full row for the installed package. */
+				entry: Record<string, unknown>;
+		  }
+		| undefined
+	> => {
+		let directory = dirname(location);
+		while (true) {
+			let lock = locks.get(directory);
+			if (!lock) {
+				lock = read(directory);
+				locks.set(directory, lock);
+			}
+			const key = relative(directory, location).replaceAll(
+				"\\",
+				"/",
+			);
+			const loaded = await lock;
+			const entry = loaded?.entries[key];
+			if (entry) {
+				// Like npm, ignore a row for a folder changed after the lockfile,
+				// and one that names a different package or version.
+				// npm records a link without its version; the target folder's
+				// own row names the package and version.
+				const target =
+					entry.link === true &&
+					typeof entry.resolved === "string"
+						? loaded.entries[entry.resolved]
+						: undefined;
+				const identity = target ?? entry;
+				// A regular row does not describe a slot that is now a link.
+				if (
+					!target &&
+					entry.link !== true &&
+					(await lstat(location).then(
+						(info) => info.isSymbolicLink(),
+						() => false,
+					))
+				)
+					return undefined;
+				// A link row describes the folder it records; a slot relinked to
+				// another folder since then is not that row's.
+				if (
+					target &&
+					(await realpath(location).catch(() => location)) !==
+						(await realpath(
+							resolve(directory, entry.resolved as string),
+						).catch(() => undefined))
+				)
+					return undefined;
+				const recordedName =
+					identity.name ??
+					slotName(target ? (entry.resolved as string) : key);
+				const changed = await stat(location).then(
+					({ mtimeMs }) => mtimeMs > loaded.time,
+					() => true,
+				);
+				// npm omits a registry row's resolved URL, but keeps its
+				// integrity, with omit-lockfile-registry-resolved; "" names that
+				// registry origin. A row with neither, such as an extraneous
+				// folder's, names no origin.
+				const resolved =
+					typeof entry.resolved === "string"
+						? entry.resolved
+						: entry.resolved === undefined &&
+							  typeof entry.integrity === "string" &&
+							  entry.extraneous !== true
+							? ""
+							: undefined;
+				return !changed &&
+					recordedName === manifest.name &&
+					identity.version === manifest.version &&
+					resolved !== undefined
+					? { resolved, directory, entry }
+					: undefined;
+			}
+			const parent = dirname(directory);
+			if (parent === directory) return undefined;
+			directory = parent;
+		}
+	};
+}
+
+/**
+ * pnpm's .modules.yaml metadata. A file pnpm did not finish writing, or one
+ * edited by hand, describes nothing, as when it is absent.
+ */
+async function readModulesYaml(
+	modules: string,
+): Promise<unknown> {
+	let text: string | false;
+	try {
+		text = await readRegularFile(join(modules, ".modules.yaml"));
+	} catch {
+		// An unreadable marker still names pnpm, without its metadata.
+		return undefined;
+	}
+	if (text === false) return undefined;
+	try {
+		return parseYaml(text);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Reads a package manager's metadata file through one non-blocking handle:
+ * false for a path that is no regular file, such as a pipe with no writer.
+ */
+async function readRegularFile(
+	path: string,
+): Promise<string | false> {
+	const read = await readRegularFileWithTime(path);
+	return read === false ? false : read.text;
+}
+
+/**
+ * Reads a regular file and the modification time of those same contents
+ * through one handle, so a replacement in between cannot pair them wrongly.
+ */
+async function readRegularFileWithTime(
+	path: string,
+): Promise<{ text: string; mtimeMs: number } | false> {
+	const handle = await open(
+		path,
+		constants.O_RDONLY | (constants.O_NONBLOCK ?? 0),
+	);
+	try {
+		const before = await handle.stat();
+		if (!before.isFile()) return false;
+		const text = await handle.readFile("utf8");
+		return { text, mtimeMs: before.mtimeMs };
+	} finally {
+		await handle.close();
+	}
+}
+
+/** pnpm's hoisted folders per lockfile key, skipping malformed entries. */
+function hoistedLocations(value: unknown): [string, string][] {
+	if (
+		!value ||
+		typeof value !== "object" ||
+		Array.isArray(value)
+	)
+		return [];
+	return Object.entries(value).flatMap(([key, locations]) =>
+		Array.isArray(locations)
+			? locations
+					.filter(
+						(location): location is string =>
+							typeof location === "string",
+					)
+					.map((location) => [key, location] as [string, string])
+			: [],
+	);
+}
+
+/** Maps pnpm's hoisted folders to the lockfile keys installed in them. */
+export async function readPnpmHoistedLocators(
+	modules: string,
+): Promise<ReadonlyMap<string, string>> {
+	const metadata = (await readModulesYaml(modules)) as {
+		hoistedLocations?: Record<string, string[]>;
+	} | null;
+	return new Map(
+		hoistedLocations(metadata?.hoistedLocations).map(
+			([key, location]) =>
+				[resolve(dirname(modules), location), key] as const,
+		),
+	);
+}
+
+/** pnpm 10's virtual store directory name for a lockfile key (dependency-path). */
+function pnpmStoreName(key: string, maxLength: number): string {
+	let path = key;
+	if (!path.startsWith("file:")) {
+		if (path.startsWith("/")) path = path.slice(1);
+		const at = path.indexOf("@", 1);
+		if (at !== -1)
+			path = `${path.slice(0, at)}@${path.slice(at + 1)}`;
+	} else path = path.replace(":", "+");
+	let name = path.replace(/[\\/:*?"<>|#]/g, "+");
+	if (name.includes("("))
+		name = name.replace(/\)$/, "").replace(/\)\(|\(|\)/g, "_");
+	// pnpm uses substring, which clamps a negative prefix length to zero.
+	return name.length > maxLength ||
+		(name !== name.toLowerCase() && !name.startsWith("file+"))
+		? `${name.substring(0, maxLength - 33)}_${createHash("sha256").update(name).digest("hex").slice(0, 32)}`
+		: name;
+}
+
+/**
+ * Whether pnpm patched the package a lockfile key names: a patch_hash group
+ * of its own, not one inside a peer's suffix.
+ */
+export function pnpmPatched(key: string): boolean {
+	let depth = 0;
+	let start = -1;
+	for (let index = 0; index < key.length; index++) {
+		if (key[index] === "(") {
+			if (depth === 0) start = index + 1;
+			depth++;
+		} else if (key[index] === ")") {
+			depth--;
+			if (depth === 0 && key.startsWith("patch_hash=", start))
+				return true;
+		}
+	}
+	return false;
+}
+
+/** Removes a lockfile key's peer suffix, as pnpm's dependency-path does. */
+export function withoutPeers(key: string): string {
+	let depth = 0;
+	for (let index = key.length - 1; index >= 0; index--) {
+		if (key[index] === ")") depth++;
+		else if (key[index] === "(") {
+			depth--;
+			if (depth === 0 && key[index - 1] !== ")")
+				return key.slice(0, index);
+		} else if (depth === 0) break;
+	}
+	return key;
+}
+
+/** Reads the installed pnpm tree's ownership evidence for optional local edges. */
+export async function readPnpmLocalBindings(modules: string) {
+	const metadata = (await readModulesYaml(modules)) as {
+		nodeLinker?: string;
+		virtualStoreDir?: string;
+		virtualStoreDirMaxLength?: number | string;
+		hoistedLocations?: Record<string, string[]>;
+	} | null;
+	// Installed folders are real paths; so is a store reached through a link.
+	const configuredStore = resolve(
+		modules,
+		typeof metadata?.virtualStoreDir === "string"
+			? metadata.virtualStoreDir
+			: ".pnpm",
+	);
+	const virtualStore = await realpath(configuredStore).catch(
+		() => configuredStore,
+	);
+	// Lockfile references are relative to the directory holding node_modules.
+	const lockRoot = dirname(modules);
+	type PnpmLock = {
+		packages?: Record<
+			string,
+			{
+				version?: string;
+				resolution?: {
+					directory?: string;
+					tarball?: string;
+					gitHosted?: boolean;
+					type?: string;
+					repo?: string;
+					commit?: string;
+					path?: string;
+				};
+			}
+		>;
+		importers?: Record<string, Edges>;
+		snapshots?: Record<string, Edges>;
+	} | null;
+	type Edges = {
+		dependencies?: Record<string, string | { version?: string }>;
+		devDependencies?: Record<
+			string,
+			string | { version?: string }
+		>;
+		optionalDependencies?: Record<
+			string,
+			string | { version?: string }
+		>;
+	};
+	// A lockfile with the time of the contents read; null contents describe
+	// nothing, and undefined means there is no lockfile.
+	const readLock = async (
+		path: string,
+	): Promise<
+		{ lock: PnpmLock | null; mtimeMs: number } | undefined
+	> => {
+		try {
+			const read = await readRegularFileWithTime(path);
+			// A pipe or device where pnpm writes its lockfile describes nothing.
+			if (read === false)
+				return { lock: null, mtimeMs: -Infinity };
+			// A lockfile pnpm did not finish writing describes nothing.
+			try {
+				return {
+					lock: parseYaml(read.text) as PnpmLock,
+					mtimeMs: read.mtimeMs,
+				};
+			} catch {
+				return { lock: null, mtimeMs: read.mtimeMs };
+			}
+		} catch (cause) {
+			// A file where pnpm keeps its folder leaves no lockfile either, and
+			// one the build cannot read is no evidence: an edge that needs it
+			// gets no binding, while registry pins proceed.
+			if (
+				!["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes(
+					(cause as NodeJS.ErrnoException).code ?? "",
+				)
+			)
+				throw cause;
+			return undefined;
+		}
+	};
+	// pnpm 10.34.9 keeps the project's current lockfile in node_modules/.pnpm
+	// beside any other virtual store; older versions kept it in the store.
+	// When both exist, the one pnpm wrote last describes the current install;
+	// the other is left from a different version's layout.
+	const storePath = join(virtualStore, "lock.yaml");
+	const projectPath = join(modules, ".pnpm", "lock.yaml");
+	const storeLock = await readLock(storePath);
+	const projectLock =
+		projectPath === storePath
+			? undefined
+			: await readLock(projectPath);
+	// The newer record decides, even when pnpm did not finish writing it: an
+	// older lockfile is no evidence for the current install.
+	const current =
+		storeLock !== undefined &&
+		projectLock !== undefined &&
+		projectLock.mtimeMs < storeLock.mtimeMs
+			? storeLock
+			: (projectLock ?? storeLock);
+	const lock = current?.lock ?? null;
+	// The global virtual store, <storeDir>/links, names each store folder by
+	// a graph hash and keeps no lockfile. The hoisted linker never uses it.
+	const storeDir = (metadata as { storeDir?: unknown } | null)
+		?.storeDir;
+	const outside = relative(modules, virtualStore);
+	const global =
+		metadata?.nodeLinker !== "hoisted" &&
+		(typeof storeDir === "string"
+			? virtualStore ===
+				(await realpath(join(storeDir, "links")).catch(() =>
+					join(storeDir, "links"),
+				))
+			: storeLock === undefined &&
+				(/^\.\.(?:[\\/]|$)/.test(outside) ||
+					isAbsolute(outside)));
+	const snapshots = (lock?.snapshots ?? {}) as Record<
+		string,
+		{
+			dependencies?: Record<string, string>;
+			optionalDependencies?: Record<string, string>;
+		}
+	>;
+	const storeModules = (directory: string) => {
+		const parent = dirname(directory);
+		return basename(parent).startsWith("@")
+			? dirname(parent)
+			: parent;
+	};
+	let locator: (
+		directory: string,
+		location: string,
+	) => string | undefined;
+	if (global) {
+		// Follow the installed links from each importer through the locked
+		// graph: each store folder is the one its locked reference links to.
+		const entries = new Map<string, string>();
+		const keyOf = (name: string, reference: string) =>
+			lock?.snapshots?.[`${name}@${reference}`]
+				? `${name}@${reference}`
+				: lock?.snapshots?.[reference]
+					? reference
+					: undefined;
+		const pending: [Edges | undefined, string][] =
+			Object.entries(lock?.importers ?? {}).map(
+				([path, edges]) => [
+					edges,
+					resolve(lockRoot, path, "node_modules"),
+				],
+			);
+		while (pending.length) {
+			const [edges, from] = pending.pop()!;
+			for (const group of [
+				edges?.dependencies,
+				edges?.devDependencies,
+				edges?.optionalDependencies,
+			])
+				for (const [name, value] of Object.entries(
+					group ?? {},
+				)) {
+					// An empty value parses as null and records no edge.
+					const reference =
+						typeof value === "string"
+							? value
+							: typeof value?.version === "string"
+								? value.version
+								: undefined;
+					const key = reference && keyOf(name, reference);
+					if (!key) continue;
+					const real = await realpath(join(from, name)).catch(
+						() => undefined,
+					);
+					if (real === undefined) continue;
+					// A link restored to another package's or version's folder is
+					// not the locked key's.
+					const locked = withoutPeers(key);
+					const lockedVersion = locked.slice(
+						locked.indexOf("@", 1) + 1,
+					);
+					if (semver.valid(lockedVersion)) {
+						// A manifest that is no regular file, such as a pipe, names no
+						// package; reading it must not wait on a writer.
+						const installed = await readRegularFile(
+							join(real, "package.json"),
+						)
+							.then((text) =>
+								text === false
+									? undefined
+									: (JSON.parse(stripJsonBom(text)) as {
+											name?: unknown;
+											version?: unknown;
+										}),
+							)
+							.catch(() => undefined);
+						if (
+							installed?.name !==
+								locked.slice(0, locked.indexOf("@", 1)) ||
+							installed.version !== lockedVersion
+						)
+							continue;
+					}
+					const entry = dirname(storeModules(real));
+					if (entries.has(entry)) continue;
+					entries.set(entry, key);
+					pending.push([
+						lock?.snapshots?.[key],
+						storeModules(real),
+					]);
+				}
+		}
+		locator = (directory) =>
+			entries.get(dirname(storeModules(directory)));
+	} else if (
+		metadata?.nodeLinker === "hoisted" &&
+		metadata.hoistedLocations
+	) {
+		const locators = new Map(
+			hoistedLocations(metadata.hoistedLocations).map(
+				([key, location]) =>
+					[resolve(lockRoot, location), key] as const,
+			),
+		);
+		locator = (_directory, location) => locators.get(location);
+	} else {
+		// Long or mixed-case keys are shortened with a hash, so map each
+		// locked key to its directory instead of parsing directory names.
+		// Configured values can be recorded as strings.
+		const maxLength =
+			Number(metadata?.virtualStoreDirMaxLength) || 120;
+		const keys = new Map(
+			Object.keys(snapshots).map(
+				(key) => [pnpmStoreName(key, maxLength), key] as const,
+			),
+		);
+		locator = (directory) => {
+			const entry = dirname(storeModules(directory));
+			return dirname(entry) === virtualStore
+				? keys.get(basename(entry))
+				: undefined;
+		};
+	}
+	// A directory package's source folder, relative to the lockfile. Package
+	// metadata is keyed without the snapshot's peer suffix.
+	const packageDirectory = (key: string): string | undefined => {
+		const name = withoutPeers(key);
+		const resolution = lock?.packages?.[name]?.resolution;
+		// A readable lockfile can hold a value pnpm never writes here.
+		if (typeof resolution?.directory === "string")
+			return resolution.directory;
+		// A file: archive is a tarball, not a folder of its own.
+		const path = /@file:(.+)$/.exec(name)?.[1];
+		return resolution?.tarball !== undefined ||
+			(path !== undefined &&
+				/\.(?:tgz|tar|tar\.gz)$/i.test(path))
+			? undefined
+			: path;
+	};
+	/**
+	 * The Git source pnpm recorded for an installed folder, as a resolved
+	 * specifier: a commit of a Git repository, or a GitHub codeload tarball,
+	 * as pnpm 10.34.9 records a hosted dependency. pnpm treats a codeload URL
+	 * as Git whether or not an older lockfile flags it gitHosted.
+	 */
+	const gitOrigin = (
+		directory: string,
+		location: string,
+		manifest?: { name?: unknown; version?: unknown },
+	): string | undefined => {
+		const key = locator(directory, location);
+		// Metadata left from an earlier install names another package or
+		// version.
+		if (key !== undefined && manifest !== undefined) {
+			const name = withoutPeers(key);
+			if (
+				(versionOf(key) !== undefined &&
+					versionOf(key) !== manifest.version) ||
+				(manifest.name !== undefined &&
+					manifest.name !== name.slice(0, name.indexOf("@", 1)))
+			)
+				return undefined;
+		}
+		const resolution =
+			key === undefined
+				? undefined
+				: lock?.packages?.[withoutPeers(key)]?.resolution;
+		// pnpm installs a repository subdirectory, which npm-package-arg names
+		// with ::path:.
+		const subdirectory =
+			typeof resolution?.path === "string"
+				? `::path:${resolution.path}`
+				: "";
+		if (
+			// A readable lockfile can hold values pnpm never writes here.
+			resolution?.type === "git" &&
+			typeof resolution.repo === "string" &&
+			resolution.repo !== "" &&
+			typeof resolution.commit === "string" &&
+			resolution.commit !== ""
+		)
+			// npm reads git:// as written and other transports with git+.
+			return resolution.repo.startsWith("git://")
+				? `${resolution.repo}#${resolution.commit}${subdirectory}`
+				: `git+${resolution.repo.replace(/^git\+/, "")}#${resolution.commit}${subdirectory}`;
+		const hosted =
+			typeof resolution?.tarball === "string"
+				? /^https:\/\/codeload\.github\.com\/([^/]+)\/([^/]+)\/tar\.gz\/([0-9a-f]{40})$/i.exec(
+						resolution.tarball,
+					)
+				: null;
+		// GitHub serves a Gist's tarball under codeload.github.com/gist.
+		return hosted
+			? hosted[1]!.toLowerCase() === "gist"
+				? `gist:${hosted[2]}#${hosted[3]}${subdirectory}`
+				: `github:${hosted[1]}/${hosted[2]}#${hosted[3]}${subdirectory}`
+			: undefined;
+	};
+	/**
+	 * The remote tarball URL pnpm recorded for an installed folder, while the
+	 * record still names the folder's package and version.
+	 */
+	const remoteOrigin = (
+		directory: string,
+		location: string,
+		manifest: { name?: unknown; version?: unknown },
+	): string | undefined => {
+		const key = locator(directory, location);
+		if (key === undefined) return undefined;
+		const name = withoutPeers(key);
+		const at = name.indexOf("@", 1);
+		const reference = name.slice(at + 1);
+		if (
+			!/^https?:/.test(reference) ||
+			(versionOf(key) !== undefined &&
+				versionOf(key) !== manifest.version) ||
+			(manifest.name !== undefined &&
+				manifest.name !== name.slice(0, at))
+		)
+			return undefined;
+		const recordedTarball =
+			lock?.packages?.[name]?.resolution?.tarball;
+		const tarball =
+			typeof recordedTarball === "string"
+				? recordedTarball
+				: undefined;
+		// A GitHub codeload tarball of a commit is pnpm's record of a Git
+		// dependency; another codeload URL, such as a tag's, is a plain tarball.
+		if (
+			lock?.packages?.[name]?.resolution?.gitHosted === true ||
+			gitOrigin(directory, location, manifest) !== undefined
+		)
+			return undefined;
+		return tarball ?? reference;
+	};
+	/**
+	 * The folder pnpm resolves an owner's relative requests from: a directory
+	 * package's own folder, else the lockfile's, as pnpm 10.34.9 does for a
+	 * tarball or registry owner.
+	 */
+	const ownerBase = (ownerKey: string) => {
+		const ownerDirectory = packageDirectory(ownerKey);
+		return ownerDirectory === undefined
+			? lockRoot
+			: resolve(lockRoot, ownerDirectory);
+	};
+	const binding = (
+		owner: string,
+		slot: string,
+		child: InstalledSource,
+		fileRequest: (ownerSource: string) => string | undefined,
+		requestedUrl?: string,
+		ownerManifest?: { name?: unknown; version?: unknown },
+	): boolean | undefined => {
+		const ownerKey = locator(owner, owner);
+		// Without the owner's lockfile key, pnpm's metadata says nothing here.
+		if (!ownerKey) return undefined;
+		// A missing or truncated lockfile can leave the owner's key without a
+		// snapshot: pnpm's record then says nothing about the edge.
+		if (!snapshots[ownerKey]) return undefined;
+		// A snapshot left from an earlier install of another owner package or
+		// version says nothing about the edges the installed owner declares;
+		// the caller supplies the identity it read for the owner.
+		const ownerName = withoutPeers(ownerKey);
+		const ownerVersion = versionOf(ownerKey);
+		if (
+			ownerManifest &&
+			((ownerVersion !== undefined &&
+				ownerVersion !== ownerManifest.version) ||
+				(ownerManifest.name !== undefined &&
+					ownerManifest.name !==
+						ownerName.slice(0, ownerName.indexOf("@", 1))))
+		)
+			return undefined;
+		const childKey = locator(child.directory, child.location);
+		const reference =
+			snapshots[ownerKey]?.optionalDependencies?.[slot] ??
+			snapshots[ownerKey]?.dependencies?.[slot];
+		// A readable lockfile can still hold a value pnpm never writes here.
+		if (typeof reference !== "string" || !reference)
+			return false;
+		// A link: reference has no lockfile key; pnpm links its folder, relative
+		// to the lockfile, in the owner's private slot.
+		if (reference.startsWith("link:")) {
+			const target = resolve(
+				lockRoot,
+				reference.slice("link:".length),
+			);
+			// pnpm may record the link through another link; Node loads its
+			// real folder.
+			const realTarget = (() => {
+				try {
+					return realpathSync(target);
+				} catch {
+					return target;
+				}
+			})();
+			if (
+				child.directory !== realTarget ||
+				(metadata?.nodeLinker !== "hoisted" &&
+					child.location !== join(storeModules(owner), slot))
+			)
+				return false;
+			// The manifest may name the same folder through another link.
+			const requested = fileRequest(ownerBase(ownerKey));
+			if (requested === undefined) return false;
+			try {
+				return realpathSync(requested) === realTarget;
+			} catch {
+				return requested === target;
+			}
+		}
+		if (!childKey) return false;
+		// Metadata left from an earlier install names another package or
+		// version than the slot holds now; a key without a recorded version
+		// checks the name alone.
+		const keyName = withoutPeers(childKey);
+		const recordedVersion = versionOf(childKey);
+		if (
+			(child.manifest.name !== undefined &&
+				child.manifest.name !==
+					keyName.slice(0, keyName.indexOf("@", 1))) ||
+			(recordedVersion !== undefined &&
+				recordedVersion !== child.manifest.version)
+		)
+			return false;
+		// An aliased edge records the package's full key; others record only
+		// its version reference.
+		const packageName =
+			typeof child.manifest.name === "string"
+				? child.manifest.name
+				: (child.registryName ?? slot);
+		const aliased =
+			childKey === reference &&
+			reference.startsWith(`${packageName}@`);
+		const spec = aliased
+			? reference.slice(packageName.length + 1)
+			: reference;
+		if (
+			// A registry reference's peer suffix can contain "/", as in
+			// 1.0.0(@scope/peer@2.0.0); classify the reference without it.
+			!parseRuntimeRequirement(slot, withoutPeers(spec)).local ||
+			(!aliased &&
+				childKey !== `${slot}@${reference}` &&
+				childKey !== `${packageName}@${reference}`)
+		)
+			return false;
+		// A private symlink under the owner's virtual store entry records the
+		// installed edge. The shared hoisted folder cannot prove that ownership.
+		if (
+			metadata?.nodeLinker !== "hoisted" &&
+			child.location !== join(storeModules(owner), slot)
+		)
+			return false;
+		// A remote tarball reference must still be the requested URL; a request
+		// of another kind, such as file:, is no longer the remote copy.
+		if (/^https?:/.test(withoutPeers(spec)))
+			return withoutPeers(spec) === requestedUrl;
+		if (!spec.startsWith("file:")) return true;
+		// The lock may predate an edit to the owner's manifest. Its archive is
+		// current only when the declared file still resolves to it.
+		const requested = fileRequest(ownerBase(ownerKey));
+		return (
+			requested ===
+			resolve(lockRoot, withoutPeers(spec).slice("file:".length))
+		);
+	};
+	/** Whether pnpm recorded a registry version for an installed folder. */
+	const registryInstall = (
+		directory: string,
+		location: string,
+		manifest: { name?: unknown; version?: unknown },
+	): boolean => {
+		const key = locator(directory, location);
+		// A patched install is pnpm's own contents, not the registry copy.
+		if (key === undefined || pnpmPatched(key)) return false;
+		const name = withoutPeers(key);
+		const version = name.slice(name.indexOf("@", 1) + 1);
+		// Metadata left from an earlier install names another package or
+		// version than the folder holds now, and says nothing about it.
+		return (
+			semver.valid(version) !== null &&
+			manifest.version === version &&
+			(manifest.name === name.slice(0, name.indexOf("@", 1)) ||
+				manifest.name === undefined)
+		);
+	};
+	/**
+	 * The version pnpm installed for a lockfile key: its registry version, or
+	 * the recorded version of a local package.
+	 */
+	const versionOf = (key: string): string | undefined => {
+		const name = withoutPeers(key);
+		const reference = name.slice(name.indexOf("@", 1) + 1);
+		return semver.valid(reference)
+			? reference
+			: lock?.packages?.[name]?.version;
+	};
+	return Object.assign(binding, {
+		gitOrigin,
+		remoteOrigin,
+		registryInstall,
+		versionOf,
+		/** pnpm's lockfile key for an installed folder, in either linker. */
+		keyOf: (directory: string, location: string) =>
+			locator(directory, location),
+	});
+}
+
+/**
+ * Reads the pnpm metadata of installations that share one virtual store, such
+ * as pnpm's global virtual store. Each installation's lockfile describes only
+ * the slots it linked, so the first one that records a folder answers for it.
+ */
+export async function readPnpmInstallationBindings(
+	directories: readonly string[],
+) {
+	const readers = await Promise.all(
+		directories.map((modules) => readPnpmLocalBindings(modules)),
+	);
+	const first = readers[0]!;
+	const recording = (directory: string, location: string) =>
+		readers.find(
+			(reader) =>
+				reader.keyOf(directory, location) !== undefined,
+		) ?? first;
+	return Object.assign(
+		(...args: Parameters<typeof first>) =>
+			recording(args[0], args[0])(...args),
+		{
+			gitOrigin: (...args: Parameters<typeof first.gitOrigin>) =>
+				recording(args[0], args[1]).gitOrigin(...args),
+			remoteOrigin: (
+				...args: Parameters<typeof first.remoteOrigin>
+			) => recording(args[0], args[1]).remoteOrigin(...args),
+			registryInstall: (
+				...args: Parameters<typeof first.registryInstall>
+			) => recording(args[0], args[1]).registryInstall(...args),
+			versionOf: (key: string) =>
+				readers
+					.map((reader) => reader.versionOf(key))
+					.find((version) => version !== undefined),
+			/**
+			 * The version recorded for a key by the lockfile that located the
+			 * folder: installations sharing a store can reuse a key for
+			 * different archives.
+			 */
+			versionOfAt: (
+				key: string,
+				directory: string,
+				location: string,
+			) => recording(directory, location).versionOf(key),
+			keyOf: (directory: string, location: string) =>
+				recording(directory, location).keyOf(
+					directory,
+					location,
+				),
+		},
+	);
 }
 
 async function findInstalledManifest(
@@ -239,9 +1266,17 @@ async function findInstalledManifest(
 		`${name}/package.json`,
 	) ?? []) {
 		const location = join(modules, name);
-		const manifest = await readManifest(
-			join(location, "package.json"),
-		);
+		let manifest: PackageJson | undefined;
+		try {
+			manifest = await readManifest(
+				join(location, "package.json"),
+			);
+		} catch (cause) {
+			// Provenance visits unused packages too. A runtime lookup reports this
+			// binding's error if it actually needs it.
+			if (!requireManifest) return undefined;
+			throw cause;
+		}
 		if (manifest)
 			return {
 				location,
@@ -279,6 +1314,8 @@ async function hasDirectoryIndex(
 
 interface BindingProvenance {
 	local: boolean;
+	/** A package manager recorded this copy as registry code. */
+	registry?: true;
 	rootRequirements: Record<string, string>;
 }
 
@@ -287,14 +1324,33 @@ export async function readInstalledProvenance(
 	applicationRoot: URL,
 	developmentFirst: (installedLocation: string) => boolean,
 	overrides: ApplicationOverrides,
-	inPublishedShrinkwrap: (directory: string) => Promise<boolean>,
+	inPublishedShrinkwrap: (
+		directory: string,
+		location: string,
+	) => Promise<boolean>,
+	recordedOrigin: (
+		location: string,
+		manifest: PackageJson,
+		requirement?: string,
+	) => Promise<"local" | "registry" | "other" | undefined>,
+	localSourceMatches: (
+		name: string,
+		requirement: string,
+		directory: string,
+		installedDirectory: string,
+		useOverrideBase?: boolean,
+		declarerSlot?: string,
+	) => Promise<boolean>,
 ): Promise<ReadonlyMap<string, BindingProvenance>> {
 	const applicationDirectory = fileURLToPath(applicationRoot);
 	const bindings = new Map<string, BindingProvenance>();
-	// A local edge that reaches an ancestor's slot may be an omitted optional edge;
-	// the slot owner's registry edge then supplied that installation.
+	// A local edge that reaches an ancestor's slot may be absent. Registry
+	// edges can supply that slot through hoisting as well as by owning it.
 	const registryOwned = new Set<string>();
 	const inheritedLocal = new Set<string>();
+	// Without an install record, a range alone cannot show that a hoisted copy
+	// is registry code while the local source it may come from is present.
+	const presentLocal = new Set<string>();
 	const visited = new Set<string>();
 	const manifests = new Map<
 		string,
@@ -306,6 +1362,8 @@ export async function readInstalledProvenance(
 		inBundle = false,
 		bundleRoot?: string,
 		root = false,
+		// The node_modules slot the package was reached through.
+		slot?: string,
 	): Promise<void> => {
 		const key = JSON.stringify([
 			directory,
@@ -388,7 +1446,11 @@ export async function readInstalledProvenance(
 			// The resolver checks these edges against the raw range, so their provenance must too.
 			const requirement =
 				childInBundle ||
-				(!root && (await inPublishedShrinkwrap(selected)))
+				(!root &&
+					(await inPublishedShrinkwrap(
+						selected,
+						installed.location,
+					)))
 					? requested
 					: override.spec;
 			if (!childInBundle && (!peer || root)) {
@@ -406,9 +1468,50 @@ export async function readInstalledProvenance(
 				const owned =
 					installed.location ===
 					join(directory, "node_modules", name);
-				if (local && !owned) inheritedLocal.add(selected);
-				else if (local) provenance.local = true;
-				else if (owned) registryOwned.add(selected);
+				const origin = await recordedOrigin(
+					installed.location,
+					installed.manifest,
+					requirement,
+				);
+				if (local && !owned) {
+					// A recorded registry copy in the inherited slot is not this edge's
+					// local package; the edge's own copy was not installed there.
+					if (origin !== "registry")
+						inheritedLocal.add(selected);
+					// A record of this very request, such as its remote URL, shows
+					// the local source supplied the copy.
+					if (origin === "local") presentLocal.add(selected);
+					if (
+						origin === undefined &&
+						(await localSourceMatches(
+							name,
+							requirement,
+							directory,
+							installed.directory,
+							override.useOverrideBase === true,
+							slot,
+						))
+					)
+						presentLocal.add(selected);
+				}
+				// A recorded registry copy is not a declared local package, even
+				// in the declaring package's own slot.
+				if (origin === "registry") provenance.registry = true;
+				else if (local && owned) provenance.local = true;
+				// A package manager's record of a local copy outranks a registry
+				// edge, even one in its own slot: Node loads the local contents.
+				else if (!local && origin === "local")
+					provenance.local = true;
+				else if (
+					!local &&
+					(owned ||
+						(typeof installed.manifest.version === "string" &&
+							satisfiesRequirement(name, requirement, {
+								name: installed.manifest.name,
+								version: installed.manifest.version,
+							})))
+				)
+					registryOwned.add(selected);
 				if (root)
 					provenance.rootRequirements[name] = requirement;
 				bindings.set(selected, provenance);
@@ -418,6 +1521,8 @@ export async function readInstalledProvenance(
 				override.context,
 				childInBundle,
 				childInBundle ? (bundleRoot ?? directory) : undefined,
+				false,
+				installed.location,
 			);
 		}
 	};
@@ -429,7 +1534,10 @@ export async function readInstalledProvenance(
 		true,
 	);
 	for (const selected of inheritedLocal)
-		if (!registryOwned.has(selected))
+		if (
+			!registryOwned.has(selected) ||
+			presentLocal.has(selected)
+		)
 			bindings.get(selected)!.local = true;
 	return bindings;
 }
@@ -473,9 +1581,13 @@ export async function inspectInstalledSource(
 		? dirname(parent)
 		: parent;
 	// Registry-managed virtual stores still end in node_modules/name (or @scope/name).
+	// A remote tarball request is local like a file: one; provenance reads
+	// npm's record of its URL as that request's own, not a registry origin.
 	const local =
 		basename(container) !== "node_modules" ||
-		(typeof effectiveRequirement === "string" &&
+		// A local declaration does not make a recorded registry copy local.
+		(binding?.registry !== true &&
+			typeof effectiveRequirement === "string" &&
 			parseRuntimeRequirement(name, effectiveRequirement)
 				.local) ||
 		binding?.local === true;
@@ -568,7 +1680,7 @@ export function parseRuntimeRequirement(
 		!isRegistryAlias(value) &&
 		(value.startsWith(".") ||
 			/[\\/:]/.test(value) ||
-			/\.(?:tgz|tar\.gz)$/i.test(value))
+			/\.(?:tgz|tar|tar\.gz)$/i.test(value))
 	)
 		return { name, local: true };
 	return {

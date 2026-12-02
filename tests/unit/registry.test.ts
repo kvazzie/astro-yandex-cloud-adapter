@@ -39,13 +39,75 @@ afterEach(() => {
 /** Answers npm view with `value` and npm config get tag with `tag`. */
 function metadata(value: unknown, tag = "latest") {
 	command.mockImplementation((_file: string, args: string[]) =>
-		Promise.resolve({
-			stdout: args.includes("config")
-				? `${tag}\n`
-				: JSON.stringify(value),
-			stderr: "",
-		}),
+		args[0] === "config"
+			? Promise.resolve({ stdout: `${tag}\n`, stderr: "" })
+			: tagRead(args)
+				? tagVersion(value, tag)
+				: Promise.resolve({
+						stdout: JSON.stringify(value),
+						stderr: "",
+					}),
 	);
+}
+
+/** npm view name version reads the configured tag; a missing tag is E404. */
+function tagRead(args: string[]): boolean {
+	if (args[0] !== "view") return false;
+	// The adapter always separates the package argument with "--".
+	const separator = args.indexOf("--");
+	if (separator === -1)
+		throw new Error(`npm view without "--": ${args.join(" ")}`);
+	return !args[separator + 1]!.slice(1).includes("@");
+}
+
+function tagVersion(rows: unknown, tag: string) {
+	const tags = [rows]
+		.flat()
+		.map(
+			(row) =>
+				(
+					row as
+						{ "dist-tags"?: Record<string, string> } | undefined
+				)?.["dist-tags"],
+		)
+		.find((entry) => entry?.[tag] !== undefined);
+	const version = tags?.[tag];
+	// npm 10.9 prints nothing for a package without a latest tag.
+	if (version === undefined && tag === "latest")
+		return Promise.resolve({ stdout: "", stderr: "" });
+	// npm 10.9 reports a tag whose version has no manifest as E404.
+	const published = [rows]
+		.flat()
+		.some(
+			(row) =>
+				(row as { version?: string } | undefined)?.version ===
+				version,
+		);
+	return version === undefined || !published
+		? Promise.reject(
+				Object.assign(new Error("Command failed: npm view"), {
+					stdout: JSON.stringify({ error: { code: "E404" } }),
+				}),
+			)
+		: Promise.resolve({
+				// npm view prints the requested selection fields of that version.
+				stdout: JSON.stringify({
+					version,
+					"dist-tags": tags,
+					...Object.fromEntries(
+						Object.entries(
+							// The latest listed row: the tag read follows the others.
+							(
+								[rows].flat() as Record<string, unknown>[]
+							).findLast((row) => row?.version === version) ??
+								{},
+						).filter(([field]) =>
+							["deprecated", "engines"].includes(field),
+						),
+					),
+				}),
+				stderr: "",
+			});
 }
 
 /** Answers npm view by requested spec; an exact request reads its version from any answer. */
@@ -54,13 +116,17 @@ function views(
 	tag = "latest",
 ) {
 	command.mockImplementation((_file: string, args: string[]) => {
-		if (args.includes("config"))
+		// npm config names the configured tag.
+		if (args[0] === "config")
 			return Promise.resolve({ stdout: `${tag}\n`, stderr: "" });
+		if (tagRead(args))
+			return tagVersion(Object.values(byRequest).flat(), tag);
 		const spec = args[args.indexOf("--") + 1]!;
 		const request = spec.slice(spec.lastIndexOf("@") + 1);
+		// The registry answers an exact read with its latest row for it.
 		const exact = Object.values(byRequest)
 			.flat()
-			.find(
+			.findLast(
 				(entry) =>
 					(entry as { version?: string }).version === request,
 			);
@@ -327,6 +393,1550 @@ describe("install registry metadata", () => {
 		});
 	});
 
+	it("keeps a usable wildcard tag when the other candidates cannot be read", async () => {
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args.includes("child@>=0.0.0"))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version: "2.0.0",
+						"dist-tags": { latest: "2.0.0" },
+						...(args.includes("child@2.0.0")
+							? {
+									dist: {
+										tarball:
+											"https://registry.example.test/child-2.0.0.tgz",
+									},
+								}
+							: {}),
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({
+			version: "2.0.0",
+		});
+	});
+
+	it.each(["first", "confirming"] as const)(
+		"takes the configured tag from the range rows when the %s tag read fails",
+		async (failing) => {
+			const tags = { latest: "1.2.3" };
+			const rows = ["1.2.3", "1.9.0"].map((version) => ({
+				version,
+				"dist-tags": tags,
+			}));
+			let tagReads = 0;
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args[0] === "config")
+						return Promise.resolve({
+							stdout: "latest\n",
+							stderr: "",
+						});
+					if (tagRead(args)) {
+						tagReads++;
+						// Only the named read fails: the first, before the candidates,
+						// or the one confirming them.
+						return tagReads === (failing === "first" ? 1 : 2)
+							? Promise.reject(new Error("ETIMEDOUT"))
+							: Promise.resolve({
+									stdout: JSON.stringify({
+										version: "1.2.3",
+										"dist-tags": tags,
+									}),
+								});
+					}
+					return Promise.resolve({
+						stdout: JSON.stringify(
+							args.includes("child@^1.0.0")
+								? rows
+								: rows.find((row) =>
+										args.includes(`child@${row.version}`),
+									),
+						),
+					});
+				},
+			);
+			await expect(
+				npmRegistry.resolve("child", "^1.0.0"),
+			).resolves.toMatchObject({ version: "1.2.3" });
+			// The failing read was reached; a failed first read needs no confirmation.
+			expect(tagReads).toBe(failing === "first" ? 1 : 2);
+		},
+	);
+
+	it.each([false, true])(
+		"confirms a wildcard tag through npm view name when every name@* read fails (deprecated since: %s)",
+		async (deprecatedLater) => {
+			let tagReads = 0;
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args[0] === "config")
+						return Promise.resolve({
+							stdout: "latest\n",
+							stderr: "",
+						});
+					if (
+						args.includes("child@*") ||
+						args.includes("child@>=0.0.0")
+					)
+						return Promise.reject(new Error("ETIMEDOUT"));
+					if (tagRead(args)) {
+						tagReads++;
+						return Promise.resolve({
+							stdout: JSON.stringify({
+								version: "2.0.0",
+								"dist-tags": { latest: "2.0.0" },
+								// The confirming read can show a deprecation since the first.
+								...(deprecatedLater && tagReads > 1
+									? { deprecated: "use 1.0.0" }
+									: {}),
+							}),
+						});
+					}
+					return Promise.resolve({
+						stdout: JSON.stringify({
+							version: "2.0.0",
+							dist: {
+								tarball:
+									"https://registry.example.test/child-2.0.0.tgz",
+							},
+						}),
+					});
+				},
+			);
+			const resolving = npmRegistry.resolve("child", "*");
+			if (deprecatedLater)
+				await expect(resolving).rejects.toThrow();
+			else
+				await expect(resolving).resolves.toMatchObject({
+					version: "2.0.0",
+				});
+			expect(tagReads).toBeGreaterThanOrEqual(2);
+		},
+	);
+
+	it("takes the configured tag from the stable rows when only the confirming tag read fails", async () => {
+		const tags = { latest: "1.0.0" };
+		const rows = ["1.0.0", "2.0.0"].map((version) => ({
+			version,
+			"dist-tags": tags,
+		}));
+		let tagReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				// npm view name@* and the stable rows succeed; npm view name times out.
+				if (tagRead(args)) {
+					tagReads++;
+					return Promise.reject(new Error("ETIMEDOUT"));
+				}
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						args.includes("child@*")
+							? rows[0]
+							: args.includes("child@>=0.0.0")
+								? rows
+								: {
+										...rows[0],
+										dist: {
+											tarball:
+												"https://registry.example.test/child-1.0.0.tgz",
+										},
+									},
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({ version: "1.0.0" });
+		expect(tagReads).toBe(1);
+	});
+
+	it("ignores a configured tag without a manifest when every tag read fails", async () => {
+		// latest names 2.0.0, which has no manifest among the candidates.
+		const tags = { latest: "2.0.0" };
+		const rows = ["1.0.0", "1.1.0"].map((version) => ({
+			version,
+			"dist-tags": tags,
+		}));
+		let stableReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				if (args.includes("child@*") || tagRead(args))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				if (args.includes("child@>=0.0.0")) stableReads++;
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						args.includes("child@>=0.0.0")
+							? rows
+							: {
+									...rows[1],
+									dist: {
+										tarball:
+											"https://registry.example.test/child-1.1.0.tgz",
+									},
+								},
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({ version: "1.1.0" });
+		// One consistent snapshot needs no retry.
+		expect(stableReads).toBe(1);
+	});
+
+	it("reads a prerelease tag target when the confirming tag read fails", async () => {
+		// latest moved from 1.0.0 to 2.0.0-rc.1 after npm view child@*.
+		const moved = { latest: "2.0.0-rc.1" };
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				if (tagRead(args))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				const stable = { version: "1.0.0", "dist-tags": moved };
+				const prerelease = {
+					version: "2.0.0-rc.1",
+					"dist-tags": moved,
+				};
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						args.includes("child@*")
+							? {
+									version: "1.0.0",
+									"dist-tags": { latest: "1.0.0" },
+								}
+							: args.includes("child@>=0.0.0")
+								? [stable]
+								: args.includes("child@>=0.0.0-0 || 2.0.0-rc.1")
+									? [stable, prerelease]
+									: {
+											...prerelease,
+											dist: {
+												tarball:
+													"https://registry.example.test/child-2.0.0-rc.1.tgz",
+											},
+										},
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({ version: "2.0.0-rc.1" });
+	});
+
+	it("confirms a wildcard tag through name@* when the candidates and the tag read fail", async () => {
+		let wildcardReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				if (args.includes("child@>=0.0.0") || tagRead(args))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				if (args.includes("child@*")) wildcardReads++;
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version: "2.0.0",
+						"dist-tags": { latest: "2.0.0" },
+						...(args.includes("child@*")
+							? {}
+							: {
+									dist: {
+										tarball:
+											"https://registry.example.test/child-2.0.0.tgz",
+									},
+								}),
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({ version: "2.0.0" });
+		expect(wildcardReads).toBe(2);
+	});
+
+	it("confirms a wildcard tag whose deprecation was lifted while the candidates could not be read", async () => {
+		let wildcardReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args.includes("child@>=0.0.0"))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				// The first wildcard read still shows the deprecation the registry lifted.
+				const deprecated =
+					args.includes("child@*") && ++wildcardReads === 1;
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version: "2.0.0",
+						"dist-tags": { latest: "2.0.0" },
+						...(deprecated ? { deprecated: "use 1.0.0" } : {}),
+						...(args.includes("child@2.0.0")
+							? {
+									dist: {
+										tarball:
+											"https://registry.example.test/child-2.0.0.tgz",
+									},
+								}
+							: {}),
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({ version: "2.0.0" });
+	});
+
+	it("reads again when the tagged version is deprecated after the candidate read", async () => {
+		let stableReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				if (args.includes("child@>=0.0.0")) stableReads++;
+				// latest keeps 1.0.0, which is deprecated after the first candidate read.
+				const deprecated =
+					stableReads > 1 ||
+					(tagRead(args) && stableReads === 1);
+				const tags = { latest: "1.0.0" };
+				const first = {
+					version: "1.0.0",
+					"dist-tags": tags,
+					...(deprecated ? { deprecated: "use 2.0.0" } : {}),
+				};
+				const rows = [
+					first,
+					{ version: "2.0.0", "dist-tags": tags },
+				];
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						args.includes("child@>=0.0.0")
+							? rows
+							: args.includes("child@*") || tagRead(args)
+								? first
+								: {
+										...rows[1],
+										dist: {
+											tarball:
+												"https://registry.example.test/child-2.0.0.tgz",
+										},
+									},
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({ version: "2.0.0" });
+		expect(stableReads).toBe(2);
+	});
+
+	it("reads again when the tagged version trades its deprecation for incompatible engines", async () => {
+		let stableReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				if (args.includes("child@>=0.0.0")) stableReads++;
+				// After the first candidate read, 2.0.0 is no longer deprecated but
+				// requires a newer Node; it stays unusable either way.
+				const fresh =
+					stableReads > 1 ||
+					(tagRead(args) && stableReads === 1);
+				const tags = { latest: "2.0.0" };
+				const tagged = {
+					version: "2.0.0",
+					"dist-tags": tags,
+					...(fresh
+						? { engines: { node: ">=99" } }
+						: { deprecated: "use 1.0.0" }),
+				};
+				const rows = [
+					{
+						version: "1.0.0",
+						"dist-tags": tags,
+						deprecated: "old",
+					},
+					tagged,
+				];
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						args.includes("child@>=0.0.0")
+							? rows
+							: args.includes("child@*") || tagRead(args)
+								? tagged
+								: {
+										...rows.find((row) =>
+											args.includes(`child@${row.version}`),
+										),
+										dist: {
+											tarball:
+												"https://registry.example.test/child.tgz",
+										},
+									},
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toBeDefined();
+		// The confirming read disagreed with the first snapshot, so it ran again.
+		expect(stableReads).toBe(2);
+	});
+
+	it("reads again when a confirmed in-range tag version is missing from the candidates", async () => {
+		let candidateReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				const tags = { latest: "1.0.0" };
+				if (tagRead(args))
+					return Promise.resolve({
+						stdout: JSON.stringify({
+							version: "1.0.0",
+							"dist-tags": tags,
+						}),
+					});
+				if (args.includes("child@^1")) {
+					candidateReads++;
+					// The first candidate read predates 1.0.0's row.
+					const rows =
+						candidateReads === 1
+							? ["1.9.0"]
+							: ["1.0.0", "1.9.0"];
+					return Promise.resolve({
+						stdout: JSON.stringify(
+							rows.map((version) => ({
+								version,
+								"dist-tags": tags,
+							})),
+						),
+					});
+				}
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version: "1.0.0",
+						dist: {
+							tarball:
+								"https://registry.example.test/child-1.0.0.tgz",
+						},
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "^1"),
+		).resolves.toMatchObject({ version: "1.0.0" });
+		expect(candidateReads).toBe(2);
+	});
+
+	it("selects again when the selected version's full row changes its engines", async () => {
+		// The registry adds an engines range the function runtime fails to 1.0.0
+		// between the confirming tag read and the exact read.
+		let changed = false;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				const tags = { latest: "1.0.0" };
+				const first = {
+					version: "1.0.0",
+					"dist-tags": tags,
+					...(changed ? { engines: { node: ">=99" } } : {}),
+				};
+				const rows = [
+					first,
+					{ version: "1.1.0", "dist-tags": tags },
+				];
+				if (tagRead(args))
+					return Promise.resolve({
+						stdout: JSON.stringify(first),
+					});
+				if (args.includes("child@^1"))
+					return Promise.resolve({
+						stdout: JSON.stringify(rows),
+					});
+				const version = args.includes("child@1.0.0")
+					? "1.0.0"
+					: "1.1.0";
+				if (version === "1.0.0") changed = true;
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version,
+						...(version === "1.0.0"
+							? { engines: { node: ">=99" } }
+							: {}),
+						dist: {
+							tarball: `https://registry.example.test/child-${version}.tgz`,
+						},
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "^1"),
+		).resolves.toMatchObject({ version: "1.1.0" });
+	});
+
+	it("takes the configured tag from the stable rows when both tag reads fail", async () => {
+		const tags = { latest: "1.0.0" };
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				if (args.includes("child@*") || tagRead(args))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				const rows = [
+					{ version: "1.0.0", "dist-tags": tags },
+					{ version: "2.0.0", "dist-tags": tags },
+				];
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						args.includes("child@>=0.0.0")
+							? rows
+							: {
+									...rows[0],
+									dist: {
+										tarball:
+											"https://registry.example.test/child-1.0.0.tgz",
+									},
+								},
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({ version: "1.0.0" });
+	});
+
+	it("reads a prerelease configured tag beside the stable rows when both tag reads fail", async () => {
+		const tags = { latest: "2.0.0-rc.1" };
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				if (args.includes("child@*") || tagRead(args))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				const stable = { version: "1.0.0", "dist-tags": tags };
+				const prerelease = {
+					version: "2.0.0-rc.1",
+					"dist-tags": tags,
+				};
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						args.includes("child@>=0.0.0")
+							? [stable]
+							: args.includes("child@>=0.0.0-0 || 2.0.0-rc.1")
+								? [stable, prerelease]
+								: {
+										...prerelease,
+										dist: {
+											tarball:
+												"https://registry.example.test/child-2.0.0-rc.1.tgz",
+										},
+									},
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({ version: "2.0.0-rc.1" });
+	});
+
+	it("rejects a wildcard tag that moved while the other candidates could not be read", async () => {
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args.includes("child@>=0.0.0"))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				// latest moved to 3.0.0 after npm view child@* reported 2.0.0.
+				const version = tagRead(args) ? "3.0.0" : "2.0.0";
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version,
+						"dist-tags": { latest: version },
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).rejects.toThrow(/registry changed/);
+	});
+
+	it("reads again when the wildcard tag moved by the fallback's final read", async () => {
+		let wildcardReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args.includes("child@>=0.0.0"))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				// The final wildcard read of each attempt sees latest moved to 3.0.0.
+				const version =
+					args.includes("child@*") && ++wildcardReads % 2 === 0
+						? "3.0.0"
+						: "2.0.0";
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version,
+						"dist-tags": { latest: version },
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).rejects.toThrow(/registry changed/);
+		expect(wildcardReads).toBe(6);
+	});
+
+	it("rejects a wildcard tag deprecated while the other candidates could not be read", async () => {
+		let wildcardReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args.includes("child@>=0.0.0"))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				// latest still names 2.0.0, which was deprecated after the first read.
+				const deprecated =
+					args.includes("child@*") && ++wildcardReads > 1;
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version: "2.0.0",
+						...(deprecated ? { deprecated: "use 1.0.0" } : {}),
+						"dist-tags": { latest: "2.0.0" },
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).rejects.toThrow('"child@>=0.0.0"');
+	});
+
+	it.each(["", "*", " * "])(
+		"selects the configured tag for the requirement %j like *",
+		async (requirement) => {
+			// The configured tag is below the highest candidate.
+			const tags = { latest: "1.0.0" };
+			views({
+				"*": { version: "1.0.0", "dist-tags": tags },
+				">=0.0.0": [
+					{ version: "1.0.0", "dist-tags": tags },
+					{ version: "1.1.0", "dist-tags": tags },
+				],
+			});
+			await expect(
+				npmRegistry.resolve("child", requirement),
+			).resolves.toMatchObject({ version: "1.0.0" });
+		},
+	);
+
+	it.each([true, false])(
+		"selects from the range when the configured tag reads as a range (npm config readable: %s)",
+		async (readable) => {
+			// NPM_CONFIG_TAG=1.2: npm view lists the versions 1.2 matches, and npm
+			// install finds no dist-tag named 1.2.
+			const tags = { latest: "1.2.2" };
+			const rows = ["1.2.1", "1.2.2", "1.3.0"].map(
+				(version) => ({
+					version,
+					"dist-tags": tags,
+				}),
+			);
+			command.mockImplementation(
+				(_file: string, args: string[]) =>
+					args[0] === "config"
+						? readable
+							? Promise.resolve({ stdout: "1.2\n", stderr: "" })
+							: Promise.reject(new Error("ENOWORKSPACES"))
+						: Promise.resolve({
+								stdout: JSON.stringify(
+									tagRead(args)
+										? rows.slice(0, 2)
+										: args.includes("child@^1.0.0")
+											? rows
+											: rows.find((row) =>
+													args.includes(`child@${row.version}`),
+												),
+								),
+							}),
+			);
+			await expect(
+				npmRegistry.resolve("child", "^1.0.0"),
+			).resolves.toMatchObject({ version: "1.3.0" });
+			// A readable range-like tag name skips the tag read entirely.
+			if (readable)
+				expect(
+					command.mock.calls.some(([, args]) =>
+						tagRead(args as string[]),
+					),
+				).toBe(false);
+		},
+	);
+
+	it("selects from the range when the configured tag name is no dist-tag", async () => {
+		// npm 10.9.0 with tag=4.0: npm view reads 4.0 as a range and reports
+		// its single match 4.0.0; npm install finds no dist-tag named 4.0.
+		const tags = { latest: "4.1.0" };
+		const rows = ["4.0.0", "4.1.0"].map((version) => ({
+			version,
+			"dist-tags": tags,
+		}));
+		command.mockImplementation((_file: string, args: string[]) =>
+			Promise.resolve({
+				stdout:
+					args[0] === "config"
+						? "4.0\n"
+						: JSON.stringify(
+								tagRead(args)
+									? { version: "4.0.0", "dist-tags": tags }
+									: args.includes("child@^4.0.0")
+										? rows
+										: rows.find((row) =>
+												args.includes(`child@${row.version}`),
+											),
+							),
+			}),
+		);
+		await expect(
+			npmRegistry.resolve("child", "^4.0.0"),
+		).resolves.toMatchObject({ version: "4.1.0" });
+	});
+
+	it("keeps npm's configured tag when only another tag that shared its version moves", async () => {
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				// npm config names latest; next keeps moving between the reads.
+				if (args[0] === "config")
+					return Promise.resolve({ stdout: "latest\n" });
+				const shared = { latest: "1.2.0", next: "1.2.0" };
+				const moved = { latest: "1.2.0", next: "1.3.0" };
+				if (tagRead(args) || args.includes("child@*"))
+					return Promise.resolve({
+						stdout: JSON.stringify({
+							version: "1.2.0",
+							"dist-tags": shared,
+						}),
+					});
+				const rows = ["1.2.0", "1.3.0"].map((version) => ({
+					version,
+					"dist-tags": moved,
+				}));
+				const specifier = args[args.indexOf("--") + 1];
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						specifier === "child@>=0.0.0"
+							? rows
+							: rows.find(
+									(row) => `child@${row.version}` === specifier,
+								),
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({
+			version: "1.2.0",
+		});
+	});
+
+	it("reads again when the named configured tag appears only in the candidate snapshot", async () => {
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({ stdout: "beta\n" });
+				// beta is absent from every configured-tag read.
+				if (tagRead(args))
+					return Promise.reject(
+						Object.assign(
+							new Error("Command failed: npm view"),
+							{
+								stdout: JSON.stringify({
+									error: { code: "E404" },
+								}),
+							},
+						),
+					);
+				// The candidate snapshot shows beta at 1.1.0.
+				const tags = { latest: "1.2.0", beta: "1.1.0" };
+				const rows = ["1.1.0", "1.2.0"].map((version) => ({
+					version,
+					"dist-tags": tags,
+				}));
+				const specifier = args[args.indexOf("--") + 1];
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						specifier === "child@^1"
+							? rows
+							: rows.find(
+									(row) => `child@${row.version}` === specifier,
+								),
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "^1"),
+		).rejects.toThrow(/registry changed/);
+		// Each attempt read the configured tag again after the candidates.
+		const calls = command.mock.calls.map(([, args]) =>
+			tagRead(args as string[])
+				? "tag"
+				: (args as string[]).join(" "),
+		);
+		// The first disagreement started another attempt: a second candidate
+		// read, followed by its own configured-tag read.
+		const candidates = calls.flatMap((call, index) =>
+			call.includes("child@^1") ? [index] : [],
+		);
+		expect(candidates.length).toBeGreaterThanOrEqual(2);
+		expect(calls.slice(candidates[1]! + 1)).toContain("tag");
+	});
+
+	it("selects from the range when the configured tag names a version with no manifest", async () => {
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({ stdout: "latest\n" });
+				// latest names 2.0.0, which npm view cannot find.
+				if (tagRead(args))
+					return Promise.reject(
+						Object.assign(
+							new Error("Command failed: npm view"),
+							{
+								stdout: JSON.stringify({
+									error: { code: "E404" },
+								}),
+							},
+						),
+					);
+				const tags = { latest: "2.0.0" };
+				const rows = ["1.0.0", "1.1.0"].map((version) => ({
+					version,
+					"dist-tags": tags,
+				}));
+				const specifier = args[args.indexOf("--") + 1];
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						specifier === "child@^1.0.0"
+							? rows
+							: rows.find(
+									(row) => `child@${row.version}` === specifier,
+								),
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "^1.0.0"),
+		).resolves.toMatchObject({ version: "1.1.0" });
+	});
+
+	it("does not prefer a version no dist-tag names when npm config is unavailable", async () => {
+		// npm view read a range-like tag such as 1.2 and reported its single
+		// match; no dist-tag names 1.2.3.
+		const tags = { latest: "1.3.0" };
+		const rows = ["1.2.3", "1.3.0"].map((version) => ({
+			version,
+			"dist-tags": tags,
+		}));
+		command.mockImplementation(
+			(_file: string, args: string[]) =>
+				args[0] === "config"
+					? Promise.reject(
+							new Error("Command failed: npm config"),
+						)
+					: Promise.resolve({
+							stdout: JSON.stringify(
+								tagRead(args)
+									? { version: "1.2.3", "dist-tags": tags }
+									: args.includes("child@^1")
+										? rows
+										: rows.find((row) =>
+												args.includes(`child@${row.version}`),
+											),
+							),
+						}),
+		);
+		await expect(
+			npmRegistry.resolve("child", "^1"),
+		).resolves.toMatchObject({
+			version: "1.3.0",
+		});
+	});
+
+	it("reads npm 12's single-row array as the configured tag's row", async () => {
+		const tags = { next: "1.0.0", latest: "2.0.0" };
+		const rows = ["1.0.0", "1.1.0"].map((version) => ({
+			version,
+			"dist-tags": tags,
+		}));
+		command.mockImplementation((_file: string, args: string[]) =>
+			Promise.resolve({
+				stdout:
+					args[0] === "config"
+						? "next\n"
+						: JSON.stringify(
+								// npm 12 wraps even one row in an array.
+								tagRead(args)
+									? [{ version: "1.0.0", "dist-tags": tags }]
+									: args.includes("child@^1.0.0")
+										? rows
+										: [
+												rows.find((row) =>
+													args.includes(`child@${row.version}`),
+												),
+											],
+							),
+			}),
+		);
+		await expect(
+			npmRegistry.resolve("child", "^1.0.0"),
+		).resolves.toMatchObject({
+			version: "1.0.0",
+		});
+	});
+
+	it.each([true, false])(
+		"reads npm's lone version for a tag name no dist-tag holds (npm config readable: %s)",
+		async (readable) => {
+			const rows = ["1.2.3", "1.3.0"].map((version) => ({
+				version,
+			}));
+			command.mockImplementation(
+				(_file: string, args: string[]) =>
+					args[0] === "config" && !readable
+						? Promise.reject(
+								new Error("Command failed: npm config"),
+							)
+						: Promise.resolve({
+								stdout:
+									args[0] === "config"
+										? "1.2\n"
+										: JSON.stringify(
+												// npm prints the lone matching version for tag=1.2.
+												tagRead(args)
+													? "1.2.3"
+													: args.includes("child@^1")
+														? rows
+														: rows.find((row) =>
+																args.includes(
+																	`child@${row.version}`,
+																),
+															),
+											),
+							}),
+			);
+			await expect(
+				npmRegistry.resolve("child", "^1"),
+			).resolves.toMatchObject({
+				version: "1.3.0",
+			});
+			// A readable range-like value skips the unqualified read; without it,
+			// npm's bare version answer must be parsed.
+			expect(
+				command.mock.calls.some(([, args]) =>
+					tagRead(args as string[]),
+				),
+			).toBe(!readable);
+		},
+	);
+
+	it("does not take latest for a configured tag value that is no dist-tag name", async () => {
+		// npm 10.9 with tag=^1.0.0: npm view reads the value as a range and
+		// reports 1.2.0, which latest also names.
+		const tags = { latest: "1.2.0" };
+		const configured = { version: "1.2.0", "dist-tags": tags };
+		const rows = ["1.2.0", "2.0.0"].map((version) => ({
+			version,
+			"dist-tags": tags,
+		}));
+		command.mockImplementation((_file: string, args: string[]) =>
+			Promise.resolve({
+				stdout:
+					args[0] === "config"
+						? "^1.0.0\n"
+						: JSON.stringify(
+								tagRead(args) || args.includes("child@*")
+									? configured
+									: args.includes("child@>=0.0.0")
+										? rows
+										: rows.find((row) =>
+												args.includes(`child@${row.version}`),
+											),
+							),
+			}),
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({
+			version: "2.0.0",
+		});
+	});
+
+	it("does not query npm view for a configured tag that is a range such as *", async () => {
+		const rows = ["1.0.0", "1.3.0"].map((version) => ({
+			version,
+		}));
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({ stdout: "*\n" });
+				// An unqualified npm view could print every version.
+				if (tagRead(args))
+					return Promise.reject(
+						new Error("unexpected tag read"),
+					);
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						args.includes("child@^1")
+							? rows
+							: rows.find((row) =>
+									args.includes(`child@${row.version}`),
+								),
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "^1"),
+		).resolves.toMatchObject({
+			version: "1.3.0",
+		});
+		expect(
+			command.mock.calls.some(([, args]) =>
+				tagRead(args as string[]),
+			),
+		).toBe(false);
+	});
+
+	it("prefers npm's configured tag inside a loose range like 01.x", async () => {
+		const tags = { latest: "1.0.0" };
+		metadata([
+			{ version: "1.0.0", "dist-tags": tags },
+			{ version: "1.3.0", "dist-tags": tags },
+		]);
+		await expect(
+			npmRegistry.resolve("child", "01.x"),
+		).resolves.toMatchObject({ version: "1.0.0" });
+	});
+
+	it("keeps a usable wildcard tag that a fresh read confirms after the first read failed", async () => {
+		let wildcardReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args.includes("child@>=0.0.0"))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				if (args.includes("child@*") && ++wildcardReads === 1)
+					return Promise.reject(new Error("ETIMEDOUT"));
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version: "2.0.0",
+						"dist-tags": { latest: "2.0.0" },
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({ version: "2.0.0" });
+		// The wildcard was read again after its first read failed.
+		expect(wildcardReads).toBeGreaterThanOrEqual(2);
+	});
+
+	it("keeps a usable wildcard tag whose engines.node is empty when the other candidates cannot be read", async () => {
+		command.mockImplementation(
+			(_file: string, args: string[]) =>
+				args.includes("child@>=0.0.0")
+					? Promise.reject(new Error("ETIMEDOUT"))
+					: Promise.resolve({
+							stdout: JSON.stringify({
+								version: "2.0.0",
+								// npm-install-checks reads "" as no constraint.
+								engines: { node: "" },
+								"dist-tags": { latest: "2.0.0" },
+							}),
+						}),
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({
+			version: "2.0.0",
+		});
+	});
+
+	it("does not choose a deprecated wildcard tag if the other candidates cannot be read", async () => {
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args.includes("child@>=0.0.0"))
+					return Promise.reject(
+						new Error("private npm diagnostics"),
+					);
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version: "2.0.0",
+						deprecated: "use 1.0.0",
+						"dist-tags": { latest: "2.0.0" },
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).rejects.toThrow(
+			'cannot resolve the runtime package "child@>=0.0.0" from the configured npm registry',
+		);
+		expect(
+			command.mock.calls.some(
+				([, args]) =>
+					Array.isArray(args) && args.includes("child@2.0.0"),
+			),
+		).toBe(false);
+	});
+
+	it.each([
+		// npm view applies .npmrc, workspace and environment settings itself.
+		{ answer: "1.0.0", version: "1.0.0" },
+		// npm install selects from the range alone when the tag does not exist.
+		{ answer: "E404", version: "1.2.0" },
+		{ answer: "EACCES", version: undefined },
+		// npm 10.9 prints nothing when the package has no latest tag.
+		{ answer: "empty", version: "1.2.0" },
+	])(
+		"reads the configured tag's version through npm view in the project ($answer)",
+		async ({ answer, version }) => {
+			const member = pathToFileURL("/workspace/packages/app/");
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					// npm 10.9.0 rejects npm config in a workspace member.
+					if (args[0] === "config")
+						return Promise.reject(
+							Object.assign(
+								new Error("Command failed: npm config"),
+								{
+									code: "ENOWORKSPACES",
+								},
+							),
+						);
+					if (tagRead(args) && answer === "empty")
+						return Promise.resolve({ stdout: "" });
+					if (tagRead(args))
+						return answer === "1.0.0"
+							? Promise.resolve({
+									stdout: JSON.stringify({
+										version: "1.0.0",
+										"dist-tags": {
+											lts: "1.0.0",
+											latest: "1.2.0",
+										},
+									}),
+								})
+							: Promise.reject(
+									Object.assign(
+										new Error("Command failed: npm view"),
+										{
+											stdout: JSON.stringify({
+												error: { code: answer },
+											}),
+										},
+									),
+								);
+					// npm view reads dist-tags from the packument for every row.
+					const rows = ["1.0.0", "1.1.0", "1.2.0"].map(
+						(entry) => ({
+							version: entry,
+							...(answer === "1.0.0"
+								? {
+										"dist-tags": {
+											lts: "1.0.0",
+											latest: "1.2.0",
+										},
+									}
+								: {}),
+						}),
+					);
+					const specifier = args[args.indexOf("--") + 1];
+					return Promise.resolve({
+						stdout: JSON.stringify(
+							specifier === "child@^1"
+								? rows
+								: rows.find(
+										(row) =>
+											`child@${row.version}` === specifier,
+									),
+						),
+					});
+				},
+			);
+			const resolved = npmRegistry.resolve(
+				"child",
+				"^1",
+				member,
+			);
+			if (version)
+				await expect(resolved).resolves.toMatchObject({
+					version,
+				});
+			else
+				await expect(resolved).rejects.toThrow(
+					"cannot read the configured npm tag",
+				);
+			// npm discovers the project from the application's own directory.
+			expect(command).toHaveBeenCalledWith(
+				expect.any(String),
+				[
+					"view",
+					"--json",
+					"--",
+					"child",
+					"version",
+					"dist-tags",
+					"deprecated",
+					"engines",
+				],
+				expect.objectContaining({ cwd: member }),
+			);
+			// npm config names the configured tag in the same project.
+			expect(command).toHaveBeenCalledWith(
+				"npm",
+				["config", "get", "tag"],
+				expect.objectContaining({ cwd: member }),
+			);
+			for (const [, args] of command.mock.calls)
+				expect(["exec", "prefix"]).not.toContain(
+					(args as string[])[0],
+				);
+		},
+	);
+
+	it.each([
+		{ moves: 1, version: "1.2.0" },
+		{ moves: 3, version: undefined },
+	])(
+		"reads again when tags that shared npm's version diverge (moves=$moves)",
+		async ({ moves, version }) => {
+			let wildcardReads = 0;
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					// npm's configured tag, read again after the candidates.
+					if (tagRead(args))
+						return Promise.resolve({
+							stdout: JSON.stringify({
+								version: "1.2.0",
+								"dist-tags": { latest: "1.2.0", next: "1.3.0" },
+							}),
+						});
+					// latest and next shared 1.2.0 until next moved; a still-changing
+					// registry keeps showing the shared state first.
+					if (args.includes("child@*"))
+						return Promise.resolve({
+							stdout: JSON.stringify({
+								version: "1.2.0",
+								"dist-tags":
+									++wildcardReads <= moves
+										? { latest: "1.2.0", next: "1.2.0" }
+										: { latest: "1.2.0", next: "1.3.0" },
+							}),
+						});
+					const tags = { latest: "1.2.0", next: "1.3.0" };
+					const rows = ["1.2.0", "1.3.0"].map((entry) => ({
+						version: entry,
+						"dist-tags": tags,
+					}));
+					const specifier = args[args.indexOf("--") + 1];
+					return Promise.resolve({
+						stdout: JSON.stringify(
+							specifier === "child@>=0.0.0"
+								? rows
+								: rows.find(
+										(row) =>
+											`child@${row.version}` === specifier,
+									),
+						),
+					});
+				},
+			);
+			// npm does not report which of the shared tags is configured.
+			const resolved = npmRegistry.resolve("child", "*");
+			if (version)
+				await expect(resolved).resolves.toMatchObject({
+					version,
+				});
+			else
+				await expect(resolved).rejects.toThrow(
+					/registry changed/,
+				);
+		},
+	);
+
+	it.each([
+		{ answer: "1.0.0", version: "1.0.0" },
+		{ answer: "E404", version: "2.0.0" },
+		{ answer: "ETIMEDOUT", version: undefined },
+	])(
+		"keeps npm's configured tag when the wildcard read fails ($answer)",
+		async ({ answer, version }) => {
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args.includes("child@*"))
+						return Promise.reject(
+							new Error("Command failed: npm view"),
+						);
+					if (tagRead(args))
+						return answer === "1.0.0"
+							? Promise.resolve({
+									stdout: JSON.stringify({
+										version: "1.0.0",
+										"dist-tags": { latest: "1.0.0" },
+									}),
+								})
+							: Promise.reject(
+									Object.assign(
+										new Error("Command failed: npm view"),
+										{
+											stdout: JSON.stringify({
+												error: { code: answer },
+											}),
+										},
+									),
+								);
+					// 2.0.0 is untagged; npm install prefers the configured 1.0.0.
+					const rows = [
+						{
+							version: "1.0.0",
+							"dist-tags": { latest: "1.0.0" },
+						},
+						{
+							version: "2.0.0",
+							"dist-tags": { latest: "1.0.0" },
+						},
+					];
+					const specifier = args[args.indexOf("--") + 1];
+					return Promise.resolve({
+						stdout: JSON.stringify(
+							specifier === "child@>=0.0.0"
+								? rows
+								: rows.find(
+										(row) =>
+											`child@${row.version}` === specifier,
+									),
+						),
+					});
+				},
+			);
+			const resolved = npmRegistry.resolve("child", "*");
+			if (version)
+				await expect(resolved).resolves.toMatchObject({
+					version,
+				});
+			else
+				await expect(resolved).rejects.toThrow(
+					"cannot read the configured npm tag",
+				);
+		},
+	);
+
+	it.each(["=1.2.0", "v1.2.0"])(
+		"reads a loose exact version %s without npm's configured tag",
+		async (requirement) => {
+			command.mockImplementation(
+				(_file: string, args: string[]) =>
+					tagRead(args)
+						? Promise.reject(new Error("ETIMEDOUT"))
+						: // npm reads the requested exact version and nothing else.
+							args.includes(`child@${requirement}`)
+							? Promise.resolve({
+									stdout: JSON.stringify({ version: "1.2.0" }),
+									stderr: "",
+								})
+							: Promise.reject(
+									new Error(`unexpected ${args.join(" ")}`),
+								),
+			);
+			await expect(
+				npmRegistry.resolve("child", requirement),
+			).resolves.toMatchObject({ version: "1.2.0" });
+			expect(
+				command.mock.calls.some(
+					([, args]) =>
+						// Neither npm view nor npm config reads the configured tag.
+						tagRead(args as string[]) ||
+						(args as string[])[0] === "config",
+				),
+			).toBe(false);
+		},
+	);
+
+	it("does not read npm's configured tag for an explicit tag request", async () => {
+		const tags = { latest: "1.0.0", beta: "1.1.0" };
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (tagRead(args))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				const specifier = args[args.indexOf("--") + 1];
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version:
+							specifier === "child@beta" ||
+							specifier === "child@1.1.0"
+								? "1.1.0"
+								: "1.0.0",
+						"dist-tags": tags,
+					}),
+				});
+			},
+		);
+		expect(
+			await npmRegistry.resolve("child", "beta"),
+		).toMatchObject({
+			version: "1.1.0",
+		});
+		expect(
+			command.mock.calls.some(
+				([, args]) =>
+					// Neither npm view nor npm config reads the configured tag.
+					tagRead(args as string[]) ||
+					(args as string[])[0] === "config",
+			),
+		).toBe(false);
+	});
+
+	it("resolves an explicit tag request from the registry's own tags", async () => {
+		const tags = { latest: "1.0.0", beta: "1.1.0" };
+		views({
+			beta: { version: "1.1.0", "dist-tags": tags },
+			"1.0.0": { version: "1.0.0", "dist-tags": tags },
+		});
+		expect(
+			await npmRegistry.resolve("child", "beta"),
+		).toMatchObject({
+			version: "1.1.0",
+		});
+	});
+
+	it("reads again when npm's configured tag appears between the reads", async () => {
+		const calls: string[] = [];
+		let candidatesRead = false;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				const specifier = args[args.indexOf("--") + 1]!;
+				calls.push(tagRead(args) ? "tag" : specifier);
+				// beta and 1.0.0 appear once the first candidate read has run.
+				if (tagRead(args))
+					return candidatesRead
+						? Promise.resolve({
+								stdout: JSON.stringify({
+									version: "1.0.0",
+									"dist-tags": { beta: "1.0.0" },
+								}),
+							})
+						: Promise.reject(
+								Object.assign(
+									new Error("Command failed: npm view"),
+									{
+										stdout: JSON.stringify({
+											error: { code: "E404" },
+										}),
+									},
+								),
+							);
+				const tags = { beta: "1.0.0" };
+				const rows = ["1.0.0", "2.0.0"].map((entry) => ({
+					version: entry,
+					"dist-tags": tags,
+				}));
+				// The first candidate snapshot predates beta and 1.0.0, so only a
+				// resolver that uses the retry's payload can select 1.0.0.
+				const first =
+					specifier === "child@>=1" && !candidatesRead;
+				if (specifier === "child@>=1") candidatesRead = true;
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						first
+							? [{ version: "2.0.0" }]
+							: specifier === "child@>=1"
+								? rows
+								: rows.find(
+										(row) =>
+											`child@${row.version}` === specifier,
+									),
+					),
+				});
+			},
+		);
+		expect(
+			await npmRegistry.resolve("child", ">=1"),
+		).toMatchObject({
+			version: "1.0.0",
+		});
+		// The first configured-tag read ran before the candidates and saw E404.
+		expect(
+			calls.filter((call) => call !== "config").slice(0, 2),
+		).toEqual(["tag", "child@>=1"]);
+		// The tag that appeared started another attempt: fresh candidates after
+		// it, then a confirming tag read.
+		const views = calls.filter((call) => call !== "config");
+		const appeared = views.indexOf(
+			"tag",
+			views.indexOf("child@>=1") + 1,
+		);
+		const fresh = views.indexOf("child@>=1", appeared + 1);
+		expect(appeared).toBeGreaterThan(0);
+		expect(fresh).toBeGreaterThan(appeared);
+		expect(views.indexOf("tag", fresh + 1)).toBeGreaterThan(
+			fresh,
+		);
+		// A configured-tag read after a candidate read found beta.
+		expect(
+			calls.slice(calls.indexOf("child@>=1")).includes("tag"),
+		).toBe(true);
+	});
+
 	it("keeps npm's configured tag when selecting *", async () => {
 		const tags = { latest: "1.0.0", next: "2.0.0-beta.1" };
 		views(
@@ -408,14 +2018,19 @@ describe("install registry metadata", () => {
 	it("selects a wildcard when the configured tag does not exist", async () => {
 		command.mockImplementation(
 			(_file: string, args: string[]) => {
-				if (args.includes("config"))
-					return Promise.resolve({
-						stdout: "next\n",
-						stderr: "",
-					});
-				// npm view child@* fails when the configured tag is missing.
-				if (args.includes("child@*"))
-					return Promise.reject(new Error("E404 no such tag"));
+				// npm 10.9.0 reports the missing configured tag as the same
+				// structured E404 for npm view child@* and npm view child.
+				if (args.includes("child@*") || tagRead(args))
+					return Promise.reject(
+						Object.assign(
+							new Error("Command failed: npm view"),
+							{
+								stdout: JSON.stringify({
+									error: { code: "E404" },
+								}),
+							},
+						),
+					);
 				return Promise.resolve({
 					stdout: JSON.stringify([
 						{
@@ -434,8 +2049,8 @@ describe("install registry metadata", () => {
 		});
 	});
 
-	it("selects tags and manifests from one registry snapshot", async () => {
-		// The tag moved between the two reads.
+	it("rejects a candidate snapshot that disagrees with both tag reads", async () => {
+		// Both configured-tag reads name 1.0.0; only the snapshot names 1.1.0.
 		views({
 			"*": {
 				version: "1.0.0",
@@ -451,11 +2066,9 @@ describe("install registry metadata", () => {
 				{ version: "1.2.0", "dist-tags": { latest: "1.1.0" } },
 			],
 		});
-		expect(
-			await npmRegistry.resolve("child", "*"),
-		).toMatchObject({
-			version: "1.1.0",
-		});
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).rejects.toThrow(/registry changed/);
 	});
 
 	it("selects a prerelease wildcard tag from the snapshot that lists it", async () => {
@@ -480,6 +2093,22 @@ describe("install registry metadata", () => {
 		expect(
 			await npmRegistry.resolve("child", "*"),
 		).toMatchObject({ version: "2.0.0-beta.1" });
+	});
+
+	it("selects a prerelease configured tag for a padded wildcard", async () => {
+		const tags = { latest: "2.0.0-beta.1" };
+		const stable = [{ version: "1.0.0", "dist-tags": tags }];
+		views({
+			"*": { version: "2.0.0-beta.1", "dist-tags": tags },
+			">=0.0.0": stable,
+			">=0.0.0-0 || 2.0.0-beta.1": [
+				...stable,
+				{ version: "2.0.0-beta.1", "dist-tags": tags },
+			],
+		});
+		await expect(
+			npmRegistry.resolve("child", " * "),
+		).resolves.toMatchObject({ version: "2.0.0-beta.1" });
 	});
 
 	it("rejects a wildcard when the prerelease tag moved between reads", async () => {
