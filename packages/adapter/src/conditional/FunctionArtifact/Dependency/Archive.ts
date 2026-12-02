@@ -119,9 +119,13 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 				if (key === "path" && !global)
 					nextPath = value.join("=") || undefined;
 				if (key === "size") {
-					const parsed = /^[0-9]+$/.test(value.join("="))
-						? Number(value.join("=")) || undefined
-						: NaN;
+					// An empty size, like a zero one, clears the record (probe).
+					const parsed =
+						value.join("=") === ""
+							? undefined
+							: /^[0-9]+$/.test(value.join("="))
+								? Number(value.join("=")) || undefined
+								: NaN;
 					if (global) globalSize = parsed;
 					else nextSize = parsed;
 				}
@@ -603,6 +607,46 @@ async function verifyTracedFilesArePacked(
 		);
 		return owners.filter(({ root }) => root.length === longest);
 	};
+	// Where a path load reaches from the package emitted at `from`: Node
+	// resolves the loader's own relative request from where the artifact places
+	// the loader, through folder names the source path may not share, such as a
+	// linked package's source folder. A request without the extension or index
+	// that Node adds still names the file.
+	const reachesFrom = (
+		parent: string,
+		request: { path: string; relative?: string },
+		from: string,
+		expected: string,
+	) => {
+		const reached =
+			request.relative === undefined
+				? posix.join(
+						from,
+						toPosix(relative(directory, request.path)),
+					)
+				: posix.normalize(
+						posix.join(
+							posix.dirname(
+								posix.join(
+									from,
+									toPosix(relative(directory, parent)),
+								),
+							),
+							request.relative,
+						),
+					);
+		return (
+			reached === expected ||
+			(expected.startsWith(reached) &&
+				/^(?:\.[^/]+|\/index\.[^/]+)$/.test(
+					expected.slice(reached.length),
+				))
+		);
+	};
+	const leavingPathLoad = (file: string) =>
+		new Error(
+			`The local runtime package at ${directory} loads ${file} through a relative path that leaves the package, and the installed package does not reach it that way. Load it by a path inside the package.`,
+		);
 	const fixedPathLoad = (file: string) =>
 		new Error(
 			`The local runtime package at ${directory} loads ${file} by its absolute build path, which the deployed artifact does not have. Load it relative to the module, such as with __dirname or import.meta.url.`,
@@ -616,15 +660,26 @@ async function verifyTracedFilesArePacked(
 					`The npm archive of the local runtime package at ${directory} omits ${archivedPath}. Include this file in the package.`,
 				);
 			const real = await canonical(file);
-			for (const parent of parents.get(file) ?? [])
-				if (
-					inside(parent) &&
-					(
-						requests.get(real)?.get(await canonical(parent)) ??
-						[]
-					).some((request) => "path" in request && request.fixed)
-				)
-					throw fixedPathLoad(file);
+			for (const parent of parents.get(file) ?? []) {
+				if (!inside(parent)) continue;
+				for (const request of requests
+					.get(real)
+					?.get(await canonical(parent)) ?? []) {
+					if (!("path" in request)) continue;
+					if (request.fixed) throw fixedPathLoad(file);
+					if (
+						!emittedAt.every((from) =>
+							reachesFrom(
+								parent,
+								request,
+								from,
+								posix.join(from, archivedPath),
+							),
+						)
+					)
+						throw leavingPathLoad(file);
+				}
+			}
 			continue;
 		}
 		// Only this package's own files load through its archive, including a
@@ -719,6 +774,8 @@ async function verifyTracedFilesArePacked(
 				// build machine's path cannot reach the file after deployment.
 				if (request.fixed) throw fixedPathLoad(file);
 				const deliverers = await ownersOf(requested);
+				const reaches = (from: string, expected: string) =>
+					reachesFrom(parent, request, from, expected);
 				if (inside(requested)) {
 					// This package's archive delivers the file at the requested
 					// path, whichever package also holds it. npm pack omits links,
@@ -726,19 +783,26 @@ async function verifyTracedFilesArePacked(
 					const archivedPath = toPosix(
 						relative(directory, requested),
 					);
-					if (archived.has(archivedPath)) continue;
+					if (archived.has(archivedPath)) {
+						if (
+							!emittedAt.every((from) =>
+								reaches(from, posix.join(from, archivedPath)),
+							)
+						)
+							throw leavingPathLoad(file);
+						continue;
+					}
 					if (deliverers.length === 0)
 						throw new Error(
 							`The npm archive of the local runtime package at ${directory} omits ${archivedPath}. Include this file in the package.`,
 						);
 				}
 				const kept = (from: string) =>
-					deliverers.some(
-						(owner) =>
-							posix.join(
-								from,
-								toPosix(relative(directory, requested)),
-							) === posix.join(owner.location, owner.inner),
+					deliverers.some((owner) =>
+						reaches(
+							from,
+							posix.join(owner.location, owner.inner),
+						),
 					);
 				if (!emittedAt.every(kept))
 					throw new Error(

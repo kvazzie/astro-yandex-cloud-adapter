@@ -59,6 +59,7 @@ import {
 	normalizePackageBin,
 	normalizeBundleDependencies,
 	satisfiesRequirement,
+	RegistryNotFound,
 	type Registry,
 	type RegistryVersionMetadata,
 } from "./Registry.ts";
@@ -1687,12 +1688,25 @@ export async function resolvePinnedRuntimeDependencies(
 							throw unresolved(name, packageName, range);
 						else {
 							// npm would install this child fresh, so its before cutoff applies.
-							const childMetadata = await registry.resolve(
-								requirement.name,
-								requirement.requirement,
-								appRoot,
-								true,
-							);
+							let childMetadata: RegistryVersionMetadata;
+							try {
+								childMetadata = await registry.resolve(
+									requirement.name,
+									requirement.requirement,
+									appRoot,
+									true,
+								);
+							} catch (cause) {
+								// npm installs the owner without an optional dependency that
+								// the registry does not serve; any other failure still stops.
+								if (
+									optional &&
+									!peer &&
+									cause instanceof RegistryNotFound
+								)
+									continue;
+								throw cause;
+							}
 							const version =
 								childMetadata.version ??
 								semver.valid(requirement.requirement);
@@ -2564,28 +2578,48 @@ function hasLocalLockOrigin(entry: LockedPackage): boolean {
 /**
  * Whether a provider's os, cpu and libc fields allow every platform the
  * owner's allow, so npm installs the provider wherever it installs the owner.
+ * Each field follows npm-install-checks' list rules; values neither list names
+ * behave alike, so one stands for them all.
  */
 function coversPlatforms(
 	owner: ResolvedRuntimeDependency,
 	provider: ResolvedRuntimeDependency,
 ): boolean {
 	return (["os", "cpu", "libc"] as const).every((field) => {
-		const allowed = provider[field];
-		if (!allowed?.length) return true;
-		const needed = owner[field];
-		if (!needed?.length) return false;
-		// Negated entries need the same list on both sides.
-		if (
-			[...allowed, ...needed].some((entry) =>
-				entry.startsWith("!"),
-			)
-		)
-			return (
-				JSON.stringify([...allowed].sort()) ===
-				JSON.stringify([...needed].sort())
-			);
-		return needed.every((entry) => allowed.includes(entry));
+		const ownerList = [owner[field] ?? []].flat();
+		const providerList = [provider[field] ?? []].flat();
+		const values = new Set(
+			[...ownerList, ...providerList, "\0unnamed"].map((entry) =>
+				entry.replace(/^!/, ""),
+			),
+		);
+		return [...values].every(
+			(value) =>
+				!allowsPlatform(value, ownerList) ||
+				allowsPlatform(value, providerList),
+		);
 	});
+}
+
+/** npm-install-checks 7.1.0's checkList: an empty list or ["any"] allows all. */
+function allowsPlatform(
+	value: string,
+	list: readonly string[],
+): boolean {
+	if (
+		list.length === 0 ||
+		(list.length === 1 && list[0] === "any")
+	)
+		return true;
+	let negated = 0;
+	let match = false;
+	for (const entry of list) {
+		if (entry.startsWith("!")) {
+			negated++;
+			if (value === entry.slice(1)) return false;
+		} else match ||= value === entry;
+	}
+	return match || negated === list.length;
 }
 
 function localRuntimeSourceRequired(name: string): Error {
