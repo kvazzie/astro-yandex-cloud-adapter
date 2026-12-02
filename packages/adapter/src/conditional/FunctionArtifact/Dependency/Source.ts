@@ -724,9 +724,11 @@ export async function readPnpmLocalBindings(modules: string) {
 				return null;
 			}
 		} catch (cause) {
-			// A file where pnpm keeps its folder leaves no lockfile either.
+			// A file where pnpm keeps its folder leaves no lockfile either, and
+			// one the build cannot read is no evidence: an edge that needs it
+			// gets no binding, while registry pins proceed.
 			if (
-				!["ENOENT", "ENOTDIR"].includes(
+				!["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes(
 					(cause as NodeJS.ErrnoException).code ?? "",
 				)
 			)
@@ -887,10 +889,16 @@ export async function readPnpmLocalBindings(modules: string) {
 	// metadata is keyed without the snapshot's peer suffix.
 	const packageDirectory = (key: string): string | undefined => {
 		const name = withoutPeers(key);
-		return (
-			lock?.packages?.[name]?.resolution?.directory ??
-			/@file:(.+)$/.exec(name)?.[1]
-		);
+		const resolution = lock?.packages?.[name]?.resolution;
+		if (resolution?.directory !== undefined)
+			return resolution.directory;
+		// A file: archive is a tarball, not a folder of its own.
+		const path = /@file:(.+)$/.exec(name)?.[1];
+		return resolution?.tarball !== undefined ||
+			(path !== undefined &&
+				/\.(?:tgz|tar|tar\.gz)$/i.test(path))
+			? undefined
+			: path;
 	};
 	/**
 	 * The Git source pnpm recorded for an installed folder, as a resolved
@@ -979,6 +987,17 @@ export async function readPnpmLocalBindings(modules: string) {
 			return undefined;
 		return tarball ?? reference;
 	};
+	/**
+	 * The folder pnpm resolves an owner's relative requests from: a directory
+	 * package's own folder, else the lockfile's, as pnpm 10.34.9 does for a
+	 * tarball or registry owner.
+	 */
+	const ownerBase = (ownerKey: string) => {
+		const ownerDirectory = packageDirectory(ownerKey);
+		return ownerDirectory === undefined
+			? lockRoot
+			: resolve(lockRoot, ownerDirectory);
+	};
 	const binding = (
 		owner: string,
 		slot: string,
@@ -1036,11 +1055,7 @@ export async function readPnpmLocalBindings(modules: string) {
 					child.location !== join(storeModules(owner), slot))
 			)
 				return false;
-			const ownerDirectory = packageDirectory(ownerKey);
-			return (
-				ownerDirectory !== undefined &&
-				fileRequest(resolve(lockRoot, ownerDirectory)) === target
-			);
+			return fileRequest(ownerBase(ownerKey)) === target;
 		}
 		if (!childKey) return false;
 		// Metadata left from an earlier install names another package or
@@ -1091,10 +1106,7 @@ export async function readPnpmLocalBindings(modules: string) {
 		if (!spec.startsWith("file:")) return true;
 		// The lock may predate an edit to the owner's manifest. Its archive is
 		// current only when the declared file still resolves to it.
-		const ownerDirectory = packageDirectory(ownerKey);
-		const requested =
-			ownerDirectory !== undefined &&
-			fileRequest(resolve(lockRoot, ownerDirectory));
+		const requested = fileRequest(ownerBase(ownerKey));
 		return (
 			requested ===
 			resolve(lockRoot, withoutPeers(spec).slice("file:".length))

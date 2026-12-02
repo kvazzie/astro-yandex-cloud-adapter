@@ -173,12 +173,14 @@ export async function traceRuntimeDependencies(
   const urlSubpath = async (
     request: string,
     from: string,
+    mapped = false,
   ): Promise<string | undefined> => {
     const packageName = barePackageName(request);
     if (packageName === undefined) return undefined;
     const subpath = request.slice(packageName.length);
-    // A package root resolves through its main fields instead.
-    if (subpath === "") return undefined;
+    // A package root resolves through its main fields instead; only an
+    // imports-map target stops at the nearest folder, as below.
+    if (subpath === "" && !mapped) return undefined;
     // Node resolves a package's own name through its exports first.
     for (let directory = dirname(from); ; directory = dirname(directory)) {
       if (basename(directory) === "node_modules") break;
@@ -210,6 +212,23 @@ export async function traceRuntimeDependencies(
             (info) => info.isDirectory(),
             () => false,
           ));
+        if (folder && subpath === "") {
+          // A mapped package root in a folder without a manifest loads its
+          // legacy index or nothing; nft would look past the folder.
+          if (text !== undefined) return undefined;
+          for (const index of ["index.js", "index.json", "index.node"]) {
+            const path = join(root, index);
+            if (
+              planned.has(path) ||
+              (await stat(path).then(
+                (info) => info.isFile(),
+                () => false,
+              ))
+            )
+              return path;
+          }
+          return join(root, "index.js");
+        }
         if (folder) {
           try {
             const { exports } = (
@@ -326,7 +345,7 @@ export async function traceRuntimeDependencies(
           ? {
               // Node resolves a mapped package target as a URL in both modes.
               request: mapped
-                ? (await urlSubpath(selection.target, declaring)) ||
+                ? (await urlSubpath(selection.target, declaring, true)) ||
                   selection.target
                 : fileURLToPath(
                     new URL(selection.target, pathToFileURL(declaring)),

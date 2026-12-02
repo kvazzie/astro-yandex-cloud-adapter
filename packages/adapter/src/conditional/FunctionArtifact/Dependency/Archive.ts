@@ -246,8 +246,8 @@ export async function installedFromArchive(
 		const installed = await open(
 			real,
 			constants.O_RDONLY | (constants.O_NONBLOCK ?? 0),
-		).then(
-			async (handle) => {
+		)
+			.then(async (handle) => {
 				try {
 					return (await handle.stat()).isFile()
 						? await handle.readFile()
@@ -255,9 +255,9 @@ export async function installedFromArchive(
 				} finally {
 					await handle.close();
 				}
-			},
-			() => undefined,
-		);
+			})
+			// A file that cannot be opened, checked or read is not this copy's.
+			.catch(() => undefined);
 		if (!installed?.equals(contents)) return false;
 	}
 	return true;
@@ -463,15 +463,34 @@ async function verifyTracedFilesArePacked(
 	canonical: (path: string) => Promise<string>,
 ): Promise<void> {
 	const archived = packedFiles(bytes);
-	// Node resolves a package's own name through its exports, from its folder.
-	const own = readPackedManifest(bytes) as
-		{ name?: unknown; exports?: unknown } | undefined;
-	const selfName =
-		typeof own?.name === "string" &&
-		own.exports !== undefined &&
-		own.exports !== null
-			? own.name
-			: undefined;
+	// Node resolves a package's own name through its exports, from the
+	// loader's nearest manifest, which can be a packed vendored package's.
+	const selfName = (loader: string): string | undefined => {
+		let scope = posix.dirname(
+			toPosix(relative(directory, loader)),
+		);
+		for (;;) {
+			const manifest = archived.get(
+				scope === "." ? "package.json" : `${scope}/package.json`,
+			);
+			if (manifest) {
+				try {
+					const { name, exports } = JSON.parse(
+						stripJsonBom(manifest.toString("utf8")),
+					) as { name?: unknown; exports?: unknown };
+					return typeof name === "string" &&
+						exports !== undefined &&
+						exports !== null
+						? name
+						: undefined;
+				} catch {
+					return undefined;
+				}
+			}
+			if (scope === ".") return undefined;
+			scope = posix.dirname(scope);
+		}
+	};
 	const locations = new Set(
 		packages.map(({ location }) => location),
 	);
@@ -577,13 +596,15 @@ async function verifyTracedFilesArePacked(
 				: [{ path: file }];
 			for (const request of checks) {
 				if ("name" in request) {
-					// A self-reference loads the file from this package's archive.
-					if (
-						request.name === selfName &&
-						inside(file) &&
-						archived.has(toPosix(relative(directory, file)))
-					)
-						continue;
+					// A self-reference loads the file from this package's archive,
+					// which must hold it.
+					if (request.name === selfName(parent)) {
+						const target = toPosix(relative(directory, file));
+						if (inside(file) && archived.has(target)) continue;
+						throw new Error(
+							`The npm archive of the local runtime package at ${directory} omits ${target}. Include this file in the package.`,
+						);
+					}
 					const found = (from: string) =>
 						owners.some(
 							(owner) =>

@@ -377,16 +377,19 @@ export async function resolvePinnedRuntimeDependencies(
 			const reference = withoutPeers(key).slice(
 				key.indexOf("@", 1) + 1,
 			);
-			// A Git copy, such as one an override installs for a registry range,
-			// holds contents the registry does not serve.
+			// A Git or remote tarball copy, such as one an override installs for
+			// a registry range, holds contents the registry does not serve.
+			const bindings = await pnpmLocalBindings(
+				installation.directories,
+			);
+			const real = await realpath(location).catch(
+				() => location,
+			);
 			return /^(?:file|link):/.test(reference) ||
-				(
-					await pnpmLocalBindings(installation.directories)
-				).gitOrigin(
-					await realpath(location).catch(() => location),
-					location,
-					manifest,
-				) !== undefined
+				bindings.gitOrigin(real, location, manifest) !==
+					undefined ||
+				bindings.remoteOrigin(real, location, manifest) !==
+					undefined
 				? "local"
 				: semver.valid(reference)
 					? "registry"
@@ -2243,11 +2246,18 @@ async function sourceMatches(
 	const bytes = read;
 	// One read decides both: an archive that no longer has the digest a lock
 	// row recorded was rebuilt, and says nothing about the installed copy.
+	// Only a digest ssri can read checks anything; with another, the bytes
+	// decide as without one.
+	const digest =
+		typeof recordedIntegrity === "string" &&
+		ssri.parse(recordedIntegrity)
+			? recordedIntegrity
+			: undefined;
 	if (
 		bytes !== undefined &&
 		type === "file" &&
-		typeof recordedIntegrity === "string" &&
-		ssri.checkData(bytes, recordedIntegrity) === false
+		digest !== undefined &&
+		ssri.checkData(bytes, digest) === false
 	)
 		return undefined;
 	// A source that disappeared before it was read says nothing.
@@ -2256,7 +2266,7 @@ async function sourceMatches(
 		return true;
 	// An archive that still has its recorded digest is what npm installed,
 	// even where the copy changed since; a folder is never checked against one.
-	return type === "file" && typeof recordedIntegrity === "string"
+	return type === "file" && digest !== undefined
 		? "changed"
 		: false;
 }
