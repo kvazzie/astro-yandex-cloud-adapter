@@ -607,9 +607,10 @@ export async function resolvePinnedRuntimeDependencies(
 		installed: InstalledSource,
 	): string | undefined => {
 		const row = activeLockEntry(installed.location);
+		// npm omits a row's name when it matches the slot's.
 		return row?.resolved &&
 			row.version === installed.version &&
-			(row.name ?? installed.manifest.name) ===
+			(row.name ?? slotNameOf(installed.location)) ===
 				installed.manifest.name
 			? row.resolved
 			: undefined;
@@ -695,15 +696,9 @@ export async function resolvePinnedRuntimeDependencies(
 		const remote = request
 			? undefined
 			: remoteRequest(name, spec);
-		if (remote) {
-			const recorded =
-				(await npmOrigin(installed.location, installed.manifest))
-					?.resolved ?? lockedOrigin(installed);
-			if (recorded === undefined) return "none";
-			return recorded === remote ? "agrees" : "contradicts";
-		}
-		if (!request) return "none";
-		// pnpm's record of a registry copy refutes a local request.
+		if (!request && !remote) return "none";
+		// pnpm's record of a registry copy refutes a local or remote tarball
+		// request, also below an owner pnpm did not install.
 		const pnpm = installedAt(installed.location);
 		if (
 			pnpm?.manager === "pnpm" &&
@@ -716,6 +711,14 @@ export async function resolvePinnedRuntimeDependencies(
 			)
 		)
 			return "contradicts";
+		if (remote) {
+			const recorded =
+				(await npmOrigin(installed.location, installed.manifest))
+					?.resolved ?? lockedOrigin(installed);
+			if (recorded === undefined) return "none";
+			return recorded === remote ? "agrees" : "contradicts";
+		}
+		if (!request) return "none";
 		const current = await npmOrigin(
 			installed.location,
 			installed.manifest,
@@ -748,7 +751,7 @@ export async function resolvePinnedRuntimeDependencies(
 				row?.resolved &&
 				// Only a row describing this copy vouches for its archive.
 				row.version === installed.version &&
-				(row.name ?? installed.manifest.name) ===
+				(row.name ?? slotNameOf(installed.location)) ===
 					installed.manifest.name &&
 				(await samePath(
 					localRequestPath(name, row.resolved, lock.directory)
@@ -1156,11 +1159,10 @@ export async function resolvePinnedRuntimeDependencies(
 						));
 					const edgeSpec =
 						inBundle || shrinkwrapped ? range : override.spec;
-					// A raw bundled or shrinkwrapped request stays relative to its declarer.
-					const useOverrideBase =
-						!inBundle &&
-						!shrinkwrapped &&
-						override.useOverrideBase;
+					// npm 10.9.0's dep-valid resolves even a raw bundled or shrinkwrapped
+					// request from the override root when an override matches the edge
+					// (from-path.js reads the edge's override, not the spec it checks).
+					const useOverrideBase = override.useOverrideBase;
 					const requirement = parseRuntimeRequirement(
 						name,
 						edgeSpec,
@@ -2370,7 +2372,7 @@ async function matchesOptionalLocalRequest(
 				?.resolved ??
 			(row?.resolved &&
 			row.version === installed.version &&
-			(row.name ?? installed.manifest.name) ===
+			(row.name ?? slotNameOf(installed.location)) ===
 				installed.manifest.name
 				? row.resolved
 				: undefined);

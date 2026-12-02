@@ -513,18 +513,40 @@ async function selectOnce(
 				await read(requirement),
 				undefined,
 			);
-		const configured = await configuredTag(
-			packageName,
-			name,
-			appRoot,
-		);
+		// With npm's configured tag name, the candidates' own tags still name
+		// its version when npm view name fails.
+		const probe = () =>
+			configuredTag(packageName, name, appRoot).then(
+				(tag) => ({ tag }),
+				(cause: unknown) => {
+					if (name === undefined) throw cause;
+					return undefined;
+				},
+			);
+		const before = await probe();
 		const versions = await read(requirement);
-		await unchanged(configured);
+		const after = before && (await probe());
+		if (!before || !after) {
+			const tagged = versions.find(
+				(entry) => entry["dist-tags"],
+			)?.["dist-tags"]?.[name!];
+			// A tag target outside the candidates takes no part in the pick.
+			return npmSelection(
+				packageName,
+				requirement,
+				versions,
+				versions.some(({ version }) => version === tagged)
+					? tagged
+					: undefined,
+			);
+		}
+		if (after.tag?.version !== before.tag?.version)
+			throw changed();
 		return npmSelection(
 			packageName,
 			requirement,
 			versions,
-			inSnapshot(configured, versions),
+			inSnapshot(before.tag, versions),
 		);
 	}
 	// npm view name@* reads the configured tag's version. When that read
@@ -606,8 +628,9 @@ function configuredFrom(
 	tags: Record<string, string> | undefined,
 	name?: string,
 ): ConfiguredTag | undefined {
-	// Without dist-tags, no tag can name the version npm reported.
-	if (name !== undefined && !tags) return undefined;
+	// Without dist-tags, no tag can name the version npm reported: npm view
+	// matched the configured value as a range, which npm install ignores.
+	if (!tags) return undefined;
 	if (name !== undefined && tags) {
 		if (tags[name] === version)
 			return { version, names: [name] };

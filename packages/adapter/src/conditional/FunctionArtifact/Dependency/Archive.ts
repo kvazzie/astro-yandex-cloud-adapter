@@ -200,7 +200,12 @@ export async function installedFromArchive(
 	// later entry for the same extracted path replaces an earlier one.
 	const extracted = new Map<string, Buffer>();
 	const ignores = new Set<string>();
-	for (const [name, contents] of entries) {
+	for (const [raw, contents] of entries) {
+		// node-tar hands pacote Windows names with "/" separators.
+		const name =
+			process.platform === "win32"
+				? raw.replaceAll("\\", "/")
+				: raw;
 		const base = posix.basename(name);
 		let entry = name;
 		if (base === ".npmignore") ignores.add(name);
@@ -446,6 +451,15 @@ async function verifyTracedFilesArePacked(
 	canonical: (path: string) => Promise<string>,
 ): Promise<void> {
 	const archived = packedFiles(bytes);
+	// Node resolves a package's own name through its exports, from its folder.
+	const own = readPackedManifest(bytes) as
+		{ name?: unknown; exports?: unknown } | undefined;
+	const selfName =
+		typeof own?.name === "string" &&
+		own.exports !== undefined &&
+		own.exports !== null
+			? own.name
+			: undefined;
 	const locations = new Set(
 		packages.map(({ location }) => location),
 	);
@@ -549,6 +563,13 @@ async function verifyTracedFilesArePacked(
 				: [{ path: file }];
 			for (const request of checks) {
 				if ("name" in request) {
+					// A self-reference loads the file from this package's archive.
+					if (
+						request.name === selfName &&
+						inside(file) &&
+						archived.has(toPosix(relative(directory, file)))
+					)
+						continue;
 					const found = (from: string) =>
 						owners.some(
 							(owner) =>

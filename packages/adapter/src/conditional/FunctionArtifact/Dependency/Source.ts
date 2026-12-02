@@ -700,16 +700,32 @@ export async function readPnpmLocalBindings(modules: string) {
 			return undefined;
 		}
 	};
-	// pnpm's global virtual store keeps the project's current lockfile in
-	// node_modules/.pnpm and names each store folder by a graph hash.
-	let lock = await readLock(join(virtualStore, "lock.yaml"));
-	const global =
-		lock === undefined &&
-		virtualStore !== join(modules, ".pnpm") &&
-		(lock = await readLock(
-			join(modules, ".pnpm", "lock.yaml"),
-		)) !== undefined;
+	// pnpm 10.34.9 keeps the project's current lockfile in node_modules/.pnpm
+	// beside any other virtual store; older versions kept it in the store.
+	const storeLock = await readLock(
+		join(virtualStore, "lock.yaml"),
+	);
+	let lock =
+		storeLock === undefined &&
+		virtualStore !== join(modules, ".pnpm")
+			? await readLock(join(modules, ".pnpm", "lock.yaml"))
+			: storeLock;
 	lock ??= null;
+	// The global virtual store, <storeDir>/links, names each store folder by
+	// a graph hash and keeps no lockfile. The hoisted linker never uses it.
+	const storeDir = (metadata as { storeDir?: unknown } | null)
+		?.storeDir;
+	const outside = relative(modules, virtualStore);
+	const global =
+		metadata?.nodeLinker !== "hoisted" &&
+		(typeof storeDir === "string"
+			? virtualStore ===
+				(await realpath(join(storeDir, "links")).catch(() =>
+					join(storeDir, "links"),
+				))
+			: storeLock === undefined &&
+				(/^\.\.(?:[\\/]|$)/.test(outside) ||
+					isAbsolute(outside)));
 	const snapshots = (lock?.snapshots ?? {}) as Record<
 		string,
 		{

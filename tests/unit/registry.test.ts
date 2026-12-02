@@ -405,6 +405,51 @@ describe("install registry metadata", () => {
 		});
 	});
 
+	it.each(["first", "confirming"] as const)(
+		"takes the configured tag from the range rows when the %s tag read fails",
+		async (failing) => {
+			const tags = { latest: "1.2.3" };
+			const rows = ["1.2.3", "1.9.0"].map((version) => ({
+				version,
+				"dist-tags": tags,
+			}));
+			let tagReads = 0;
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args[0] === "config")
+						return Promise.resolve({
+							stdout: "latest\n",
+							stderr: "",
+						});
+					if (tagRead(args)) {
+						tagReads++;
+						return failing === "first" || tagReads > 1
+							? Promise.reject(new Error("ETIMEDOUT"))
+							: Promise.resolve({
+									stdout: JSON.stringify({
+										version: "1.2.3",
+										"dist-tags": tags,
+									}),
+								});
+					}
+					return Promise.resolve({
+						stdout: JSON.stringify(
+							args.includes("child@^1.0.0")
+								? rows
+								: rows.find((row) =>
+										args.includes(`child@${row.version}`),
+									),
+						),
+					});
+				},
+			);
+			await expect(
+				npmRegistry.resolve("child", "^1.0.0"),
+			).resolves.toMatchObject({ version: "1.2.3" });
+			expect(tagReads).toBeGreaterThan(0);
+		},
+	);
+
 	it("takes the configured tag from the stable rows when both tag reads fail", async () => {
 		const tags = { latest: "1.0.0" };
 		command.mockImplementation(
@@ -831,33 +876,50 @@ describe("install registry metadata", () => {
 		});
 	});
 
-	it("reads npm's lone version for a tag name no dist-tag holds", async () => {
-		const rows = ["1.2.3", "1.3.0"].map((version) => ({
-			version,
-		}));
-		command.mockImplementation((_file: string, args: string[]) =>
-			Promise.resolve({
-				stdout:
-					args[0] === "config"
-						? "1.2\n"
-						: JSON.stringify(
-								// npm prints the lone matching version for tag=1.2.
-								tagRead(args)
-									? "1.2.3"
-									: args.includes("child@^1")
-										? rows
-										: rows.find((row) =>
-												args.includes(`child@${row.version}`),
+	it.each([true, false])(
+		"reads npm's lone version for a tag name no dist-tag holds (npm config readable: %s)",
+		async (readable) => {
+			const rows = ["1.2.3", "1.3.0"].map((version) => ({
+				version,
+			}));
+			command.mockImplementation(
+				(_file: string, args: string[]) =>
+					args[0] === "config" && !readable
+						? Promise.reject(
+								new Error("Command failed: npm config"),
+							)
+						: Promise.resolve({
+								stdout:
+									args[0] === "config"
+										? "1.2\n"
+										: JSON.stringify(
+												// npm prints the lone matching version for tag=1.2.
+												tagRead(args)
+													? "1.2.3"
+													: args.includes("child@^1")
+														? rows
+														: rows.find((row) =>
+																args.includes(
+																	`child@${row.version}`,
+																),
+															),
 											),
-							),
-			}),
-		);
-		await expect(
-			npmRegistry.resolve("child", "^1"),
-		).resolves.toMatchObject({
-			version: "1.3.0",
-		});
-	});
+							}),
+			);
+			await expect(
+				npmRegistry.resolve("child", "^1"),
+			).resolves.toMatchObject({
+				version: "1.3.0",
+			});
+			// A readable range-like value skips the unqualified read; without it,
+			// npm's bare version answer must be parsed.
+			expect(
+				command.mock.calls.some(([, args]) =>
+					tagRead(args as string[]),
+				),
+			).toBe(!readable);
+		},
+	);
 
 	it("does not take latest for a configured tag value that is no dist-tag name", async () => {
 		// npm 10.9 with tag=^1.0.0: npm view reads the value as a range and
