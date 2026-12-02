@@ -893,6 +893,7 @@ export async function readPnpmLocalBindings(modules: string) {
 		slot: string,
 		child: InstalledSource,
 		fileRequest: (ownerSource: string) => string | undefined,
+		requestedUrl?: string,
 	): boolean | undefined => {
 		const ownerKey = locator(owner, owner);
 		// Without the owner's lockfile key, pnpm's metadata says nothing here.
@@ -959,6 +960,12 @@ export async function readPnpmLocalBindings(modules: string) {
 			child.location !== join(storeModules(owner), slot)
 		)
 			return false;
+		// A remote tarball reference must still be the requested URL.
+		if (/^https?:/.test(withoutPeers(spec)))
+			return (
+				requestedUrl === undefined ||
+				withoutPeers(spec) === requestedUrl
+			);
 		if (!spec.startsWith("file:")) return true;
 		// The lock may predate an edit to the owner's manifest. Its archive is
 		// current only when the declared file still resolves to it.

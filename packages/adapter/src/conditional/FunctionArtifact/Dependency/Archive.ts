@@ -137,7 +137,12 @@ const segmentSeparator =
 
 /** npm strips the first path component of each entry, whatever its name. */
 function strippedName(name: string): string {
-	return name.split("/").slice(1).join("/");
+	// On Windows node-tar turns backslashes into separators before stripping.
+	const normalized =
+		process.platform === "win32"
+			? name.replaceAll("\\", "/")
+			: name;
+	return normalized.split("/").slice(1).join("/");
 }
 
 /** The files npm extracts, by their path inside the package. */

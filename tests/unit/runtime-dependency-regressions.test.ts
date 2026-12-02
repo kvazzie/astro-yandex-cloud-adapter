@@ -2178,6 +2178,8 @@ describe("runtime dependency regressions", () => {
 						"node_modules/ms": {
 							version: "2.1.3",
 							resolved: "file:fork/ms-2.1.3.tgz",
+							// A digest recorded for a regular archive checks nothing here.
+							integrity: "sha512-aW5zdGFsbGVk",
 						},
 					},
 				}),
@@ -4132,6 +4134,112 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
+	it("drops an optional remote tarball child that no lockfile records", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-optional-remote-unrecorded-"),
+			),
+		);
+		try {
+			const leaf = "node_modules/carrier/node_modules/leaf";
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { carrier: "1.0.0" } },
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: {
+						leaf: "https://mirror.example.test/leaf.tgz",
+					},
+				},
+				[leaf]: { name: "leaf", version: "1.0.0" },
+			});
+			// No npm lockfile records which URL supplied leaf.
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier"]),
+				registryStub(),
+			);
+			expect(graph.some(({ name }) => name === "leaf")).toBe(
+				false,
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not take another package's archive row as the declarer's base for another consumer", async () => {
+		const workspace = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-provider-declarer-name-"),
+			),
+		);
+		try {
+			const root = join(workspace, "app");
+			await writeManifests(workspace, {
+				app: {
+					name: "app",
+					dependencies: {
+						carrier: "npm:other@1.0.0",
+						provider: "^1.0.0",
+					},
+				},
+				// other@1.0.0 replaced the recorded carrier@1.0.0 in its slot.
+				"app/node_modules/carrier": {
+					name: "other",
+					version: "1.0.0",
+					optionalDependencies: {
+						leaf: "file:./leaf-1.0.0.tgz",
+					},
+				},
+				"app/node_modules/provider": {
+					name: "provider",
+					version: "1.0.0",
+					dependencies: { leaf: "^1.0.0" },
+				},
+				"app/node_modules/leaf": {
+					name: "leaf",
+					version: "1.0.0",
+				},
+				fork: { name: "leaf", version: "1.0.0" },
+			});
+			await mkdir(join(workspace, "vendor"));
+			await writeFile(
+				join(workspace, "vendor/leaf-1.0.0.tgz"),
+				await packed(join(workspace, "fork")),
+			);
+			await writeFile(
+				join(root, "package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"": { name: "app" },
+						"node_modules/carrier": {
+							version: "1.0.0",
+							resolved: "file:../vendor/carrier-1.0.0.tgz",
+						},
+						"node_modules/provider": {
+							version: "1.0.0",
+							resolved:
+								"https://registry.example.test/provider-1.0.0.tgz",
+						},
+					},
+				}),
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["provider"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "leaf"),
+			).toMatchObject({
+				resolved: "https://registry.example.test/leaf-1.0.0.tgz",
+			});
+		} finally {
+			await rm(workspace, { recursive: true, force: true });
+		}
+	});
+
 	it("keeps a local tarball's origin after npm install --package-lock-only", async () => {
 		const root = await realpath(
 			await mkdtemp(join(tmpdir(), "yandex-lock-only-origin-")),
@@ -5141,6 +5249,75 @@ describe("runtime dependency regressions", () => {
 			await rm(root, { recursive: true, force: true });
 		}
 	});
+
+	it.each(["old", "new"] as const)(
+		"follows pnpm's optional remote tarball only for the requested URL (%s)",
+		async (requested) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-pnpm-remote-optional-"),
+				),
+			);
+			try {
+				const oldUrl = "https://example.org/helper-old.tgz";
+				const childKey = `helper@${oldUrl}`;
+				const helper =
+					"node_modules/carrier/node_modules/helper";
+				await writeManifests(root, {
+					"": { dependencies: { carrier: "file:../carrier" } },
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						optionalDependencies: {
+							helper: `https://example.org/helper-${requested}.tgz`,
+						},
+					},
+					[helper]: { name: "helper", version: "1.0.0" },
+				});
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						nodeLinker: "hoisted",
+						virtualStoreDir: ".pnpm",
+						hoistedLocations: {
+							"carrier@file:../carrier": [
+								"node_modules/carrier",
+							],
+							[childKey]: [helper],
+						},
+					}),
+				);
+				await mkdir(join(root, "node_modules/.pnpm"));
+				// pnpm installed helper from the old URL.
+				await writeFile(
+					join(root, "node_modules/.pnpm/lock.yaml"),
+					JSON.stringify({
+						packages: {
+							"carrier@file:../carrier": {
+								resolution: { directory: "../carrier" },
+							},
+						},
+						snapshots: {
+							"carrier@file:../carrier": {
+								optionalDependencies: { helper: oldUrl },
+							},
+							[childKey]: { optional: true },
+						},
+					}),
+				);
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				);
+				expect(graph.some(({ name }) => name === "helper")).toBe(
+					requested === "old",
+				);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("assigns a pnpm store inside an npm node_modules to pnpm", async () => {
 		const root = await realpath(
@@ -9812,6 +9989,19 @@ describe("runtime dependency regressions", () => {
 		try {
 			const output = join(root, "server");
 			await mkdir(output);
+			await writeManifests(root, {
+				"node_modules/dep": {
+					name: "dep",
+					version: "1.0.0",
+					exports: "./index.mjs",
+				},
+			});
+			await writeFile(
+				join(root, "node_modules/dep/index.mjs"),
+				"export default 1;",
+			);
+			// lib.mjs is reachable only through the self-reference.
+			await writeFile(join(output, "lib.mjs"), "import 'dep';");
 			// Node resolves #self to the emitted package by its own name.
 			const trace = await traceRuntimeDependencies(
 				[
@@ -9826,12 +10016,12 @@ describe("runtime dependency regressions", () => {
 							}),
 						),
 					},
-					{ path: "lib.mjs", contents: "export default 1;" },
 					{ path: "index.mjs", contents: "import '#self';" },
 				],
 				pathToFileURL(`${output}/`),
 			);
 			expect(trace.packages.has("app")).toBe(false);
+			expect(trace.packages.has("dep")).toBe(true);
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}
@@ -10101,7 +10291,23 @@ describe("runtime dependency regressions", () => {
 		);
 		try {
 			const output = join(root, "server");
-			await mkdir(output);
+			await mkdir(join(output, "nested"), { recursive: true });
+			await writeManifests(root, {
+				"node_modules/dep": {
+					name: "dep",
+					version: "1.0.0",
+					exports: "./index.mjs",
+				},
+			});
+			await writeFile(
+				join(root, "node_modules/dep/index.mjs"),
+				"export default 1;",
+			);
+			// value.mjs is reachable only through the self-reference.
+			await writeFile(
+				join(output, "nested/value.mjs"),
+				"import 'dep';",
+			);
 			// nested/ resolves #value to its own exports by its own name.
 			const trace = await traceRuntimeDependencies(
 				[
@@ -10122,10 +10328,6 @@ describe("runtime dependency regressions", () => {
 						}),
 					},
 					{
-						path: "nested/value.mjs",
-						contents: "export default 1;",
-					},
-					{
 						path: "nested/index.mjs",
 						contents: "import '#value';",
 					},
@@ -10133,10 +10335,63 @@ describe("runtime dependency regressions", () => {
 				pathToFileURL(`${output}/`),
 			);
 			expect(trace.packages.has("internal")).toBe(false);
+			expect(trace.packages.has("dep")).toBe(true);
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}
 	});
+
+	it.each([
+		{ key: "1.5", loaded: false },
+		{ key: "1.50", loaded: true },
+		{ key: "-1", loaded: true },
+	])(
+		"follows Node 22.12's numeric condition keys ($key)",
+		async ({ key, loaded }) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-imports-numeric-spelling-"),
+				),
+			);
+			try {
+				await writeManifests(root, {
+					"node_modules/dep": {
+						name: "dep",
+						version: "1.0.0",
+						exports: "./index.mjs",
+					},
+				});
+				await writeFile(
+					join(root, "node_modules/dep/index.mjs"),
+					"export default 1;",
+				);
+				const output = join(root, "server");
+				await mkdir(output);
+				// Node rejects a key whose number spells it back: 1.5, not 1.50.
+				const trace = await traceRuntimeDependencies(
+					[
+						{
+							path: "package.json",
+							contents: JSON.stringify({
+								type: "module",
+								imports: {
+									"#dep": { [key]: "dep", default: "dep" },
+								},
+							}),
+						},
+						{
+							path: "index.mjs",
+							contents: "try { await import('#dep'); } catch {}",
+						},
+					],
+					pathToFileURL(`${output}/`),
+				);
+				expect(trace.packages.has("dep")).toBe(loaded);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("keeps a literal * in an exact imports-map key's package target", async () => {
 		const root = await realpath(

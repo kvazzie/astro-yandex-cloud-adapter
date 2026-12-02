@@ -39,12 +39,14 @@ afterEach(() => {
 /** Answers npm view with `value` and npm config get tag with `tag`. */
 function metadata(value: unknown, tag = "latest") {
 	command.mockImplementation((_file: string, args: string[]) =>
-		tagRead(args)
-			? tagVersion(value, tag)
-			: Promise.resolve({
-					stdout: JSON.stringify(value),
-					stderr: "",
-				}),
+		args[0] === "config"
+			? Promise.resolve({ stdout: `${tag}\n`, stderr: "" })
+			: tagRead(args)
+				? tagVersion(value, tag)
+				: Promise.resolve({
+						stdout: JSON.stringify(value),
+						stderr: "",
+					}),
 	);
 }
 
@@ -99,6 +101,9 @@ function views(
 	tag = "latest",
 ) {
 	command.mockImplementation((_file: string, args: string[]) => {
+		// npm config names the configured tag.
+		if (args[0] === "config")
+			return Promise.resolve({ stdout: `${tag}\n`, stderr: "" });
 		if (tagRead(args))
 			return tagVersion(Object.values(byRequest).flat(), tag);
 		const spec = args[args.indexOf("--") + 1]!;
@@ -796,6 +801,37 @@ describe("install registry metadata", () => {
 		});
 	});
 
+	it("does not query npm view for a configured tag that is a range such as *", async () => {
+		const rows = ["1.0.0", "1.3.0"].map((version) => ({
+			version,
+		}));
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({ stdout: "*\n" });
+				// An unqualified npm view could print every version.
+				if (tagRead(args))
+					return Promise.reject(
+						new Error("unexpected tag read"),
+					);
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						args.includes("child@^1")
+							? rows
+							: rows.find((row) =>
+									args.includes(`child@${row.version}`),
+								),
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "^1"),
+		).resolves.toMatchObject({
+			version: "1.3.0",
+		});
+	});
+
 	it("prefers npm's configured tag inside a loose range like 01.x", async () => {
 		const tags = { latest: "1.0.0" };
 		metadata([
@@ -1250,10 +1286,19 @@ describe("install registry metadata", () => {
 		expect(
 			calls.filter((call) => call !== "config").slice(0, 2),
 		).toEqual(["tag", "child@>=1"]);
-		// The tag that appeared started another attempt with fresh candidates.
-		expect(
-			calls.filter((call) => call === "child@>=1").length,
-		).toBeGreaterThanOrEqual(2);
+		// The tag that appeared started another attempt: fresh candidates after
+		// it, then a confirming tag read.
+		const views = calls.filter((call) => call !== "config");
+		const appeared = views.indexOf(
+			"tag",
+			views.indexOf("child@>=1") + 1,
+		);
+		const fresh = views.indexOf("child@>=1", appeared + 1);
+		expect(appeared).toBeGreaterThan(0);
+		expect(fresh).toBeGreaterThan(appeared);
+		expect(views.indexOf("tag", fresh + 1)).toBeGreaterThan(
+			fresh,
+		);
 		// A configured-tag read after a candidate read found beta.
 		expect(
 			calls.slice(calls.indexOf("child@>=1")).includes("tag"),

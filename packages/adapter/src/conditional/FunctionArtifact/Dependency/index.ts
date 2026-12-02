@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import {
+	basename,
 	dirname,
 	join,
 	relative,
@@ -174,10 +175,11 @@ export async function resolvePinnedRuntimeDependencies(
 		// what npm installed: both bases stay possible.
 		if (
 			matches === undefined ||
-			(!matches && typeof locked?.integrity === "string")
+			(matches === false &&
+				typeof locked?.integrity === "string")
 		)
 			return [dirname(archive.path), source.directory];
-		return matches
+		return matches === true
 			? [dirname(archive.path)]
 			: [source.directory];
 	};
@@ -198,6 +200,7 @@ export async function resolvePinnedRuntimeDependencies(
 		slot: string,
 		child: InstalledSource,
 		fileRequest: (ownerSource: string) => string | undefined,
+		requested?: string,
 	): Promise<boolean | undefined> => {
 		const installation = installedAt(child.location);
 		if (!owner || installation?.manager !== "pnpm")
@@ -207,6 +210,7 @@ export async function resolvePinnedRuntimeDependencies(
 			slot,
 			child,
 			fileRequest,
+			requested,
 		);
 	};
 	// Prefer the nearest installation's metadata over the manifest's package manager hint.
@@ -370,7 +374,9 @@ export async function resolvePinnedRuntimeDependencies(
 				}
 			: lock &&
 				  declarerRow !== undefined &&
-				  declarerRow.version === declarerManifest?.version
+				  declarerRow.version === declarerManifest?.version &&
+				  (declarerRow.name ?? slotNameOf(directory)) ===
+						declarerManifest?.name
 				? {
 						resolved: declarerRow.resolved,
 						directory: lock.directory,
@@ -449,20 +455,25 @@ export async function resolvePinnedRuntimeDependencies(
 					: undefined;
 			// An archive rebuilt since the row recorded its digest no longer
 			// shows what npm installed.
-			const differs =
+			const matches =
 				located !== undefined &&
-				(await existingRealPath(located.path)) !== undefined &&
-				(await sourceMatches(
-					located.path,
-					located.type,
-					installed.directory,
-					entry?.integrity,
-				)) === false;
+				(await existingRealPath(located.path)) !== undefined
+					? await sourceMatches(
+							located.path,
+							located.type,
+							installed.directory,
+							entry?.integrity,
+						)
+					: undefined;
 			// An archive that still has the digest npm recorded is what npm
 			// installed: a copy that differs from it may have changed after the
 			// install, so it stays a local copy, delivered as installed, rather
-			// than a registry tarball.
-			return differs && typeof entry?.integrity !== "string";
+			// than a registry tarball. A path that is no archive checks nothing.
+			return (
+				matches === "unread" ||
+				(matches === false &&
+					typeof entry?.integrity !== "string")
+			);
 		};
 		if (
 			current
@@ -742,7 +753,8 @@ export async function resolvePinnedRuntimeDependencies(
 			// postinstall step changed the copy since.
 			return matches === undefined
 				? "none"
-				: matches || typeof integrity === "string"
+				: matches === true ||
+					  (matches === false && typeof integrity === "string")
 					? "agrees"
 					: "contradicts";
 		}
@@ -1214,6 +1226,7 @@ export async function resolvePinnedRuntimeDependencies(
 								name,
 								installedSource,
 								pnpmFileRequest,
+								remoteRequest(name, edgeSpec),
 							);
 							// pnpm's record of a registry copy is no local request's copy.
 							const candidateInstall = installedAt(
@@ -1283,6 +1296,7 @@ export async function resolvePinnedRuntimeDependencies(
 										name,
 										{ ...selected, version: selected.version },
 										pnpmFileRequest,
+										remoteRequest(name, edgeSpec),
 									)
 								: undefined;
 						if (pnpmBinding === false)
@@ -2057,6 +2071,14 @@ async function samePath(
 	);
 }
 
+/** The package name a node_modules folder holds by its path. */
+function slotNameOf(directory: string): string {
+	const parent = basename(dirname(directory));
+	return parent.startsWith("@")
+		? `${parent}/${basename(directory)}`
+		: basename(directory);
+}
+
 /** Whether any candidate request base satisfies the check, in order. */
 async function someBase(
 	bases: readonly (string | undefined)[],
@@ -2071,7 +2093,7 @@ async function sourceMatches(
 	type: "file" | "directory",
 	installedDirectory: string,
 	recordedIntegrity?: unknown,
-): Promise<boolean | undefined> {
+): Promise<boolean | undefined | "unread"> {
 	// Only an absent source is no evidence; an unreadable one is an error.
 	const absent = (cause: unknown) => {
 		if (
@@ -2103,7 +2125,8 @@ async function sourceMatches(
 		type === "directory"
 			? await packLocalDirectory(path).catch(absent)
 			: await readArchive();
-	if (read === false) return false;
+	// Nothing was read, so no digest was checked either.
+	if (read === false) return "unread";
 	const bytes = read;
 	// One read decides both: an archive that no longer has the digest a lock
 	// row recorded was rebuilt, and says nothing about the installed copy.
@@ -2236,14 +2259,22 @@ async function ownsLockOnlyLocalChild(
 				requested.path,
 			)) &&
 			((await existingRealPath(requested.path)) === undefined ||
-				// A digest-confirmed archive is what npm installed, even where a
-				// postinstall step changed the copy since.
-				typeof entry.integrity === "string" ||
-				(await sourceMatches(
-					requested.path,
-					requested.type,
-					installed.directory,
-				)) !== false)
+				(await (async () => {
+					const matches = await sourceMatches(
+						requested.path,
+						requested.type,
+						installed.directory,
+						entry.integrity,
+					);
+					// A digest-confirmed archive is what npm installed, even where
+					// a postinstall step changed the copy since.
+					return (
+						matches === true ||
+						matches === undefined ||
+						(matches === false &&
+							typeof entry.integrity === "string")
+					);
+				})()))
 		);
 	const git = gitRequest(name, requirement);
 	if (git)
@@ -2320,7 +2351,8 @@ async function matchesOptionalLocalRequest(
 				installed.manifest.name
 				? row.resolved
 				: undefined);
-		if (recorded !== undefined) return recorded === remote;
+		// npm checks a remote tarball request against a recorded URL only.
+		return recorded === remote;
 	}
 	// package-lock.json can predate a --no-package-lock run; the fresh hidden
 	// lockfile above records the current install. An older row that does not

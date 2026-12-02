@@ -641,6 +641,13 @@ async function configuredTag(
 	name: string | undefined,
 	appRoot?: URL,
 ): Promise<ConfiguredTag | undefined> {
+	// npm rejects dist-tag names that are semver ranges, so a configured value
+	// such as * or 1.2 names no tag: npm install picks from the range alone.
+	if (
+		name !== undefined &&
+		semver.validRange(name, { loose: true }) !== null
+	)
+		return undefined;
 	let stdout: string;
 	try {
 		({ stdout } = await runNpm(
