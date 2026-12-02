@@ -770,13 +770,15 @@ export async function readPnpmLocalBindings(modules: string) {
 		projectPath === storePath
 			? undefined
 			: await readLock(projectPath);
-	let lock =
+	// The newer record decides, even when pnpm did not finish writing it: an
+	// older lockfile is no evidence for the current install.
+	const current =
 		storeLock !== undefined &&
 		projectLock !== undefined &&
 		projectLock.mtimeMs < storeLock.mtimeMs
-			? storeLock.lock
-			: (projectLock?.lock ?? storeLock?.lock);
-	lock ??= null;
+			? storeLock
+			: (projectLock ?? storeLock);
+	const lock = current?.lock ?? null;
 	// The global virtual store, <storeDir>/links, names each store folder by
 	// a graph hash and keeps no lockfile. The hoisted linker never uses it.
 	const storeDir = (metadata as { storeDir?: unknown } | null)
@@ -1337,6 +1339,7 @@ export async function readInstalledProvenance(
 		directory: string,
 		installedDirectory: string,
 		useOverrideBase?: boolean,
+		declarerSlot?: string,
 	) => Promise<boolean>,
 ): Promise<ReadonlyMap<string, BindingProvenance>> {
 	const applicationDirectory = fileURLToPath(applicationRoot);
@@ -1359,6 +1362,8 @@ export async function readInstalledProvenance(
 		inBundle = false,
 		bundleRoot?: string,
 		root = false,
+		// The node_modules slot the package was reached through.
+		slot?: string,
 	): Promise<void> => {
 		const key = JSON.stringify([
 			directory,
@@ -1484,6 +1489,7 @@ export async function readInstalledProvenance(
 							directory,
 							installed.directory,
 							override.useOverrideBase === true,
+							slot,
 						))
 					)
 						presentLocal.add(selected);
@@ -1515,6 +1521,8 @@ export async function readInstalledProvenance(
 				override.context,
 				childInBundle,
 				childInBundle ? (bundleRoot ?? directory) : undefined,
+				false,
+				installed.location,
 			);
 		}
 	};

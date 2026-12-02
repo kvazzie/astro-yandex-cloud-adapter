@@ -402,11 +402,41 @@ export async function traceRuntimeDependencies(
             () => false,
           ));
         if (folder && subpath === "") {
-          // A mapped package root in a folder without a manifest loads its
-          // legacy index or nothing; nft would look past the folder.
-          if (text !== undefined) return undefined;
-          for (const index of ["index.js", "index.json", "index.node"]) {
-            const path = join(root, index);
+          // A mapped or ES module package root loads from the nearest folder
+          // alone: its exports, else Node's legacy main and index files, or
+          // nothing; nft would look past the folder.
+          let main: unknown;
+          if (text !== undefined) {
+            try {
+              const manifest = JSON.parse(text.replace(/^\uFEFF/, "")) as {
+                exports?: unknown;
+                main?: unknown;
+              };
+              if (manifest.exports !== undefined && manifest.exports !== null)
+                return undefined;
+              main = manifest.main;
+            } catch {
+              return undefined;
+            }
+          }
+          const candidates = [
+            ...(typeof main === "string" && main !== ""
+              ? [
+                  main,
+                  `${main}.js`,
+                  `${main}.json`,
+                  `${main}.node`,
+                  join(main, "index.js"),
+                  join(main, "index.json"),
+                  join(main, "index.node"),
+                ]
+              : []),
+            "index.js",
+            "index.json",
+            "index.node",
+          ];
+          for (const candidate of candidates) {
+            const path = resolvePath(root, candidate);
             if (
               planned.has(path) ||
               (await stat(path).then(
@@ -520,7 +550,10 @@ export async function traceRuntimeDependencies(
       // Node tries each array entry in turn and moves past a package whose
       // exports select an invalid target (ERR_INVALID_PACKAGE_TARGET).
       if (selection && selection.candidates.length > 1)
-        for (const candidate of selection.candidates)
+        for (const candidate of selection.candidates) {
+          // Every earlier entry failed, so Node reaches the throwing one.
+          if (candidate === FAILED_CANDIDATE)
+            throw new InvalidPackageConfig("Invalid package config");
           if (
             !(await invalidExportTarget(
               candidate,
@@ -531,6 +564,7 @@ export async function traceRuntimeDependencies(
             selection = { ...selection, target: candidate };
             break;
           }
+        }
       // Node fails a "#" specifier that no imports-map key in its scope
       // matches; nft's legacy folder rule must not reach a file instead.
       if (specifier.startsWith("#") && !selection)
@@ -591,15 +625,13 @@ export async function traceRuntimeDependencies(
               : /^\.{0,2}\//.test(scoped.request)
                 ? resolvePath(dirname(parent), scoped.request)
                 : undefined;
-      if (
+      const missing =
         exact !== undefined &&
         !planned.has(exact) &&
         !(await stat(exact).then(
           (info) => info.isFile(),
           () => false,
-        ))
-      )
-        throw new Error(`Cannot find module ${exact}`);
+        ));
       // Node 22.12 loads the one file its exports select under the runtime's
       // conditions; nft can reject a package over a missing fallback Node
       // never reaches, or trace every conditional target at once.
@@ -611,6 +643,9 @@ export async function traceRuntimeDependencies(
       if (selected && "path" in selected)
         scopes.push({ parent, manifest: selected.manifest });
       try {
+        // These fail the import as Node does; the recovery below still names
+        // the package the artifact needs.
+        if (missing) throw new Error(`Cannot find module ${exact}`);
         if (selected && "blocked" in selected)
           throw new Error(`Package subpath ${scoped.request} is not exported`);
         resolved =
@@ -798,6 +833,9 @@ export async function traceRuntimeDependencies(
   return { packages, files: traced, parents: parentsOf, requests };
 }
 
+/** Marks where Node's array evaluation would throw after earlier entries. */
+const FAILED_CANDIDATE = "\0failed";
+
 /** Node's ERR_INVALID_PACKAGE_CONFIG, which no array fallback recovers. */
 class InvalidPackageConfig extends Error {}
 
@@ -820,6 +858,8 @@ function selectImport(
   if (!imports || typeof imports !== "object" || Array.isArray(imports))
     return undefined;
   const map = imports as Record<string, unknown>;
+  // Set once an entry Node would only reach after earlier ones fail throws.
+  let failed = false;
   // Node matches a specifier containing "*" only against patterns.
   let key: string | undefined =
     Object.hasOwn(map, specifier) && !specifier.includes("*")
@@ -875,18 +915,23 @@ function selectImport(
       let blocked = value.length === 0;
       let first: string | undefined;
       for (const entry of value) {
+        if (failed) break;
         let selected: string | null | undefined;
         try {
           selected = pick(entry);
         } catch (cause) {
-          // Node evaluates later entries only after earlier ones fail, so an
-          // entry it would never reach ends the collection instead.
-          if (first !== undefined) break;
-          throw cause;
+          // Node evaluates later entries only after earlier ones fail: the
+          // error stays fatal at this point, which a resolver reaches only if
+          // every earlier candidate fails too.
+          if (!candidates || (first === undefined && candidates.length === 0))
+            throw cause;
+          candidates.push(FAILED_CANDIDATE);
+          failed = true;
+          break;
         }
         if (typeof selected === "string") {
           if (!candidates) return selected;
-          candidates.push(selected);
+          if (!candidates.includes(selected)) candidates.push(selected);
           first ??= selected;
           continue;
         }

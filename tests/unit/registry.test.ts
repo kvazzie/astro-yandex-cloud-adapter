@@ -123,9 +123,10 @@ function views(
 			return tagVersion(Object.values(byRequest).flat(), tag);
 		const spec = args[args.indexOf("--") + 1]!;
 		const request = spec.slice(spec.lastIndexOf("@") + 1);
+		// The registry answers an exact read with its latest row for it.
 		const exact = Object.values(byRequest)
 			.flat()
-			.find(
+			.findLast(
 				(entry) =>
 					(entry as { version?: string }).version === request,
 			);
@@ -862,6 +863,57 @@ describe("install registry metadata", () => {
 			npmRegistry.resolve("child", "^1"),
 		).resolves.toMatchObject({ version: "1.0.0" });
 		expect(candidateReads).toBe(2);
+	});
+
+	it("selects again when the selected version's full row changes its engines", async () => {
+		// The registry adds an engines range the function runtime fails to 1.0.0
+		// between the confirming tag read and the exact read.
+		let changed = false;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				const tags = { latest: "1.0.0" };
+				const first = {
+					version: "1.0.0",
+					"dist-tags": tags,
+					...(changed ? { engines: { node: ">=99" } } : {}),
+				};
+				const rows = [
+					first,
+					{ version: "1.1.0", "dist-tags": tags },
+				];
+				if (tagRead(args))
+					return Promise.resolve({
+						stdout: JSON.stringify(first),
+					});
+				if (args.includes("child@^1"))
+					return Promise.resolve({
+						stdout: JSON.stringify(rows),
+					});
+				const version = args.includes("child@1.0.0")
+					? "1.0.0"
+					: "1.1.0";
+				if (version === "1.0.0") changed = true;
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version,
+						...(version === "1.0.0"
+							? { engines: { node: ">=99" } }
+							: {}),
+						dist: {
+							tarball: `https://registry.example.test/child-${version}.tgz`,
+						},
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "^1"),
+		).resolves.toMatchObject({ version: "1.1.0" });
 	});
 
 	it("takes the configured tag from the stable rows when both tag reads fail", async () => {

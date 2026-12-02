@@ -434,7 +434,13 @@ export async function resolvePinnedRuntimeDependencies(
 		directory: string,
 		installedDirectory: string,
 		useOverrideBase = false,
+		declarerSlot?: string,
 	): Promise<boolean> => {
+		// npm's rows say nothing about a declarer pnpm linked into its slot,
+		// such as a workspace folder: its requests resolve from that folder.
+		const pnpmDeclarer =
+			declarerSlot !== undefined &&
+			installationManager(declarerSlot) === "pnpm";
 		// npm resolves an archive-installed declarer's requests beside its
 		// archive, which package-lock.json records for the declarer's folder.
 		// Only a record of the installed declarer names its archive: npm's
@@ -443,10 +449,13 @@ export async function resolvePinnedRuntimeDependencies(
 			name?: string;
 			version?: string;
 		}>(join(directory, "package.json")).catch(() => undefined);
-		const current = declarerManifest
-			? await npmOrigin(directory, declarerManifest)
-			: undefined;
-		const declarerRow = activeLockEntry(directory);
+		const current =
+			declarerManifest && !pnpmDeclarer
+				? await npmOrigin(directory, declarerManifest)
+				: undefined;
+		const declarerRow = pnpmDeclarer
+			? undefined
+			: activeLockEntry(directory);
 		const declarer = current
 			? {
 					resolved: current.resolved,
@@ -1266,7 +1275,11 @@ export async function resolvePinnedRuntimeDependencies(
 									range,
 									provenance,
 									appRoot,
-								);
+								).catch((cause: unknown) => {
+									// The same holds below a lock-only or bundled parent.
+									if (!optional) throw cause;
+									return undefined;
+								});
 					const inBundle = Boolean(
 						installed &&
 						!peer &&

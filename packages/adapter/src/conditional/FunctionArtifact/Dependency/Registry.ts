@@ -325,18 +325,36 @@ async function fetchRegistryMetadata(
 				(entry) => !entry.version || entry.version === exact,
 			);
 	} else {
-		version = await selectRegistryVersion(
-			packageName,
-			requirement,
-			appRoot,
-		);
-		if (version) {
+		// The selected version's full row must still rank as the candidate row
+		// did; a deprecation or engines change in between makes the reads
+		// incoherent, so the selection runs again.
+		for (let attempt = 1; ; attempt++) {
+			const selected = await selectRegistryVersion(
+				packageName,
+				requirement,
+				appRoot,
+			);
+			version = selected?.version;
+			if (!version) break;
 			const published = await requestMetadata<
 				PublishedVersion | PublishedVersion[]
 			>(packageName, version, appRoot);
 			metadata = [published]
 				.flat()
 				.find((entry) => entry.version === version);
+			const ranked = selected?.row;
+			if (
+				!metadata ||
+				!ranked ||
+				(Boolean(ranked.deprecated) ===
+					Boolean(metadata.deprecated) &&
+					enginesAllow(ranked) === enginesAllow(metadata))
+			)
+				break;
+			if (attempt === 3)
+				throw new Error(
+					`The npm registry changed while the "install" dependency strategy resolved ${packageName}@${requirement}. Run the build again.`,
+				);
 		}
 	}
 	if (!version || !metadata)
@@ -376,11 +394,14 @@ async function fetchRegistryMetadata(
 class RegistryChanged extends Error {}
 
 /** Selects a range or tag from selection fields only. */
+/** A selected version and the candidate row its selection ranked. */
+type Selected = { version: string; row?: PublishedVersion };
+
 async function selectRegistryVersion(
 	packageName: string,
 	requirement: string,
 	appRoot?: URL,
-): Promise<string | undefined> {
+): Promise<Selected | undefined> {
 	// The configured tag's name is read once and only when a selection uses it.
 	let name: Promise<string | undefined> | undefined;
 	const tagName = () => (name ??= configuredTagName(appRoot));
@@ -420,7 +441,25 @@ async function selectOnce(
 	requirement: string,
 	tagName: () => Promise<string | undefined>,
 	appRoot?: URL,
-): Promise<string | undefined> {
+): Promise<Selected | undefined> {
+	// npm's pick, with the candidate row it ranked.
+	const chosen = (
+		rows: readonly PublishedVersion[],
+		tagged: string | undefined,
+	): Selected | undefined => {
+		const version = npmSelection(
+			packageName,
+			requirement,
+			rows,
+			tagged,
+		);
+		return version === undefined
+			? undefined
+			: {
+					version,
+					row: rows.find((row) => row.version === version),
+				};
+	};
 	const name =
 		requirement !== "*" && isRegistryTag(requirement)
 			? undefined
@@ -531,9 +570,7 @@ async function selectOnce(
 		const tagged = target(rows);
 		// npm-pick-manifest ignores a default tag whose version has no
 		// manifest and picks from the other candidates.
-		return npmSelection(
-			packageName,
-			requirement,
+		return chosen(
 			rows,
 			rows.some(({ version }) => version === tagged)
 				? tagged
@@ -543,12 +580,7 @@ async function selectOnce(
 	if (requirement !== "*") {
 		// An explicit tag names its version; npm's configured tag plays no part.
 		if (isRegistryTag(requirement))
-			return npmSelection(
-				packageName,
-				requirement,
-				await read(requirement),
-				undefined,
-			);
+			return chosen(await read(requirement), undefined);
 		// With npm's configured tag name, the candidates' own tags still name
 		// its version when npm view name fails.
 		const probe = () =>
@@ -567,9 +599,7 @@ async function selectOnce(
 				(entry) => entry["dist-tags"],
 			)?.["dist-tags"]?.[name!];
 			// A tag target outside the candidates takes no part in the pick.
-			return npmSelection(
-				packageName,
-				requirement,
+			return chosen(
 				versions,
 				versions.some(({ version }) => version === tagged)
 					? tagged
@@ -589,12 +619,7 @@ async function selectOnce(
 				!versions.some(({ version }) => version === confirmed))
 		)
 			throw changed();
-		return npmSelection(
-			packageName,
-			requirement,
-			versions,
-			inSnapshot(before.tag, versions),
-		);
+		return chosen(versions, inSnapshot(before.tag, versions));
 	}
 	// npm view name@* reads the configured tag's version. When that read
 	// fails, npm view name tells an absent tag (E404) from another failure.
@@ -659,7 +684,7 @@ async function selectOnce(
 			)
 				throw changed();
 			if (current?.version === head && usable(current))
-				return head;
+				return { version: head, row: current };
 		}
 		throw cause;
 	}
@@ -682,7 +707,7 @@ async function selectOnce(
 		!stable.some(({ version }) => version === tagged)
 	)
 		throw changed();
-	return npmSelection(packageName, requirement, stable, tagged);
+	return chosen(stable, tagged);
 }
 
 interface ConfiguredTag {

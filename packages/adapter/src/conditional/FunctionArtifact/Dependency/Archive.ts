@@ -196,8 +196,9 @@ function packedFiles(bytes: Buffer): Map<string, Buffer> {
 function extractedPath(path: string): string | undefined {
 	if (path === "" || path.split(segmentSeparator).includes(".."))
 		return undefined;
-	// node-tar strips the leading slashes left after the first component.
-	path = path.replace(/^\/+/, "");
+	// node-tar 6.2.1 skips a name that still starts with "/" after it strips
+	// the first component, as escaping the extraction folder (probe).
+	if (path.startsWith("/")) return undefined;
 	const normalized = posix.normalize(path);
 	return normalized === "." || posix.isAbsolute(normalized)
 		? undefined
@@ -404,6 +405,7 @@ export async function planLocalArchives(
 			location,
 			localDirectory,
 			installedDirectory,
+			inBundle,
 		}) => ({
 			name,
 			location,
@@ -411,6 +413,7 @@ export async function planLocalArchives(
 				(directory): directory is string =>
 					directory !== undefined,
 			),
+			...(inBundle ? { inBundle } : {}),
 		}),
 	);
 	for (const dependency of graph) {
@@ -455,6 +458,8 @@ interface PlannedPackage {
 	name: string;
 	location: string;
 	roots: string[];
+	/** Delivered inside the archive of the package that bundles it. */
+	inBundle?: boolean;
 }
 
 /** Node's lookup of a bare package name from an emitted package location. */
@@ -533,7 +538,7 @@ async function verifyTracedFilesArePacked(
 	};
 	const inside = (file: string) => within(directory, file);
 	const toPosix = (path: string) => path.split(sep).join("/");
-	type Owner = PlannedPackage & { inner: string };
+	type Owner = PlannedPackage & { inner: string; root: string };
 	// The planned packages that deliver a path. Inside this package, npm pack
 	// delivers its own files and omits links; only a dependency link under
 	// node_modules is delivered with the package it points to.
@@ -622,6 +627,19 @@ async function verifyTracedFilesArePacked(
 			const checks: readonly ModuleRequest[] = recorded.length
 				? recorded
 				: [{ path: file }];
+			// A package this one bundles ships in this archive, under its own
+			// packing rules, so the archive must hold the file it loads.
+			if (
+				inside(file) &&
+				owners.some(
+					({ inBundle, root }) =>
+						inBundle && within(directory, root),
+				) &&
+				!archived.has(toPosix(relative(directory, file)))
+			)
+				throw new Error(
+					`The npm archive of the local runtime package at ${directory} omits ${toPosix(relative(directory, file))}, which a package it bundles holds. Include this file in that package.`,
+				);
 			for (const request of checks) {
 				if ("name" in request) {
 					// A self-reference loads the file from this package's archive,
