@@ -351,7 +351,11 @@ export async function resolvePinnedRuntimeDependencies(
 				pnpmPatched(bound) &&
 				(
 					await pnpmLocalBindings(installation.directories)
-				).versionOf(bound) === manifest.version &&
+				).versionOfAt(
+					bound,
+					await realpath(location).catch(() => location),
+					location,
+				) === manifest.version &&
 				withoutPeers(bound).slice(0, bound.indexOf("@", 1)) ===
 					manifest.name
 			)
@@ -363,7 +367,11 @@ export async function resolvePinnedRuntimeDependencies(
 			// Metadata left from an earlier install describes another version.
 			const recordedVersion = (
 				await pnpmLocalBindings(installation.directories)
-			).versionOf(key);
+			).versionOfAt(
+				key,
+				await realpath(location).catch(() => location),
+				location,
+			);
 			const recordedName = withoutPeers(key).slice(
 				0,
 				key.indexOf("@", 1),
@@ -736,7 +744,11 @@ export async function resolvePinnedRuntimeDependencies(
 				const recorded =
 					key === undefined
 						? undefined
-						: bindings.versionOf(key);
+						: bindings.versionOfAt(
+								key,
+								installed.directory,
+								installed.location,
+							);
 				if (
 					recorded !== undefined &&
 					recorded !== installed.version

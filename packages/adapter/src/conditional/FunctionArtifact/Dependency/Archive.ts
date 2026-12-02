@@ -39,6 +39,9 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 	let nextPath: string | undefined;
 	// npm applies a PAX size record to the following entry, as it does a path.
 	let nextSize: number | undefined;
+	// A global PAX header's size applies to every later entry; its path does
+	// not, as node-tar 6.2.1 skips it.
+	let globalSize: number | undefined;
 	// node-tar ends the archive at two zero blocks in a row and reads on past
 	// a single one.
 	let sawZero = false;
@@ -67,7 +70,9 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 		).trim();
 		// node-tar also reads a base-256 size, flagged by the first byte's high bit.
 		const rawSize = header.subarray(124, 136);
+		// node-tar applies a global PAX size after the entry's own, so it wins.
 		const size =
+			globalSize ??
 			nextSize ??
 			(rawSize[0]! & 0x80
 				? rawSize[0] === 0x80
@@ -85,8 +90,9 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 		const contents = tar.subarray(start, start + size);
 		offset = start + Math.ceil(size / 512) * 512;
 		const type = header[156];
-		if (type === 120 || type === 88) {
-			// POSIX extended path metadata
+		if (type === 120 || type === 88 || type === 103) {
+			const global = type === 103;
+			// POSIX extended path metadata, for the next entry or, globally, all
 			for (let i = 0; i < contents.length;) {
 				const space = contents.indexOf(32, i);
 				const length =
@@ -104,10 +110,15 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 					space + 1,
 					i + length - 1,
 				);
-				if (field.startsWith("path=")) nextPath = field.slice(5);
+				if (field.startsWith("path=") && !global)
+					nextPath = field.slice(5);
 				if (field.startsWith("size=")) {
 					const value = field.slice(5);
-					nextSize = /^\d+$/.test(value) ? Number(value) : NaN;
+					const parsed = /^\d+$/.test(value)
+						? Number(value)
+						: NaN;
+					if (global) globalSize = parsed;
+					else nextSize = parsed;
 				}
 				i += length;
 			}
@@ -442,13 +453,17 @@ function emittedBinding(
 	from: string,
 	name: string,
 ): string | undefined {
-	let scope = from;
+	// Node probes every parent folder, skipping folders named node_modules,
+	// and takes the first slot that exists.
+	let scope = from === "." ? "" : from;
 	while (true) {
-		const candidate = posix.join(scope, "node_modules", name);
-		if (locations.has(candidate)) return candidate;
-		if (!scope || scope === ".") return undefined;
-		const index = scope.lastIndexOf("/node_modules/");
-		scope = index === -1 ? "" : scope.slice(0, index);
+		if (posix.basename(scope) !== "node_modules") {
+			const candidate = posix.join(scope, "node_modules", name);
+			if (locations.has(candidate)) return candidate;
+		}
+		if (scope === "") return undefined;
+		const parent = posix.dirname(scope);
+		scope = parent === "." ? "" : parent;
 	}
 }
 

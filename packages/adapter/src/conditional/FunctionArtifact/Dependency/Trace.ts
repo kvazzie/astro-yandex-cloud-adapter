@@ -169,14 +169,14 @@ export async function traceRuntimeDependencies(
     request: string,
     from: string,
     cjs: boolean,
-  ): Promise<string | undefined> => {
+  ): Promise<{ path: string; manifest: string } | undefined> => {
     const packageName = barePackageName(request);
     if (packageName === undefined) return undefined;
     // The file a package folder's exports select for this request, if any.
     const selectIn = async (
       root: string,
       exports: unknown,
-    ): Promise<string | undefined> => {
+    ): Promise<{ path: string; manifest: string } | undefined> => {
       // Exports sugar names the package root alone.
       const map =
         typeof exports === "string" ||
@@ -200,12 +200,14 @@ export async function traceRuntimeDependencies(
       );
       if (typeof target !== "string") return undefined;
       const path = fileURLToPath(new URL(target, pathToFileURL(`${root}/`)));
+      // Node reads the manifest that supplies the export when the artifact
+      // runs, as it reads an imports map's.
       return planned.has(path) ||
         (await stat(path).then(
           (info) => info.isFile(),
           () => false,
         ))
-        ? path
+        ? { path, manifest: join(root, "package.json") }
         : undefined;
     };
     const parse = (text: string) =>
@@ -485,9 +487,10 @@ export async function traceRuntimeDependencies(
         scoped.parent,
         cjsResolve,
       );
+      if (selected) scopes.push({ parent, manifest: selected.manifest });
       try {
         resolved =
-          selected ??
+          selected?.path ??
           (await resolve(scoped.request, scoped.parent, job, cjsResolve));
       } catch (cause) {
         // An import nft cannot resolve still names a package the artifact needs.

@@ -892,7 +892,8 @@ export async function readPnpmLocalBindings(modules: string) {
 	const packageDirectory = (key: string): string | undefined => {
 		const name = withoutPeers(key);
 		const resolution = lock?.packages?.[name]?.resolution;
-		if (resolution?.directory !== undefined)
+		// A readable lockfile can hold a value pnpm never writes here.
+		if (typeof resolution?.directory === "string")
 			return resolution.directory;
 		// A file: archive is a tarball, not a folder of its own.
 		const path = /@file:(.+)$/.exec(name)?.[1];
@@ -1196,6 +1197,16 @@ export async function readPnpmInstallationBindings(
 				readers
 					.map((reader) => reader.versionOf(key))
 					.find((version) => version !== undefined),
+			/**
+			 * The version recorded for a key by the lockfile that located the
+			 * folder: installations sharing a store can reuse a key for
+			 * different archives.
+			 */
+			versionOfAt: (
+				key: string,
+				directory: string,
+				location: string,
+			) => recording(directory, location).versionOf(key),
 			keyOf: (directory: string, location: string) =>
 				recording(directory, location).keyOf(
 					directory,
@@ -1523,15 +1534,10 @@ export async function inspectInstalledSource(
 		? dirname(parent)
 		: parent;
 	// Registry-managed virtual stores still end in node_modules/name (or @scope/name).
-	// npm installs a remote tarball request from its URL, whose recorded
-	// origin reads like a registry mirror's; it needs includeLocal as on any
-	// other edge.
-	const remote =
-		typeof effectiveRequirement === "string" &&
-		/^https?:\/\//i.test(effectiveRequirement);
+	// A remote tarball request is local like a file: one; provenance reads
+	// npm's record of its URL as that request's own, not a registry origin.
 	const local =
 		basename(container) !== "node_modules" ||
-		remote ||
 		// A local declaration does not make a recorded registry copy local.
 		(binding?.registry !== true &&
 			typeof effectiveRequirement === "string" &&
