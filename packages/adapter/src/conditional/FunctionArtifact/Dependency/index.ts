@@ -41,6 +41,7 @@ import {
 	resolvePnpmCatalogs,
 	stripJsonBom,
 	parseRuntimeRequirement,
+	pnpmTarballUrl,
 	type PnpmWorkspaceRequest,
 	type InstalledSource,
 } from "./Source.ts";
@@ -666,7 +667,7 @@ export async function resolvePinnedRuntimeDependencies(
 						installed.directory,
 						installed.location,
 						installed.manifest,
-					) === remote
+					) === pnpmTarballUrl(remote)
 				);
 			if (git) {
 				const origin = (
@@ -859,7 +860,10 @@ export async function resolvePinnedRuntimeDependencies(
 				) === undefined
 					? "none"
 					: "contradicts";
-			return recorded === remote ? "agrees" : "contradicts";
+			return recorded ===
+				(bindings ? pnpmTarballUrl(remote) : remote)
+				? "agrees"
+				: "contradicts";
 		}
 		if (!request) return "none";
 		const current = await npmOrigin(
@@ -1018,7 +1022,12 @@ export async function resolvePinnedRuntimeDependencies(
 			ancestry: string[];
 		}
 	>();
+	// The first location each installed folder is emitted at, which a lock
+	// reference to that folder reuses.
 	const emittedBindings = new Map<string, string>();
+	// Each name an installed folder is emitted under, and where: pnpm can link
+	// one workspace folder under two names, such as an alias.
+	const emittedSlots = new Map<string, Map<string, string>>();
 	const pending: string[] = [];
 	const roots: string[] = [];
 	type Child = {
@@ -1677,10 +1686,12 @@ export async function resolvePinnedRuntimeDependencies(
 						else if (source.lockLocation && !optional && !peer)
 							throw unresolved(name, packageName, range);
 						else {
+							// npm would install this child fresh, so its before cutoff applies.
 							const childMetadata = await registry.resolve(
 								requirement.name,
 								requirement.requirement,
 								appRoot,
+								true,
 							);
 							const version =
 								childMetadata.version ??
@@ -1738,7 +1749,12 @@ export async function resolvePinnedRuntimeDependencies(
 						);
 						bundlePeers.set(key, required);
 					}
-					for (const { child, name, range } of await required) {
+					for (const {
+						child,
+						name,
+						range,
+						optional,
+					} of await required) {
 						// Node resolves a bundled child's peer to the enclosing owner when the
 						// owner is installed under that peer's name.
 						if (
@@ -1749,13 +1765,21 @@ export async function resolvePinnedRuntimeDependencies(
 							})
 						)
 							continue;
+						// A required peer needs a provider that is always installed.
 						const provider = children.find(
-							(edge) => edge.name === name && !edge.optional,
+							(edge) =>
+								edge.name === name &&
+								(optional || !edge.optional),
 						);
 						// Without an own provider, Node looks the peer up from where the
 						// owner is emitted; that is checked once every node is placed.
 						if (!provider) {
-							externalPeers.push({ child, name, range });
+							externalPeers.push({
+								child,
+								name,
+								range,
+								optional,
+							});
 							continue;
 						}
 						if (
@@ -1983,10 +2007,19 @@ export async function resolvePinnedRuntimeDependencies(
 			);
 		if (!reused && nodes.has(location)) throw unresolved(name);
 		if (source.directory) {
-			const emitted = emittedBindings.get(source.directory);
+			let slots = emittedSlots.get(source.directory);
+			if (!slots)
+				emittedSlots.set(
+					source.directory,
+					(slots = new Map<string, string>()),
+				);
+			const emitted = slots.get(name);
+			// One folder under one name has a single installed context.
 			if (emitted && emitted !== location)
 				throw unresolved(name);
-			emittedBindings.set(source.directory, location);
+			slots.set(name, location);
+			if (!emittedBindings.has(source.directory))
+				emittedBindings.set(source.directory, location);
 		}
 		reserve(location, key);
 		// An absent peer must stay absent even past this package's hoist barrier.
@@ -2133,37 +2166,6 @@ export async function resolvePinnedRuntimeDependencies(
 		if (Object.keys(peerDependencies).length)
 			dependency.peerDependencies = peerDependencies;
 	}
-	// A bundled child's external peer binds the nearest emitted package of that
-	// name, searched upward from its owner as Node does.
-	for (const [location, { source, dependency }] of nodes) {
-		const { externalPeers } = await resolveSource(
-			dependency.name,
-			source,
-		);
-		for (const { child, name, range } of externalPeers) {
-			let provider: DependencySource | undefined;
-			for (
-				let scope = location;
-				;
-				scope = parentLocation(scope)
-			) {
-				provider = nodes.get(
-					packageLocation(scope, name),
-				)?.source;
-				if (provider || !scope) break;
-			}
-			if (
-				!provider ||
-				!satisfiesRequirement(name, range, {
-					name: provider.registryName ?? name,
-					version: provider.version,
-				})
-			)
-				throw new Error(
-					`The install dependency strategy cannot pin ${dependency.name}: bundled ${child} needs external peer ${name}@${range}. Declare that peer on the bundle owner or install the owner before building.`,
-				);
-		}
-	}
 	// Required reachability is per location: an optional discovery cannot demote a required edge.
 	const required = new Set<string>();
 	const requiredPending = [...roots];
@@ -2177,6 +2179,56 @@ export async function resolvePinnedRuntimeDependencies(
 				.edges.filter((edge) => !edge.optional)
 				.map((edge) => edge.location),
 		);
+	}
+	// A bundled child's external peer binds the nearest emitted package of that
+	// name, searched upward from its owner as Node does.
+	for (const [location, { source, dependency }] of nodes) {
+		const { externalPeers } = await resolveSource(
+			dependency.name,
+			source,
+		);
+		for (const {
+			child,
+			name,
+			range,
+			optional,
+		} of externalPeers) {
+			let providerLocation: string | undefined;
+			for (
+				let scope = location;
+				;
+				scope = parentLocation(scope)
+			) {
+				if (nodes.has(packageLocation(scope, name))) {
+					providerLocation = packageLocation(scope, name);
+					break;
+				}
+				if (!scope) break;
+			}
+			const provider =
+				providerLocation === undefined
+					? undefined
+					: nodes.get(providerLocation)!;
+			// An optional peer may have no provider; a present one must match.
+			if (!provider && optional) continue;
+			if (
+				!provider ||
+				!satisfiesRequirement(name, range, {
+					name: provider.source.registryName ?? name,
+					version: provider.source.version,
+				}) ||
+				// A required peer's provider must be installed wherever the owner
+				// is: one that only an optional edge reaches may be skipped, as on
+				// a platform its os, cpu or libc excludes.
+				(!optional &&
+					!required.has(providerLocation!) &&
+					(required.has(location) ||
+						!coversPlatforms(dependency, provider.dependency)))
+			)
+				throw new Error(
+					`The install dependency strategy cannot pin ${dependency.name}: bundled ${child} needs external peer ${name}@${range}. Declare that peer on the bundle owner or install the owner before building.`,
+				);
+		}
 	}
 	return [...nodes].map(([location, { dependency }]) =>
 		required.has(location)
@@ -2509,6 +2561,33 @@ function hasLocalLockOrigin(entry: LockedPackage): boolean {
 	);
 }
 
+/**
+ * Whether a provider's os, cpu and libc fields allow every platform the
+ * owner's allow, so npm installs the provider wherever it installs the owner.
+ */
+function coversPlatforms(
+	owner: ResolvedRuntimeDependency,
+	provider: ResolvedRuntimeDependency,
+): boolean {
+	return (["os", "cpu", "libc"] as const).every((field) => {
+		const allowed = provider[field];
+		if (!allowed?.length) return true;
+		const needed = owner[field];
+		if (!needed?.length) return false;
+		// Negated entries need the same list on both sides.
+		if (
+			[...allowed, ...needed].some((entry) =>
+				entry.startsWith("!"),
+			)
+		)
+			return (
+				JSON.stringify([...allowed].sort()) ===
+				JSON.stringify([...needed].sort())
+			);
+		return needed.every((entry) => allowed.includes(entry));
+	});
+}
+
 function localRuntimeSourceRequired(name: string): Error {
 	return new Error(
 		`Local runtime package "${name}" requires includeLocal and an installed local source.`,
@@ -2773,7 +2852,14 @@ function satisfiesGitRequest(
 			: locked.fetchSpec === request.fetchSpec) &&
 		(!/^[a-fA-F0-9]{40}$/.test(commit) ||
 			(locked.gitCommittish ?? "").toLowerCase() ===
-				commit.toLowerCase());
+				commit.toLowerCase()) &&
+		// pnpm 10.33.2 resolves a shorter lowercase hex ref to a commit that
+		// starts with it, or fails the install (GIT_AMBIGUOUS_REF).
+		(!installedByPnpm ||
+			!/^[0-9a-f]{7,39}$/.test(commit) ||
+			(locked.gitCommittish ?? "")
+				.toLowerCase()
+				.startsWith(commit));
 	// npm's dep-valid checks an installed Git binding's manifest version
 	// against a #semver: range, whatever tag a fresh fetch would choose.
 	// pnpm installs the requested subdirectory; npm's dep-valid ignores it.

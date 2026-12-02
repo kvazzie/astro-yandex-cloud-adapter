@@ -164,14 +164,24 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 const segmentSeparator =
 	process.platform === "win32" ? /[\\/]/ : /\//;
 
-/** npm strips the first path component of each entry, whatever its name. */
+/**
+ * npm strips the first path component of each entry, whatever its name.
+ * node-tar 6.2.1 then takes an absolute name without its root instead,
+ * keeping every component (probe: //package.json extracts as package.json).
+ */
 function strippedName(name: string): string {
 	// On Windows node-tar turns backslashes into separators before stripping.
 	const normalized =
 		process.platform === "win32"
 			? name.replaceAll("\\", "/")
 			: name;
-	return normalized.split("/").slice(1).join("/");
+	const rootless = normalized.replace(
+		process.platform === "win32" ? /^(?:[a-zA-Z]:)?\/*/ : /^\/+/,
+		"",
+	);
+	return rootless !== normalized
+		? rootless
+		: normalized.split("/").slice(1).join("/");
 }
 
 /** The files npm extracts, by their path inside the package. */
@@ -319,7 +329,7 @@ export function readPackedManifest(
 	}
 }
 
-/** Lists required peers of the bundled tree that its tarball does not provide. */
+/** Lists peers of the bundled tree that its tarball does not provide. */
 export function externalBundledPeers(
 	bytes: Buffer,
 	integrity?: string,
@@ -342,10 +352,11 @@ export function externalBundledPeers(
 					stripJsonBom(contents.toString("utf8")),
 				) as RegistryVersionMetadata,
 			);
-	const required: {
+	const external: {
 		child: string;
 		name: string;
 		range: string;
+		optional: boolean;
 	}[] = [];
 	for (const [child, metadata] of manifests)
 		for (const [name, range] of Object.entries(
@@ -371,14 +382,19 @@ export function externalBundledPeers(
 				throw new Error(
 					`Bundled ${child} requires ${name}@${range}, but its archive supplies ${(provider as { name?: string }).name ?? name}@${version}.`,
 				);
-			// An optional peer may be absent, but a bundled provider must match.
-			if (
-				!version &&
-				!metadata.peerDependenciesMeta?.[name]?.optional
-			)
-				required.push({ child, name, range });
+			// A provider outside the archive must match too; only an optional
+			// peer may have none.
+			if (!version)
+				external.push({
+					child,
+					name,
+					range,
+					optional:
+						metadata.peerDependenciesMeta?.[name]?.optional ===
+						true,
+				});
 		}
-	return required;
+	return external;
 }
 
 /** Packs exact local package files without lifecycle scripts or artifact writes. */

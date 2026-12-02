@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { basename, dirname, join, posix } from "node:path";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 
 import pickManifest from "npm-pick-manifest";
@@ -155,6 +156,9 @@ export interface Registry {
 		packageName: string,
 		version: string,
 		appRoot?: URL,
+		// Picking a version npm would install fresh, where npm's before cutoff
+		// applies to an exact version too, unlike one already installed.
+		fresh?: boolean,
 	): Promise<RegistryVersionMetadata>;
 }
 
@@ -314,6 +318,7 @@ async function fetchRegistryMetadata(
 	packageName: string,
 	requirement: string,
 	appRoot?: URL,
+	fresh = false,
 ): Promise<RegistryVersionMetadata> {
 	// npm-package-arg trims a requirement, and npm-pick-manifest selects an
 	// empty one like "*".
@@ -331,6 +336,15 @@ async function fetchRegistryMetadata(
 			.flat()
 			.find(
 				(entry) => !entry.version || entry.version === exact,
+			);
+		// npm install takes no fresh exact version published after its cutoff.
+		const before = fresh
+			? await configuredBefore(appRoot)
+			: undefined;
+		const time = metadata?.time?.[exact];
+		if (before && time && Date.parse(time) > before.getTime())
+			throw new Error(
+				`The "install" dependency strategy cannot install ${packageName}@${requirement}: it was published after npm's configured before date.`,
 			);
 	} else {
 		// The selected version's full row must still rank as the candidate row
@@ -360,13 +374,15 @@ async function fetchRegistryMetadata(
 				.flat()
 				.find((entry) => entry.version === version);
 			const ranked = selected?.row;
-			// Under a before cutoff, a tag's later target takes no part.
+			// The full row repeats the tags: an explicitly requested tag must
+			// still name the target the selection observed, which under a
+			// before cutoff can be newer than the version picked.
+			const observed = selected?.tagTarget ?? version;
 			const moved =
 				metadata !== undefined &&
-				!before &&
 				isRegistryTag(requirement) &&
-				(metadata["dist-tags"]?.[requirement] ?? version) !==
-					version;
+				(metadata["dist-tags"]?.[requirement] ?? observed) !==
+					observed;
 			if (
 				!metadata ||
 				(!moved &&
@@ -420,26 +436,85 @@ class RegistryChanged extends Error {}
 
 /**
  * npm's before setting, as npm config reports it for the project: npm
- * install then picks only versions published by that time. An unset or
- * unreadable value applies no cutoff.
+ * install then picks only versions published by that time. npm config refuses
+ * to run while a workspace is configured (ENOWORKSPACES); the layers npm
+ * would merge are then read in its order: the environment, the project's
+ * .npmrc, and user and global config read outside the project. A setting
+ * that no layer can be read for stops the selection.
  */
 async function configuredBefore(
 	appRoot?: URL,
 ): Promise<Date | undefined> {
-	try {
-		const { stdout } = await runNpm(
-			["config", "get", "before"],
-			appRoot,
+	const read = (cwd?: URL) =>
+		runNpm(["config", "get", "before"], cwd).then(({ stdout }) =>
+			stdout.trim(),
 		);
-		const value = stdout.trim();
-		const date = new Date(value);
-		return value === "" ||
-			value === "null" ||
-			Number.isNaN(+date)
-			? undefined
-			: date;
+	let value: string | undefined;
+	try {
+		// npm config prints a configured date as Date#toString does, and an
+		// unset one as null; any other output names no date npm would apply.
+		const printed = await read(appRoot);
+		return new Date(printed).toString() === printed
+			? new Date(printed)
+			: undefined;
 	} catch {
-		return undefined;
+		try {
+			value =
+				environmentBefore() ??
+				(await projectBefore(appRoot)) ??
+				(await read(pathToFileURL(`${tmpdir()}/`)));
+		} catch {
+			throw new Error(
+				'The "install" dependency strategy cannot read npm\'s before setting. Check the npm configuration and try again.',
+			);
+		}
+	}
+	// npm parses the raw setting as a date; one that is no date applies none.
+	const date = new Date(value);
+	return value === "" ||
+		value === "null" ||
+		Number.isNaN(date.getTime())
+		? undefined
+		: date;
+}
+
+/** npm's before setting from the environment, whose key npm reads in any case. */
+function environmentBefore(): string | undefined {
+	const key = Object.keys(process.env).find(
+		(name) => name.toLowerCase() === "npm_config_before",
+	);
+	return key === undefined ? undefined : process.env[key];
+}
+
+/** npm's before setting from the nearest .npmrc above the application. */
+async function projectBefore(
+	appRoot?: URL,
+): Promise<string | undefined> {
+	for (
+		let directory = appRoot
+			? fileURLToPath(appRoot)
+			: process.cwd();
+		;
+		directory = dirname(directory)
+	) {
+		const text = await readFile(
+			join(directory, ".npmrc"),
+			"utf8",
+		).catch(() => undefined);
+		const line = text
+			?.split(/\r?\n/)
+			.map(
+				(entry) => /^\s*before\s*=\s*(.*?)\s*$/.exec(entry)?.[1],
+			)
+			.findLast((entry) => entry !== undefined);
+		if (line !== undefined)
+			return line
+				.replace(/^(["'])(.*)\1$/, "$2")
+				.replace(
+					/\$\{([^}]+)\}/g,
+					(_, name: string) => process.env[name] ?? "",
+				);
+		if (dirname(directory) === directory) return undefined;
 	}
 }
 
@@ -447,7 +522,9 @@ async function configuredBefore(
  * npm install's pick under a before cutoff (npm-pick-manifest): only
  * versions published by then take part, including the configured tag's, so
  * publishes and tag moves after the cutoff do not change the pick. npm view
- * applies no cutoff, so the candidates carry their publication times.
+ * applies no cutoff, so one read supplies the tags and the publication times
+ * before the candidates are read; a candidate the times do not list was
+ * published after that read, and so after the cutoff.
  */
 async function selectBefore(
 	packageName: string,
@@ -455,48 +532,90 @@ async function selectBefore(
 	before: Date,
 	appRoot?: URL,
 ): Promise<Selected | undefined> {
-	const name = await configuredTagName(appRoot);
+	const name = (await configuredTagName(appRoot)) ?? "latest";
 	const read = (request: string) =>
-		requestMetadata<unknown>(packageName, request, appRoot, [
-			...SELECTION_FIELDS,
-			"time",
-		]).then(selectionRows);
-	const publishedBy = (row: PublishedVersion) => {
-		const time = row.version && row.time?.[row.version];
-		return !time || Date.parse(time) <= before.getTime();
+		requestMetadata<unknown>(
+			packageName,
+			request,
+			appRoot,
+			SELECTION_FIELDS,
+		).then(selectionRows);
+	// npm view name@* reads the configured tag's row, with the packument's
+	// tags and times once; a package without that tag reports E404.
+	const head = await requestMetadata<unknown>(
+		packageName,
+		"*",
+		appRoot,
+		["version", "dist-tags", "time"],
+	).then(
+		(value) => selectionRows(value)[0],
+		() => undefined,
+	);
+	let time = head?.time;
+	const tags = head?.["dist-tags"];
+	const publishedBy = (version: string) => {
+		const published = time?.[version];
+		return (
+			published !== undefined &&
+			Date.parse(published) <= before.getTime()
+		);
 	};
 	let range = requirement;
+	let tagTarget: string | undefined;
 	// An explicit tag published after the cutoff falls back to the highest
 	// earlier version below it.
 	if (requirement !== "*" && isRegistryTag(requirement)) {
 		const [row] = await read(requirement);
-		if (!row?.version) return undefined;
-		if (publishedBy(row)) return { version: row.version, row };
-		range = `<=${row.version}`;
+		tagTarget = row?.version;
+		if (tagTarget === undefined) return undefined;
+		time ??= await requestMetadata<Record<string, string>>(
+			packageName,
+			tagTarget,
+			appRoot,
+			["time"],
+		);
+		if (publishedBy(tagTarget))
+			return { version: tagTarget, row, tagTarget };
+		range = `<=${tagTarget}`;
 	}
+	const configured = tags?.[name];
 	// npm view name@* reads the configured tag alone; npm view omits
 	// prereleases from a range, so a prerelease tag target is read beside it.
 	const candidates = range === "*" ? ">=0.0.0" : range;
-	let rows = await read(candidates);
-	const head =
-		name === undefined
-			? undefined
-			: rows.find((row) => row["dist-tags"])?.["dist-tags"]?.[
-					name
-				];
-	if (
-		head !== undefined &&
-		semver.prerelease(head) &&
-		!rows.some(({ version }) => version === head) &&
+	const extra =
+		configured !== undefined &&
+		semver.prerelease(configured) &&
 		(range === "*" ||
-			semver.satisfies(head, range, { loose: true }))
-	)
-		rows = await read(`${candidates} || ${head}`);
+			semver.satisfies(configured, range, { loose: true }))
+			? configured
+			: undefined;
+	let rows = await read(
+		extra ? `${candidates} || ${extra}` : candidates,
+	).catch((cause: unknown) => {
+		// A package with only a prerelease has no stable candidate to list.
+		if (extra === undefined) throw cause;
+		return read(extra);
+	});
+	// Times read after the candidates still date every candidate.
+	if (!time && rows[0]?.version)
+		time = await requestMetadata<Record<string, string>>(
+			packageName,
+			rows[0].version,
+			appRoot,
+			["time"],
+		);
+	rows = rows.filter(
+		(row) => row.version && publishedBy(row.version),
+	);
+	const timed = rows.map((row) => ({ ...row, time }));
 	const version = npmSelection(
 		packageName,
 		range,
-		rows,
-		rows.some((row) => row.version === head) ? head : undefined,
+		timed,
+		configured !== undefined &&
+			rows.some((row) => row.version === configured)
+			? configured
+			: undefined,
 		before,
 	);
 	return version === undefined
@@ -504,12 +623,18 @@ async function selectBefore(
 		: {
 				version,
 				row: rows.find((row) => row.version === version),
+				...(tagTarget === undefined ? {} : { tagTarget }),
 			};
 }
 
 /** Selects a range or tag from selection fields only. */
 /** A selected version and the candidate row its selection ranked. */
-type Selected = { version: string; row?: PublishedVersion };
+type Selected = {
+	version: string;
+	row?: PublishedVersion;
+	// The target an explicitly requested tag named when it was read.
+	tagTarget?: string;
+};
 
 async function selectRegistryVersion(
 	packageName: string,
