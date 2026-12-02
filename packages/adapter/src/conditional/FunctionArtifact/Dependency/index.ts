@@ -41,6 +41,7 @@ import {
 	resolvePnpmCatalogs,
 	stripJsonBom,
 	parseRuntimeRequirement,
+	type PnpmWorkspaceRequest,
 	type InstalledSource,
 } from "./Source.ts";
 
@@ -226,11 +227,18 @@ export async function resolvePinnedRuntimeDependencies(
 		string,
 		ReturnType<typeof readPnpmInstallationBindings>
 	>();
-	const pnpmOverrides = async (directories: readonly string[]) =>
-		new PnpmOverrides(
-			(await pnpmLocalBindings(directories)).overrides,
-			dirname(directories[0]!),
-		);
+	// pnpm applies the rules of the installation that recorded the package,
+	// relative paths included, against that installation's root.
+	const pnpmOverrides = async (
+		directories: readonly string[],
+		directory: string,
+		location: string,
+	) => {
+		const { overrides, root } = (
+			await pnpmLocalBindings(directories)
+		).overridesAt(directory, location);
+		return new PnpmOverrides(overrides, root);
+	};
 	const pnpmLocalBindings = (directories: readonly string[]) => {
 		const id = directories.join("\0");
 		let lookup = pnpmBindings.get(id);
@@ -244,7 +252,9 @@ export async function resolvePinnedRuntimeDependencies(
 		owner: string | undefined,
 		slot: string,
 		child: InstalledSource,
-		fileRequest: (ownerSource: string) => string | undefined,
+		fileRequest: (
+			ownerSource: string,
+		) => string | PnpmWorkspaceRequest | undefined,
 		requested?: string,
 		ownerManifest?: { name?: string; version?: string },
 	): Promise<boolean | undefined> => {
@@ -1195,6 +1205,50 @@ export async function resolvePinnedRuntimeDependencies(
 						),
 					),
 				};
+				// pnpm applies its recorded overrides while reading the installed
+				// manifest, which keeps the declared ranges; npm's overrides say
+				// nothing about a pnpm installation.
+				const installation = source.directory
+					? installedAt(source.location ?? source.directory)
+					: undefined;
+				const pnpmRules =
+					installation?.manager === "pnpm"
+						? await pnpmOverrides(
+								installation.directories,
+								source.directory!,
+								source.location ?? source.directory!,
+							)
+						: undefined;
+				const parentPackage = {
+					name: source.registryName ?? packageName,
+					version: source.version,
+				};
+				// A "-" override deletes the dependency from the field that declares
+				// it, a peer included, as pnpm 10.33.2's overrideDeps does.
+				if (pnpmRules)
+					for (const field of [
+						"dependencies",
+						"optionalDependencies",
+						"peerDependencies",
+					] as const) {
+						const declared = metadata[field];
+						if (!declared) continue;
+						const kept = Object.fromEntries(
+							Object.entries(declared).filter(
+								([name, range]) =>
+									pnpmRules.forDependency(
+										parentPackage,
+										name,
+										range,
+									) !== undefined,
+							),
+						);
+						if (
+							Object.keys(kept).length !==
+							Object.keys(declared).length
+						)
+							metadata[field] = kept;
+					}
 				metadata.bundleDependencies =
 					normalizeBundleDependencies(
 						local?.bundleDependencies ??
@@ -1241,23 +1295,12 @@ export async function resolvePinnedRuntimeDependencies(
 				for (const [name, { range, optional, peer }] of [
 					...ranges,
 				].sort(([a], [b]) => compareNames(a, b))) {
-					// pnpm applies its recorded overrides while reading the installed
-					// manifest, which keeps the declared range; npm's overrides say
-					// nothing about a pnpm installation.
-					const installation = source.directory
-						? installedAt(source.location ?? source.directory)
-						: undefined;
 					let override: ReturnType<
 						ApplicationOverrides["forDependency"]
 					>;
-					if (installation?.manager === "pnpm") {
-						const spec = (
-							await pnpmOverrides(installation.directories)
-						).forDependency(
-							{
-								name: source.registryName ?? packageName,
-								version: source.version,
-							},
+					if (pnpmRules) {
+						const spec = pnpmRules.forDependency(
+							parentPackage,
 							name,
 							range,
 						);
@@ -1398,14 +1441,28 @@ export async function resolvePinnedRuntimeDependencies(
 											packageName,
 										),
 									];
-						const pnpmFileRequest = (ownerSource: string) =>
-							localRequestPath(
+						const pnpmFileRequest = (
+							ownerSource: string,
+						): string | PnpmWorkspaceRequest | undefined => {
+							// A workspace: range names a workspace project, not a path.
+							if (/^workspace:(?!\.)/.test(edgeSpec)) {
+								const target = parseRuntimeRequirement(
+									name,
+									edgeSpec,
+								);
+								return {
+									workspace: target.name,
+									range: target.requirement,
+								};
+							}
+							return localRequestPath(
 								name,
 								edgeSpec,
 								useOverrideBase
 									? overrideDirectory
 									: ownerSource,
 							)?.path;
+						};
 						if (optional) {
 							const candidate =
 								installed ??
@@ -2781,10 +2838,39 @@ async function readLocalLock(
 			"npm-shrinkwrap.json",
 			"package-lock.json",
 		]) {
-			const lock = await readJsonFile<LocalLock>(
-				join(directory, filename),
-			);
-			if (lock) return { ...lock, directory };
+			const path = join(directory, filename);
+			let text: string;
+			try {
+				text = await readFile(path, "utf8");
+			} catch (error) {
+				if (
+					["ENOENT", "ENOTDIR"].includes(
+						(error as NodeJS.ErrnoException).code ?? "",
+					)
+				)
+					continue;
+				throw new Error(
+					`Cannot read dependency metadata at ${path}.`,
+					{ cause: error },
+				);
+			}
+			// npm 10.9.0 takes the first non-empty file and, when it does not
+			// parse to an object, installs as if there were no lockfile.
+			if (!text) continue;
+			let lock: unknown;
+			try {
+				lock = JSON.parse(stripJsonBom(text));
+			} catch {
+				return undefined;
+			}
+			return lock !== null &&
+				typeof lock === "object" &&
+				!Array.isArray(lock)
+				? {
+						...(lock as Omit<LocalLock, "directory">),
+						directory,
+					}
+				: undefined;
 		}
 		const parent = dirname(directory);
 		if (parent === directory) return undefined;

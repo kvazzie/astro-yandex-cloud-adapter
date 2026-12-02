@@ -18,6 +18,7 @@ import {
 	relative,
 	isAbsolute,
 	resolve,
+	sep,
 } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -687,6 +688,12 @@ export function withoutPeers(key: string): string {
 }
 
 /** Reads the installed pnpm tree's ownership evidence for optional local edges. */
+/** A workspace: request: the workspace project's name and its range. */
+export interface PnpmWorkspaceRequest {
+	workspace: string;
+	range?: string;
+}
+
 export async function readPnpmLocalBindings(modules: string) {
 	const metadata = (await readModulesYaml(modules)) as {
 		nodeLinker?: string;
@@ -1067,11 +1074,28 @@ export async function readPnpmLocalBindings(modules: string) {
 			? lockRoot
 			: resolve(lockRoot, ownerDirectory);
 	};
+	// pnpm resolves a workspace: range to a workspace project by name; it
+	// links that project's folder, or, injected, installs it as file:<folder>,
+	// while the owner's manifest keeps the workspace: range.
+	const workspaceProject = (
+		folder: string,
+		child: InstalledSource,
+		{ workspace, range }: PnpmWorkspaceRequest,
+	) =>
+		lock?.importers?.[
+			relative(lockRoot, folder).split(sep).join("/") || "."
+		] !== undefined &&
+		child.manifest.name === workspace &&
+		(range === undefined ||
+			(typeof child.manifest.version === "string" &&
+				semver.satisfies(child.manifest.version, range)));
 	const binding = (
 		owner: string,
 		slot: string,
 		child: InstalledSource,
-		fileRequest: (ownerSource: string) => string | undefined,
+		fileRequest: (
+			ownerSource: string,
+		) => string | PnpmWorkspaceRequest | undefined,
 		requestedUrl?: string,
 		ownerManifest?: { name?: unknown; version?: unknown },
 	): boolean | undefined => {
@@ -1127,6 +1151,8 @@ export async function readPnpmLocalBindings(modules: string) {
 			// The manifest may name the same folder through another link.
 			const requested = fileRequest(ownerBase(ownerKey));
 			if (requested === undefined) return false;
+			if (typeof requested === "object")
+				return workspaceProject(target, child, requested);
 			try {
 				return realpathSync(requested) === realTarget;
 			} catch {
@@ -1183,10 +1209,13 @@ export async function readPnpmLocalBindings(modules: string) {
 		// The lock may predate an edit to the owner's manifest. Its archive is
 		// current only when the declared file still resolves to it.
 		const requested = fileRequest(ownerBase(ownerKey));
-		return (
-			requested ===
-			resolve(lockRoot, withoutPeers(spec).slice("file:".length))
+		const recorded = resolve(
+			lockRoot,
+			withoutPeers(spec).slice("file:".length),
 		);
+		return typeof requested === "object"
+			? workspaceProject(recorded, child, requested)
+			: requested === recorded;
 	};
 	/** Whether pnpm recorded a registry version for an installed folder. */
 	const registryInstall = (
@@ -1265,8 +1294,23 @@ export async function readPnpmInstallationBindings(
 				readers
 					.map((reader) => reader.versionOf(key))
 					.find((version) => version !== undefined),
-			/** The nearest installation's recorded override rules. */
-			overrides: first.overrides,
+			/**
+			 * The override rules, and the root they resolve against, of the
+			 * installation whose lockfile records the folder.
+			 */
+			overridesAt: (directory: string, location: string) => {
+				const index = Math.max(
+					0,
+					readers.findIndex(
+						(reader) =>
+							reader.keyOf(directory, location) !== undefined,
+					),
+				);
+				return {
+					overrides: readers[index]!.overrides,
+					root: dirname(directories[index]!),
+				};
+			},
 			/**
 			 * The version recorded for a key by the lockfile that located the
 			 * folder: installations sharing a store can reuse a key for
