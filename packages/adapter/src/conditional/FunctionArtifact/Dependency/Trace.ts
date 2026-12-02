@@ -44,7 +44,11 @@ export interface RuntimeTrace {
  * file's folder or, for an imports-map target, from the declaring package's
  * folder; or by path.
  */
-export type ModuleRequest = { name: string; from?: string } | { path: string };
+export type ModuleRequest =
+  | { name: string; from?: string }
+  // fixed: the loader names the path literally, so it stays the build
+  // machine's path wherever the artifact places the loader.
+  | { path: string; fixed?: true };
 
 const javaScript = /\.(?:c|m)?js$/;
 
@@ -323,18 +327,29 @@ export async function traceRuntimeDependencies(
           !Object.keys(exports).some((key) => key.startsWith(".")))
           ? { ".": exports }
           : exports;
-      const target = selectImport(
-        map,
-        `.${request.slice(packageName.length)}`,
-        new Set([
-          "node",
-          "node-addons",
-          "module-sync",
-          cjs ? "require" : "import",
-          "default",
-        ]),
-      );
-      return typeof target === "string" && !target.startsWith("./");
+      // Node 22.12 throws ERR_INVALID_PACKAGE_TARGET for a target that is
+      // not a valid "./" path, which an enclosing imports array skips; a
+      // null target only blocks the subpath.
+      try {
+        selectImport(
+          map,
+          `.${request.slice(packageName.length)}`,
+          new Set([
+            "node",
+            "node-addons",
+            "module-sync",
+            cjs ? "require" : "import",
+            "default",
+          ]),
+          true,
+          undefined,
+          true,
+        );
+        return false;
+      } catch (error) {
+        if (error instanceof InvalidPackageTarget) return true;
+        throw error;
+      }
     };
     const parse = (text: string) =>
       JSON.parse(text.replace(/^\uFEFF/, "")) as {
@@ -367,6 +382,14 @@ export async function traceRuntimeDependencies(
     } catch {
       return false;
     }
+  };
+  // Whether a loader's source spells a specifier out as a string literal.
+  const literalIn = async (parent: string, specifier: string) => {
+    const text = await manifestText(parent);
+    if (text === undefined) return false;
+    return [specifier, pathToFileURL(specifier).href].some((spelled) =>
+      ['"', "'", "`"].some((quote) => text.includes(`${quote}${spelled}${quote}`)),
+    );
   };
   // A manifest as the artifact will hold it: planned text, bytes or a copy.
   const manifestText = async (path: string): Promise<string | undefined> => {
@@ -718,6 +741,11 @@ export async function traceRuntimeDependencies(
                 resolvePath(dirname(parent), lookup),
                 target,
               ),
+              // nft evaluates a __dirname join to an absolute specifier too;
+              // only a literal one appears quoted in the loader's source.
+              ...(isAbsolute(specifier) && (await literalIn(parent, specifier))
+                ? { fixed: true as const }
+                : {}),
             },
           });
         // nft resolves a package that an imports map selects without calling this
@@ -808,19 +836,16 @@ export async function traceRuntimeDependencies(
   const parentsOf = new Map<string, readonly string[]>();
   for (const path of fileList) {
     const file = absolute(path);
-    const parents = [...(reasons.get(path)?.parents ?? [])].map(absolute);
+    // nft also analyzes a JavaScript file read as text; what only that
+    // analysis reaches is never loaded, so only module parents load a file,
+    // while the text file itself is read.
+    const parents: string[] = [];
+    for (const parent of [...(reasons.get(path)?.parents ?? [])].map(absolute))
+      if (modules.has(await canonical(parent))) parents.push(parent);
     // A server file loaded from outside the server output, such as by a local
     // package, still needs its edge for archive validation.
     if (inServer(file) && parents.every(inServer)) continue;
-    // nft also analyzes a JavaScript file read as text; what only that
-    // analysis reaches is never loaded, while the text file itself is read.
-    if (
-      !modules.has(await canonical(file)) &&
-      !(await Promise.all(parents.map(canonical))).some((parent) =>
-        modules.has(parent),
-      )
-    )
-      continue;
+    if (!modules.has(await canonical(file)) && parents.length === 0) continue;
     traced.add(file);
     parentsOf.set(file, parents);
   }
@@ -877,6 +902,9 @@ class InvalidModuleSpecifier extends Error {}
 /** Node's ERR_PACKAGE_IMPORT_NOT_DEFINED for a matched key whose targets are all blocked. */
 class ImportNotDefined extends Error {}
 
+/** Node's ERR_INVALID_PACKAGE_TARGET, which an enclosing target array skips. */
+class InvalidPackageTarget extends Error {}
+
 /** Selects an imports-map target string under the given conditions. */
 function selectImport(
   imports: unknown,
@@ -886,6 +914,8 @@ function selectImport(
   exportsTargets = false,
   // Every array entry's target in order, for a caller that must try each.
   candidates?: string[],
+  // Report an invalid target as InvalidPackageTarget rather than a block.
+  throwInvalid = false,
 ): string | null | undefined {
   if (!imports || typeof imports !== "object" || Array.isArray(imports))
     return undefined;
@@ -932,8 +962,10 @@ function selectImport(
       if (
         invalidImportTarget(value) ||
         (exportsTargets && !value.startsWith("./"))
-      )
+      ) {
+        if (throwInvalid) throw new InvalidPackageTarget(value);
         return null;
+      }
       if (!pattern) return value;
       // Node rejects a capture through ".", ".." or node_modules before it
       // joins a relative target, so the URL never normalizes it away.
@@ -946,12 +978,19 @@ function selectImport(
     if (Array.isArray(value)) {
       let blocked = value.length === 0;
       let first: string | undefined;
+      // Node rethrows an invalid target only if no later entry resolves or
+      // blocks after it.
+      let invalid = false;
       for (const entry of value) {
         if (failed) break;
         let selected: string | null | undefined;
         try {
           selected = pick(entry);
         } catch (cause) {
+          if (throwInvalid && cause instanceof InvalidPackageTarget) {
+            invalid = true;
+            continue;
+          }
           // Node evaluates later entries only after earlier ones fail: the
           // error stays fatal at this point, which a resolver reaches only if
           // every earlier candidate fails too.
@@ -967,13 +1006,20 @@ function selectImport(
           first ??= selected;
           continue;
         }
-        if (selected === null) blocked = true;
+        if (selected === null) {
+          blocked = true;
+          invalid = false;
+        }
       }
       if (first !== undefined) return first;
+      if (invalid) throw new InvalidPackageTarget("Invalid package target");
       return blocked ? null : undefined;
     }
     // Node rejects any other primitive target the same way.
-    if (typeof value !== "object") return null;
+    if (typeof value !== "object") {
+      if (throwInvalid) throw new InvalidPackageTarget("Invalid package target");
+      return null;
+    }
     // Node rejects a conditions object with an array-index key outright,
     // without moving on to an enclosing array's next entry.
     if (
