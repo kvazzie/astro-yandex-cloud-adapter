@@ -913,6 +913,38 @@ export async function readPnpmLocalBindings(modules: string) {
 				: `github:${hosted[1]}/${hosted[2]}#${hosted[3]}${subdirectory}`
 			: undefined;
 	};
+	/**
+	 * The remote tarball URL pnpm recorded for an installed folder, while the
+	 * record still names the folder's package and version.
+	 */
+	const remoteOrigin = (
+		directory: string,
+		location: string,
+		manifest: { name?: unknown; version?: unknown },
+	): string | undefined => {
+		const key = locator(directory, location);
+		if (key === undefined) return undefined;
+		const name = withoutPeers(key);
+		const at = name.indexOf("@", 1);
+		const reference = name.slice(at + 1);
+		if (
+			!/^https?:/.test(reference) ||
+			(versionOf(key) !== undefined &&
+				versionOf(key) !== manifest.version) ||
+			(manifest.name !== undefined &&
+				manifest.name !== name.slice(0, at))
+		)
+			return undefined;
+		const tarball = lock?.packages?.[name]?.resolution?.tarball;
+		// A GitHub codeload tarball is pnpm's record of a Git dependency.
+		if (
+			/^https:\/\/codeload\.github\.com\//i.test(
+				tarball ?? reference,
+			)
+		)
+			return undefined;
+		return tarball ?? reference;
+	};
 	const binding = (
 		owner: string,
 		slot: string,
@@ -1038,6 +1070,7 @@ export async function readPnpmLocalBindings(modules: string) {
 	};
 	return Object.assign(binding, {
 		gitOrigin,
+		remoteOrigin,
 		registryInstall,
 		versionOf,
 		/** pnpm's lockfile key for an installed folder, in either linker. */
@@ -1069,6 +1102,9 @@ export async function readPnpmInstallationBindings(
 		{
 			gitOrigin: (...args: Parameters<typeof first.gitOrigin>) =>
 				recording(args[0], args[1]).gitOrigin(...args),
+			remoteOrigin: (
+				...args: Parameters<typeof first.remoteOrigin>
+			) => recording(args[0], args[1]).remoteOrigin(...args),
 			registryInstall: (
 				...args: Parameters<typeof first.registryInstall>
 			) => recording(args[0], args[1]).registryInstall(...args),

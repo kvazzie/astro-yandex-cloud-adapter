@@ -129,8 +129,13 @@ export async function resolvePinnedRuntimeDependencies(
 	): Promise<string[]> => {
 		if (!source.location) return [source.directory];
 		// npm's fresh hidden lockfile describes the installed tree; package-lock.json
-		// can predate it.
-		const locked = activeLockEntry(source.location);
+		// can predate it. npm reads a linked slot as its target's node, whose
+		// row records the origin.
+		const row = activeLockEntry(source.location);
+		const locked =
+			row?.link && typeof row.resolved === "string" && lock
+				? (lock.packages?.[row.resolved] ?? row)
+				: row;
 		const current = await npmOrigin(source.location, {
 			name: source.registryName ?? packageName,
 			version: source.version,
@@ -554,9 +559,23 @@ export async function resolvePinnedRuntimeDependencies(
 				installed.version,
 			);
 		// npm's rows say nothing about a pnpm slot: pnpm's own record names a
-		// Git commit, and only its contents can show a local source supplied it.
+		// Git commit or remote tarball URL, and only its contents can show a
+		// local source supplied it.
 		const installation = installedAt(installed.location);
 		if (installation?.manager === "pnpm") {
+			const remote = request
+				? undefined
+				: remoteRequest(name, spec);
+			if (remote)
+				return (
+					(
+						await pnpmLocalBindings(installation.directories)
+					).remoteOrigin(
+						installed.directory,
+						installed.location,
+						installed.manifest,
+					) === remote
+				);
 			if (git) {
 				const origin = (
 					await pnpmLocalBindings(installation.directories)
@@ -713,8 +732,20 @@ export async function resolvePinnedRuntimeDependencies(
 			return "contradicts";
 		if (remote) {
 			const recorded =
-				(await npmOrigin(installed.location, installed.manifest))
-					?.resolved ?? lockedOrigin(installed);
+				pnpm?.manager === "pnpm"
+					? (
+							await pnpmLocalBindings(pnpm.directories)
+						).remoteOrigin(
+							installed.directory,
+							installed.location,
+							installed.manifest,
+						)
+					: ((
+							await npmOrigin(
+								installed.location,
+								installed.manifest,
+							)
+						)?.resolved ?? lockedOrigin(installed));
 			if (recorded === undefined) return "none";
 			return recorded === remote ? "agrees" : "contradicts";
 		}

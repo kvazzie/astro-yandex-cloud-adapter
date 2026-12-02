@@ -423,7 +423,9 @@ describe("install registry metadata", () => {
 						});
 					if (tagRead(args)) {
 						tagReads++;
-						return failing === "first" || tagReads > 1
+						// Only the named read fails: the first, before the candidates,
+						// or the one confirming them.
+						return tagReads === (failing === "first" ? 1 : 2)
 							? Promise.reject(new Error("ETIMEDOUT"))
 							: Promise.resolve({
 									stdout: JSON.stringify({
@@ -446,7 +448,8 @@ describe("install registry metadata", () => {
 			await expect(
 				npmRegistry.resolve("child", "^1.0.0"),
 			).resolves.toMatchObject({ version: "1.2.3" });
-			expect(tagReads).toBeGreaterThan(0);
+			// The failing read was reached; a failed first read needs no confirmation.
+			expect(tagReads).toBe(failing === "first" ? 1 : 2);
 		},
 	);
 
