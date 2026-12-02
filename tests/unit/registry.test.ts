@@ -45,7 +45,10 @@ vi.mock("node:child_process", async () => {
 });
 
 import { resolvePinnedRuntimeDependencies } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency";
-import { npmRegistry } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
+import {
+	npmRegistry,
+	RegistryNotFound,
+} from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
 
 const selectionFields = [
 	"version",
@@ -63,6 +66,11 @@ const hostPlatform = Object.getOwnPropertyDescriptor(
 
 beforeEach(() => {
 	Object.defineProperty(process, "platform", { value: "linux" });
+	// An inherited npm cutoff would reach the selection before the mocked
+	// npm config does; each cutoff test sets its own.
+	for (const name of Object.keys(process.env))
+		if (name.toLowerCase() === "npm_config_before")
+			vi.stubEnv(name, undefined);
 });
 
 afterEach(() => {
@@ -2004,14 +2012,15 @@ describe("install registry metadata", () => {
 							stderr: "",
 						});
 					const version = viewed(args[args.indexOf("--") + 1]!);
-					// npm view lists no stable version for >=0.0.0 (E404).
-					if (version === ">=0.0.0")
-						return Promise.reject(new Error("E404"));
-					return reply(
-						version === "*" || version.includes("||")
-							? row
-							: row,
-					);
+					// npm view lists the prerelease for the configured tag, for
+					// itself, or for a range semver does not collapse to "*";
+					// >=0.0.0, alone or with the prerelease, matches no stable
+					// version (E404).
+					return version === "*" ||
+						version === "1.0.0-beta.1" ||
+						version.startsWith(">=0.0.0-0 ||")
+						? reply(row)
+						: Promise.reject(new Error("E404"));
 				},
 			);
 			await expect(
@@ -2019,6 +2028,127 @@ describe("install registry metadata", () => {
 			).resolves.toMatchObject({
 				version: "1.0.0-beta.1",
 			});
+		});
+
+		it("selects a prerelease tag target beside a stable release published after the cutoff", async () => {
+			const tags = { latest: "2.0.0-rc.1" };
+			const dated = {
+				"1.0.0": "2021-01-01T00:00:00.000Z",
+				"2.0.0-rc.1": "2020-01-01T00:00:00.000Z",
+			};
+			const stable = {
+				version: "1.0.0",
+				"dist-tags": tags,
+				time: dated,
+			};
+			const pre = {
+				version: "2.0.0-rc.1",
+				"dist-tags": tags,
+				time: dated,
+			};
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args[0] === "config")
+						return Promise.resolve({
+							stdout: `${args[2] === "before" ? cutoff.toString() : "latest"}\n`,
+							stderr: "",
+						});
+					const version = viewed(args[args.indexOf("--") + 1]!);
+					if (version === "*" || version === "2.0.0-rc.1")
+						return reply({
+							...pre,
+							dist: {
+								tarball:
+									"https://registry.example.test/child.tgz",
+							},
+						});
+					// semver collapses ">=0.0.0 || 2.0.0-rc.1" to "*", without the
+					// prerelease; ">=0.0.0-0 || 2.0.0-rc.1" keeps it.
+					return reply(
+						version.startsWith(">=0.0.0-0")
+							? [stable, pre]
+							: [stable],
+					);
+				},
+			);
+			await expect(
+				npmRegistry.resolve("child", "*"),
+			).resolves.toMatchObject({
+				version: "2.0.0-rc.1",
+			});
+		});
+
+		it("takes the configured tag from npm view when npm config cannot name it", async () => {
+			vi.stubEnv("npm_config_before", "2020-06-01");
+			const tags = { latest: "1.0.0", next: "1.1.0" };
+			const dated = {
+				"1.0.0": "2020-01-01T00:00:00.000Z",
+				"1.1.0": "2020-02-01T00:00:00.000Z",
+			};
+			const rows = ["1.0.0", "1.1.0"].map((version) => ({
+				version,
+				"dist-tags": tags,
+				time: dated,
+			}));
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					// npm config rejects the workspace; npm view applies tag=next.
+					if (args[0] === "config")
+						return Promise.reject(
+							new Error("Command failed: npm config"),
+						);
+					const version = viewed(args[args.indexOf("--") + 1]!);
+					const exact = rows.find(
+						(row) => row.version === version,
+					);
+					return reply(
+						version === "*"
+							? rows[1]
+							: exact
+								? {
+										...exact,
+										dist: {
+											tarball:
+												"https://registry.example.test/child.tgz",
+										},
+									}
+								: rows,
+					);
+				},
+			);
+			await expect(
+				npmRegistry.resolve("child", "^1.0.0"),
+			).resolves.toMatchObject({ version: "1.1.0" });
+		});
+
+		it("reports the registry's E404 apart from other failures", async () => {
+			command.mockImplementation(
+				(_file: string, args: string[]) =>
+					args[0] === "config"
+						? Promise.resolve({ stdout: "null\n", stderr: "" })
+						: Promise.reject(
+								Object.assign(
+									new Error("Command failed: npm view"),
+									{
+										stdout: JSON.stringify({
+											error: { code: "E404" },
+										}),
+									},
+								),
+							),
+			);
+			await expect(
+				npmRegistry.resolve("child", "1.0.0"),
+			).rejects.toBeInstanceOf(RegistryNotFound);
+			command.mockImplementation(
+				(_file: string, args: string[]) =>
+					args[0] === "config"
+						? Promise.resolve({ stdout: "null\n", stderr: "" })
+						: Promise.reject(new Error("ETIMEDOUT")),
+			);
+			await expect(
+				npmRegistry.resolve("child", "1.0.0"),
+			).rejects.not.toBeInstanceOf(RegistryNotFound);
 		});
 
 		it("reads publication times once, not with every candidate row", async () => {

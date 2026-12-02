@@ -25,14 +25,16 @@ export function parseRegistryRequirement(
 	name: string,
 	requirement: string,
 ): { name: string; requirement: string } {
+	// npm-package-arg trims a requirement, and npm-pick-manifest reads an
+	// empty one as "*", so selection and checks see one wildcard.
 	if (!isRegistryAlias(requirement))
-		return { name, requirement };
+		return { name, requirement: requirement.trim() || "*" };
 	const target = requirement.slice(4);
 	const separator = target.lastIndexOf("@");
 	return separator > 0
 		? {
 				name: target.slice(0, separator),
-				requirement: target.slice(separator + 1) || "*",
+				requirement: target.slice(separator + 1).trim() || "*",
 			}
 		: { name: target, requirement: "*" };
 }
@@ -532,7 +534,7 @@ async function selectBefore(
 	before: Date,
 	appRoot?: URL,
 ): Promise<Selected | undefined> {
-	const name = (await configuredTagName(appRoot)) ?? "latest";
+	const name = await configuredTagName(appRoot);
 	const read = (request: string) =>
 		requestMetadata<unknown>(
 			packageName,
@@ -578,10 +580,16 @@ async function selectBefore(
 			return { version: tagTarget, row, tagTarget };
 		range = `<=${tagTarget}`;
 	}
-	const configured = tags?.[name];
+	// npm view name@* reads the configured tag's row, which names its version
+	// when npm config cannot name the tag, as in some workspaces.
+	const configured =
+		name === undefined ? head?.version : tags?.[name];
 	// npm view name@* reads the configured tag alone; npm view omits
 	// prereleases from a range, so a prerelease tag target is read beside it.
 	const candidates = range === "*" ? ">=0.0.0" : range;
+	// semver collapses ">=0.0.0 || x" to "*", which leaves the prerelease out.
+	const withPrerelease = (target: string) =>
+		`${range === "*" ? ">=0.0.0-0" : range} || ${target}`;
 	const extra =
 		configured !== undefined &&
 		semver.prerelease(configured) &&
@@ -590,7 +598,7 @@ async function selectBefore(
 			? configured
 			: undefined;
 	let rows = await read(
-		extra ? `${candidates} || ${extra}` : candidates,
+		extra ? withPrerelease(extra) : candidates,
 	).catch((cause: unknown) => {
 		// A package with only a prerelease has no stable candidate to list.
 		if (extra === undefined) throw cause;
@@ -1114,6 +1122,9 @@ async function configuredTag(
 	);
 }
 
+/** npm view's E404: the registry serves no such package or version. */
+export class RegistryNotFound extends Error {}
+
 async function requestMetadata<T>(
 	packageName: string,
 	requirement: string,
@@ -1132,11 +1143,27 @@ async function requestMetadata<T>(
 			appRoot,
 		);
 		return JSON.parse(stdout) as T;
-	} catch {
-		// npm's diagnostics may include private configuration; keep credentials out of build errors.
-		throw new Error(
-			`The "install" dependency strategy cannot resolve the runtime package "${packageName}@${requirement}" from the configured npm registry. Check npm configuration and network access and try again.`,
-		);
+	} catch (cause) {
+		// npm's diagnostics may include private configuration; keep credentials
+		// out of build errors, but keep the registry's E404 apart from a failure.
+		const output = (cause as { stdout?: unknown }).stdout;
+		let code: unknown;
+		try {
+			code =
+				typeof output === "string"
+					? (
+							JSON.parse(output) as {
+								error?: { code?: unknown };
+							}
+						).error?.code
+					: undefined;
+		} catch {
+			code = undefined;
+		}
+		const message = `The "install" dependency strategy cannot resolve the runtime package "${packageName}@${requirement}" from the configured npm registry. Check npm configuration and network access and try again.`;
+		throw code === "E404"
+			? new RegistryNotFound(message)
+			: new Error(message);
 	}
 }
 

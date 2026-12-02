@@ -1,9 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import {
-	formatFunctionPackageJson,
-	formatNpmLockfile,
-} from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Metadata.ts";
+import * as publicFormatter from "../../packages/adapter/src/install-lockfile.js";
+import * as stagedFormatter from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Metadata.ts";
 import type { ResolvedRuntimeDependency } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Metadata.ts";
 
 const nanoid: ResolvedRuntimeDependency = {
@@ -18,64 +16,87 @@ const nanoid: ResolvedRuntimeDependency = {
 	engines: { node: "^10 || ^12 || ^13.7 || ^14 || >=15.0.1" },
 };
 
-describe("install artifact metadata", () => {
-	it("formats exact package.json deterministically", () => {
-		const first = formatFunctionPackageJson([nanoid]);
-		expect(formatFunctionPackageJson([nanoid])).toBe(first);
-		expect(first.endsWith("\n")).toBe(true);
-		const parsed = JSON.parse(first) as {
-			dependencies?: Record<string, string>;
-		};
-		expect(parsed.dependencies).toEqual({ nanoid: "3.3.17" });
-		expect(first).not.toContain("^");
-	});
+// Public Function Artifact preparation still writes with install-lockfile;
+// the staged planner writes with its own formatter until #113 switches over.
+type Formatter = {
+	formatFunctionPackageJson: (
+		dependencies: ResolvedRuntimeDependency[],
+	) => string;
+	formatNpmLockfile: (
+		dependencies: ResolvedRuntimeDependency[],
+	) => string;
+};
+const formatters: [string, Formatter][] = [
+	["public preparation", publicFormatter],
+	["staged planning", stagedFormatter],
+];
 
-	it("orders dependencies alphabetically in package.json", () => {
-		const second: ResolvedRuntimeDependency = {
-			name: "aproject",
-			location: "node_modules/aproject",
-			version: "1.0.0",
-		};
-		const first = formatFunctionPackageJson([nanoid, second]);
-		expect(formatFunctionPackageJson([second, nanoid])).toBe(
-			first,
-		);
-		const parsed = JSON.parse(first) as {
-			dependencies?: Record<string, string>;
-		};
-		expect(Object.keys(parsed.dependencies ?? {})).toEqual([
-			"aproject",
-			"nanoid",
-		]);
-	});
+describe.each(formatters)(
+	"install artifact metadata (%s)",
+	(_formatter, formatter) => {
+		const { formatFunctionPackageJson, formatNpmLockfile } =
+			formatter;
 
-	it("formats a deterministic npm lockfile with no version ranges", () => {
-		const first = formatNpmLockfile([nanoid]);
-		expect(formatNpmLockfile([nanoid])).toBe(first);
-		expect(first.endsWith("\n")).toBe(true);
-		const lockfile = JSON.parse(first) as {
-			lockfileVersion?: number;
-			packages?: Record<
-				string,
-				{
-					version?: string;
-					dependencies?: Record<string, string>;
-				}
-			>;
-		};
-		expect(lockfile.lockfileVersion).toBe(3);
-		expect(lockfile.packages?.[""]?.dependencies).toEqual({
-			nanoid: "3.3.17",
+		it("formats exact package.json deterministically", () => {
+			const first = formatFunctionPackageJson([nanoid]);
+			expect(formatFunctionPackageJson([nanoid])).toBe(first);
+			expect(first.endsWith("\n")).toBe(true);
+			const parsed = JSON.parse(first) as {
+				dependencies?: Record<string, string>;
+			};
+			expect(parsed.dependencies).toEqual({ nanoid: "3.3.17" });
+			expect(first).not.toContain("^");
 		});
-		expect(
-			lockfile.packages?.["node_modules/nanoid"]?.version,
-		).toBe("3.3.17");
-		for (const entry of Object.values(lockfile.packages ?? {})) {
-			for (const version of Object.values(
-				entry.dependencies ?? {},
+
+		it("orders dependencies alphabetically in package.json", () => {
+			const second: ResolvedRuntimeDependency = {
+				name: "aproject",
+				location: "node_modules/aproject",
+				version: "1.0.0",
+			};
+			const first = formatFunctionPackageJson([nanoid, second]);
+			expect(formatFunctionPackageJson([second, nanoid])).toBe(
+				first,
+			);
+			const parsed = JSON.parse(first) as {
+				dependencies?: Record<string, string>;
+			};
+			expect(Object.keys(parsed.dependencies ?? {})).toEqual([
+				"aproject",
+				"nanoid",
+			]);
+		});
+
+		it("formats a deterministic npm lockfile with no version ranges", () => {
+			const first = formatNpmLockfile([nanoid]);
+			expect(formatNpmLockfile([nanoid])).toBe(first);
+			expect(first.endsWith("\n")).toBe(true);
+			const lockfile = JSON.parse(first) as {
+				lockfileVersion?: number;
+				packages?: Record<
+					string,
+					{
+						version?: string;
+						dependencies?: Record<string, string>;
+					}
+				>;
+			};
+			expect(lockfile.lockfileVersion).toBe(3);
+			expect(lockfile.packages?.[""]?.dependencies).toEqual({
+				nanoid: "3.3.17",
+			});
+			expect(
+				lockfile.packages?.["node_modules/nanoid"]?.version,
+			).toBe("3.3.17");
+			for (const entry of Object.values(
+				lockfile.packages ?? {},
 			)) {
-				expect(version).not.toMatch(/^[\^~><=*\s]/);
+				for (const version of Object.values(
+					entry.dependencies ?? {},
+				)) {
+					expect(version).not.toMatch(/^[\^~><=*\s]/);
+				}
 			}
-		}
-	});
-});
+		});
+	},
+);

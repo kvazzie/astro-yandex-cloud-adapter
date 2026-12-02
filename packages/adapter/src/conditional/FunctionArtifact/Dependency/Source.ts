@@ -1751,10 +1751,13 @@ export function parseRuntimeRequirement(
 			return { name, requirement: reference, local: true };
 		if (reference.startsWith(".")) return { name, local: true };
 		const separator = reference.lastIndexOf("@");
-		// pnpm 10.34.9 reads an alias's "^", "~" or empty suffix as "*".
+		// pnpm 10.34.9 reads an alias's "^", "~", "*" or empty suffix as an
+		// unconstrained workspace request, as for an unaliased "*".
 		if (
 			separator > 0 &&
-			["^", "~"].includes(reference.slice(separator + 1))
+			["^", "~", "*", ""].includes(
+				reference.slice(separator + 1),
+			)
 		)
 			return {
 				name: reference.slice(0, separator),

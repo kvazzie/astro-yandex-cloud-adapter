@@ -47,8 +47,10 @@ export interface RuntimeTrace {
 export type ModuleRequest =
   | { name: string; from?: string }
   // fixed: the loader names the path literally, so it stays the build
-  // machine's path wherever the artifact places the loader.
-  | { path: string; fixed?: true };
+  // machine's path wherever the artifact places the loader. relative: the
+  // loader's own relative request, which Node resolves from wherever the
+  // artifact places it, through folder names the source path may not share.
+  | { path: string; fixed?: true; relative?: string };
 
 const javaScript = /\.(?:c|m)?js$/;
 
@@ -70,6 +72,25 @@ export async function traceRuntimeDependencies(
   );
   const root = parse(server).root;
   const planned = new Map(files.map((file) => [join(server, file.path), file]));
+  // nft reads each file at its canonical path, so a planned file under a
+  // linked folder answers at its real parent folder too.
+  for (const [path, file] of [...planned]) {
+    let existing = dirname(path);
+    let rest = basename(path);
+    while (
+      !(await stat(existing).then(
+        () => true,
+        () => false,
+      ))
+    ) {
+      if (dirname(existing) === existing) break;
+      rest = join(basename(existing), rest);
+      existing = dirname(existing);
+    }
+    const real = await realpath(existing).catch(() => existing);
+    const alias = join(real, rest);
+    if (alias !== path && !planned.has(alias)) planned.set(alias, file);
+  }
   // Preparation replaces a planned file that is not already in place, link or not.
   const configured = fileURLToPath(serverDirectory);
   const replaced = (path: string) => {
@@ -272,12 +293,20 @@ export async function traceRuntimeDependencies(
               !(await legacyMainLoads(root, main))
             )
               return { blocked: true };
-            return undefined;
+            // A nearer folder that require cannot load from passes the search on
+            // to farther ones, as Node does, whose exports this hook selects.
+            if (
+              !cjs ||
+              (request === packageName
+                ? await legacyMainLoads(root, "")
+                : await loadableWithoutManifest(root, request, packageName, cjs))
+            )
+              return undefined;
           }
           // A nearer folder without a manifest is the package Node loads when
           // it holds the requested file or an index: an ES module stops at the
           // folder, and require at a file it can load there.
-          if (await loadableWithoutManifest(root, request, packageName, cjs))
+          else if (await loadableWithoutManifest(root, request, packageName, cjs))
             return undefined;
         }
         if (dirname(directory) === directory) return undefined;
@@ -678,6 +707,13 @@ export async function traceRuntimeDependencies(
         throw new ImportNotDefined(`Package import ${specifier} is not defined`);
       if (selection)
         scopes.push({ parent, manifest: join(selection.scope, "package.json") });
+      // Node loads a builtin that the imports map selects, such as fs from
+      // ["fs", "./fallback.mjs"]; nft would select again from the mapping and
+      // trace the fallback. nft resolves a builtin to node:<name> and skips it.
+      if (selection && isBuiltin(selection.target))
+        return selection.target.startsWith("node:")
+          ? selection.target
+          : `node:${selection.target}`;
       const mapped = barePackageName(selection?.target ?? "");
       let resolved: Awaited<ReturnType<typeof resolve>>;
       // Node resolves a relative ES module specifier as a URL, so its query and
@@ -807,6 +843,7 @@ export async function traceRuntimeDependencies(
               ...(isAbsolute(specifier) && (await literalIn(parent, specifier))
                 ? { fixed: true as const }
                 : {}),
+              ...(/^\.\.?\//.test(lookup) ? { relative: lookup } : {}),
             },
           });
         // nft resolves a package that an imports map selects without calling this
@@ -953,7 +990,15 @@ export async function traceRuntimeDependencies(
   );
   for (const [parent, { assets = new Set<string>() }] of cache.analysisCache ?? [])
     for (const asset of assets)
-      loads.push({ parent, target: asset, request: { path: asset } });
+      loads.push({
+        parent,
+        target: asset,
+        // A read of a literal build path stays fixed; nft evaluates a
+        // __dirname or import.meta.url read to an absolute path too.
+        request: (await literalIn(parent, asset))
+          ? { path: asset, fixed: true }
+          : { path: asset },
+      });
   const requests = new Map<string, Map<string, ModuleRequest[]>>();
   for (const { parent, target, request } of loads) {
     const [file, from] = await Promise.all([canonical(target), canonical(parent)]);
