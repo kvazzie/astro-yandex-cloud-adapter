@@ -540,20 +540,37 @@ export function createNpmOriginReader() {
 async function readModulesYaml(
 	modules: string,
 ): Promise<unknown> {
-	let text: string;
+	let text: string | false;
 	try {
-		text = await readFile(
-			join(modules, ".modules.yaml"),
-			"utf8",
-		);
+		text = await readRegularFile(join(modules, ".modules.yaml"));
 	} catch {
 		// An unreadable marker still names pnpm, without its metadata.
 		return undefined;
 	}
+	if (text === false) return undefined;
 	try {
 		return parseYaml(text);
 	} catch {
 		return undefined;
+	}
+}
+
+/**
+ * Reads a package manager's metadata file through one non-blocking handle:
+ * false for a path that is no regular file, such as a pipe with no writer.
+ */
+async function readRegularFile(
+	path: string,
+): Promise<string | false> {
+	const handle = await open(
+		path,
+		constants.O_RDONLY | (constants.O_NONBLOCK ?? 0),
+	);
+	try {
+		if (!(await handle.stat()).isFile()) return false;
+		return await handle.readFile("utf8");
+	} finally {
+		await handle.close();
 	}
 }
 
@@ -697,7 +714,9 @@ export async function readPnpmLocalBindings(modules: string) {
 	};
 	const readLock = async (path: string) => {
 		try {
-			const text = await readFile(path, "utf8");
+			const text = await readRegularFile(path);
+			// A pipe or device where pnpm writes its lockfile describes nothing.
+			if (text === false) return null;
 			// A lockfile pnpm did not finish writing describes nothing.
 			try {
 				return parseYaml(text) as PnpmLock;

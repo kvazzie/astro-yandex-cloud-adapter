@@ -1026,10 +1026,11 @@ export async function resolvePinnedRuntimeDependencies(
 					(locked.name ?? packageName) ===
 						(source.registryName ?? packageName) &&
 					typeof locked.integrity === "string" &&
+					// ssri reads an unparseable digest as none.
 					typeof current.entry.integrity === "string" &&
 					ssri
 						.parse(current.entry.integrity)
-						.match(locked.integrity)
+						?.match(locked.integrity)
 						? locked
 						: undefined;
 				const entry = current
@@ -1060,7 +1061,8 @@ export async function resolvePinnedRuntimeDependencies(
 					current?.resolved === "" &&
 					!source.local &&
 					!source.inBundle &&
-					typeof current.entry.integrity === "string"
+					typeof current.entry.integrity === "string" &&
+					ssri.parse(current.entry.integrity)
 						? current.entry.integrity
 						: undefined;
 				// Digests of a shared algorithm must agree; npm verifies the tarball

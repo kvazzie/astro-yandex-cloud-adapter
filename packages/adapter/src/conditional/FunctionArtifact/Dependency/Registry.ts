@@ -595,7 +595,14 @@ async function selectOnce(
 		if (head && (row === undefined || usable(row))) {
 			// The configured tag must still name the version npm would take,
 			// and that version must still be usable when the fallback returns.
-			const fresh = await unchanged(configured);
+			// A confirming tag read that fails leaves the final wildcard read
+			// to confirm the same usable version; a moved tag still retries.
+			const fresh = await unchanged(configured).catch(
+				(failure: unknown) => {
+					if (failure instanceof RegistryChanged) throw failure;
+					return undefined;
+				},
+			);
 			const again = await read("*").catch(() => undefined);
 			// When npm view name@* fails again, the confirming read's own row
 			// shows whether the version is still usable.
@@ -626,16 +633,10 @@ async function selectOnce(
 			return false;
 		},
 	);
-	const snapshotTag = stable.find(
-		(entry) => entry["dist-tags"],
-	)?.["dist-tags"]?.[name!];
-	// Without a confirming read, a tag target with no manifest is no
-	// preference, as for npm-pick-manifest.
-	const tagged = confirmed
-		? inSnapshot(configured, stable)
-		: stable.some(({ version }) => version === snapshotTag)
-			? snapshotTag
-			: undefined;
+	// Without a confirming read, a fresh candidate snapshot names the
+	// configured version, reading a prerelease target beside it.
+	if (!confirmed) return fromStableTags(name!);
+	const tagged = inSnapshot(configured, stable);
 	if (
 		tagged !== undefined &&
 		!stable.some(({ version }) => version === tagged)

@@ -156,6 +156,16 @@ export async function traceRuntimeDependencies(
       if (dirname(directory) === directory) return undefined;
     }
   };
+  // A manifest as the artifact will hold it: planned text, bytes or a copy.
+  const manifestText = async (path: string): Promise<string | undefined> => {
+    const file = planned.get(path);
+    return (
+      file?.contents ??
+      (file?.binaryContents === undefined
+        ? await readFile(file?.from ?? path, "utf8").catch(() => undefined)
+        : Buffer.from(file.binaryContents).toString("utf8"))
+    );
+  };
   // Node resolves an ES module's bare subpath as a URL inside a package
   // without exports, so %20 decodes and a query names no file; nft reads it as
   // a path. With exports, Node matches the encoded subpath against its keys.
@@ -167,6 +177,25 @@ export async function traceRuntimeDependencies(
     if (packageName === undefined) return undefined;
     const subpath = request.slice(packageName.length);
     if (!/[?#%]/.test(subpath)) return undefined;
+    // Node resolves a package's own name through its exports first.
+    for (let directory = dirname(from); ; directory = dirname(directory)) {
+      if (basename(directory) === "node_modules") break;
+      const text = await manifestText(join(directory, "package.json"));
+      if (text !== undefined) {
+        try {
+          const { name, exports } = JSON.parse(text.replace(/^\uFEFF/, "")) as {
+            name?: unknown;
+            exports?: unknown;
+          };
+          if (name === packageName && exports !== undefined && exports !== null)
+            return undefined;
+        } catch {
+          // Node reports an unreadable scope manifest itself.
+        }
+        break;
+      }
+      if (dirname(directory) === directory) break;
+    }
     for (let directory = dirname(from); ; directory = dirname(directory)) {
       if (basename(directory) !== "node_modules") {
         const root = join(directory, "node_modules", packageName);
@@ -308,19 +337,28 @@ export async function traceRuntimeDependencies(
                 lookup,
               parent,
             };
-      // Node loads a "./" target as the exact file it names, with no
-      // extension or index lookup.
+      // Node loads a "./" imports-map target, and any path an ES module
+      // names, as the exact file, with no extension or index lookup; nft
+      // would add both.
+      const exact =
+        selection && !mapped && selection.target.startsWith("./")
+          ? scoped.request
+          : cjsResolve
+            ? undefined
+            : isAbsolute(scoped.request)
+              ? scoped.request
+              : /^\.{0,2}\//.test(scoped.request)
+                ? resolvePath(dirname(parent), scoped.request)
+                : undefined;
       if (
-        selection &&
-        !mapped &&
-        selection.target.startsWith("./") &&
-        !planned.has(scoped.request) &&
-        !(await stat(scoped.request).then(
+        exact !== undefined &&
+        !planned.has(exact) &&
+        !(await stat(exact).then(
           (info) => info.isFile(),
           () => false,
         ))
       )
-        throw new Error(`Cannot find module ${scoped.request}`);
+        throw new Error(`Cannot find module ${exact}`);
       try {
         resolved = await resolve(scoped.request, scoped.parent, job, cjsResolve);
       } catch (cause) {

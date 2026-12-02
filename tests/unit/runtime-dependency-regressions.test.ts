@@ -2220,6 +2220,46 @@ describe("runtime dependency regressions", () => {
 		}
 	}, 3_000);
 
+	it.each([".pnpm/lock.yaml", ".modules.yaml"])(
+		"does not wait on a pipe at pnpm's %s",
+		async (file) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-pnpm-metadata-pipe-"),
+				),
+			);
+			const pipe = join(root, "node_modules", file);
+			try {
+				await mkdir(join(root, "node_modules/.pnpm"), {
+					recursive: true,
+				});
+				if (file !== ".modules.yaml")
+					await writeFile(
+						join(root, "node_modules/.modules.yaml"),
+						JSON.stringify({ nodeLinker: "isolated" }),
+					);
+				// A pipe with no writer where pnpm writes its metadata.
+				await promisify(execFile)("mkfifo", [pipe]);
+				await expect(
+					readPnpmLocalBindings(join(root, "node_modules")),
+				).resolves.toBeTypeOf("function");
+			} finally {
+				// Release a reader the old blocking read left waiting.
+				const writer = await import("node:fs/promises")
+					.then(({ open }) =>
+						open(
+							pipe,
+							fsConstants.O_WRONLY | fsConstants.O_NONBLOCK,
+						),
+					)
+					.catch(() => undefined);
+				await writer?.close();
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+		3_000,
+	);
+
 	it("does not read a pipe where package-lock.json names an archive", async () => {
 		const root = await realpath(
 			await mkdtemp(join(tmpdir(), "yandex-lock-archive-pipe-")),
@@ -2757,6 +2797,66 @@ describe("runtime dependency regressions", () => {
 			});
 		} finally {
 			await rm(workspace, { recursive: true, force: true });
+		}
+	});
+
+	it("falls back to the registry when npm's current digest is unreadable", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-invalid-current-digest-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { ms: "2.1.3" } },
+				"node_modules/ms": { name: "ms", version: "2.1.3" },
+			});
+			await writeFile(
+				join(root, "package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"": { name: "app" },
+						"node_modules/ms": {
+							version: "2.1.3",
+							resolved:
+								"https://mirror.example.test/ms-2.1.3.tgz",
+							integrity: "sha512-aW5zdGFsbGVk",
+						},
+					},
+				}),
+			);
+			const before = new Date(Date.now() - 60_000);
+			await utimes(
+				join(root, "node_modules/ms"),
+				before,
+				before,
+			);
+			// ssri cannot parse this digest, so it confirms no public row.
+			await writeFile(
+				join(root, "node_modules/.package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"node_modules/ms": {
+							version: "2.1.3",
+							integrity: "garbage",
+						},
+					},
+				}),
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["ms"]),
+				registryStub(),
+			);
+			const ms = graph.find(({ name }) => name === "ms");
+			expect(ms).toMatchObject({
+				resolved: "https://registry.example.test/ms-2.1.3.tgz",
+			});
+			expect(ms?.integrity).not.toBe("garbage");
+		} finally {
+			await rm(root, { recursive: true, force: true });
 		}
 	});
 
@@ -10581,6 +10681,100 @@ describe("runtime dependency regressions", () => {
 			}
 		},
 	);
+
+	it.each([
+		["an extensionless path", "./feature", false],
+		[
+			"an extensionless path with a query",
+			"./feature?mode=test",
+			false,
+		],
+		[
+			"the exact file with a query",
+			"./feature.js?mode=test",
+			true,
+		],
+	])(
+		"traces only the exact file an ES module imports (%s)",
+		async (_case, request, traced) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-esm-exact-path-")),
+			);
+			try {
+				const a = join(root, "node_modules/a");
+				await writeManifests(root, {
+					"node_modules/a": {
+						name: "a",
+						version: "1.0.0",
+						exports: "./entry.mjs",
+					},
+				});
+				// Node's ES module loader adds no extension: only feature.js exists.
+				await writeFile(
+					join(a, "entry.mjs"),
+					`try { await import(${JSON.stringify(request)}); } catch {}`,
+				);
+				await writeFile(
+					join(a, "feature.js"),
+					"module.exports = 1;",
+				);
+				const output = join(root, "server");
+				await mkdir(output);
+				const trace = await traceRuntimeDependencies(
+					[{ path: "index.mjs", contents: "import 'a';" }],
+					pathToFileURL(`${output}/`),
+				);
+				expect(trace.files.has(join(a, "feature.js"))).toBe(
+					traced,
+				);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("resolves an encoded self-reference through the package's own exports", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-encoded-self-export-"),
+			),
+		);
+		try {
+			// An installed namesake without exports would decode the subpath.
+			await writeManifests(root, {
+				"node_modules/app": { name: "app", version: "1.0.0" },
+			});
+			await writeFile(
+				join(root, "node_modules/app/encoded name"),
+				"module.exports = 1;",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[
+					{
+						path: "package.json",
+						contents: JSON.stringify({
+							name: "app",
+							type: "module",
+							exports: { "./encoded%20name": "./self.mjs" },
+						}),
+					},
+					{ path: "self.mjs", contents: "export default 1;" },
+					{
+						path: "index.mjs",
+						contents: "import 'app/encoded%20name';",
+					},
+				],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.files).not.toContain(
+				join(root, "node_modules/app/encoded name"),
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 
 	it("does not trace an imports-map target that Node rejects", async () => {
 		const root = await realpath(

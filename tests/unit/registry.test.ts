@@ -586,6 +586,84 @@ describe("install registry metadata", () => {
 		expect(stableReads).toBe(1);
 	});
 
+	it("reads a prerelease tag target when the confirming tag read fails", async () => {
+		// latest moved from 1.0.0 to 2.0.0-rc.1 after npm view child@*.
+		const moved = { latest: "2.0.0-rc.1" };
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				if (tagRead(args))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				const stable = { version: "1.0.0", "dist-tags": moved };
+				const prerelease = {
+					version: "2.0.0-rc.1",
+					"dist-tags": moved,
+				};
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						args.includes("child@*")
+							? {
+									version: "1.0.0",
+									"dist-tags": { latest: "1.0.0" },
+								}
+							: args.includes("child@>=0.0.0")
+								? [stable]
+								: args.includes("child@>=0.0.0-0 || 2.0.0-rc.1")
+									? [stable, prerelease]
+									: {
+											...prerelease,
+											dist: {
+												tarball:
+													"https://registry.example.test/child-2.0.0-rc.1.tgz",
+											},
+										},
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({ version: "2.0.0-rc.1" });
+	});
+
+	it("confirms a wildcard tag through name@* when the candidates and the tag read fail", async () => {
+		let wildcardReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				if (args.includes("child@>=0.0.0") || tagRead(args))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				if (args.includes("child@*")) wildcardReads++;
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version: "2.0.0",
+						"dist-tags": { latest: "2.0.0" },
+						...(args.includes("child@*")
+							? {}
+							: {
+									dist: {
+										tarball:
+											"https://registry.example.test/child-2.0.0.tgz",
+									},
+								}),
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({ version: "2.0.0" });
+		expect(wildcardReads).toBe(2);
+	});
+
 	it("takes the configured tag from the stable rows when both tag reads fail", async () => {
 		const tags = { latest: "1.0.0" };
 		command.mockImplementation(
