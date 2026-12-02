@@ -39,7 +39,12 @@ export interface RuntimeTrace {
   >;
 }
 
-export type ModuleRequest = { name: string } | { path: string };
+/**
+ * How a file was requested: by package name, looked up from the importing
+ * file's folder or, for an imports-map target, from the declaring package's
+ * folder; or by path.
+ */
+export type ModuleRequest = { name: string; from?: string } | { path: string };
 
 const javaScript = /\.(?:c|m)?js$/;
 
@@ -156,6 +161,64 @@ export async function traceRuntimeDependencies(
       if (dirname(directory) === directory) return undefined;
     }
   };
+  /**
+   * The file Node 22.12 selects through a bare request's package exports,
+   * from the nearest package folder, under the function runtime's conditions.
+   */
+  const exportsFallback = async (
+    request: string,
+    from: string,
+    cjs: boolean,
+  ): Promise<string | undefined> => {
+    const packageName = barePackageName(request);
+    if (packageName === undefined) return undefined;
+    for (let directory = dirname(from); ; directory = dirname(directory)) {
+      if (basename(directory) !== "node_modules") {
+        const root = join(directory, "node_modules", packageName);
+        const text = await manifestText(join(root, "package.json"));
+        if (text !== undefined) {
+          try {
+            const { exports } = JSON.parse(text.replace(/^\uFEFF/, "")) as {
+              exports?: unknown;
+            };
+            // Exports sugar names the package root alone.
+            const map =
+              typeof exports === "string" ||
+              Array.isArray(exports) ||
+              (exports &&
+                typeof exports === "object" &&
+                !Object.keys(exports).some((key) => key.startsWith(".")))
+                ? { ".": exports }
+                : exports;
+            const target = selectImport(
+              map,
+              `.${request.slice(packageName.length)}`,
+              new Set([
+                "node",
+                "node-addons",
+                "module-sync",
+                cjs ? "require" : "import",
+                "default",
+              ]),
+            );
+            if (typeof target !== "string" || !target.startsWith("./"))
+              return undefined;
+            const path = fileURLToPath(new URL(target, pathToFileURL(`${root}/`)));
+            return planned.has(path) ||
+              (await stat(path).then(
+                (info) => info.isFile(),
+                () => false,
+              ))
+              ? path
+              : undefined;
+          } catch {
+            return undefined;
+          }
+        }
+      }
+      if (dirname(directory) === directory) return undefined;
+    }
+  };
   // A manifest as the artifact will hold it: planned text, bytes or a copy.
   const manifestText = async (path: string): Promise<string | undefined> => {
     const file = planned.get(path);
@@ -246,30 +309,39 @@ export async function traceRuntimeDependencies(
       if (dirname(directory) === directory) return undefined;
     }
   };
-  // The emitted manifest can be planned as text, bytes or a file to copy.
-  const emittedName = await (async () => {
-    const file = planned.get(join(server, "package.json"));
-    const contents =
-      file?.contents ??
-      (file?.binaryContents !== undefined
-        ? Buffer.from(file.binaryContents).toString("utf8")
-        : file?.from
-          ? await readFile(file.from, "utf8").catch(() => undefined)
-          : undefined);
-    if (contents === undefined) return undefined;
-    try {
-      const { name, exports } = JSON.parse(contents.replace(/^\uFEFF/, "")) as {
-        name?: unknown;
-        exports?: unknown;
-      };
-      // Node resolves a package's own name only through its exports.
-      return typeof name === "string" && exports !== undefined && exports !== null
-        ? name
-        : undefined;
-    } catch {
-      return undefined;
+  // Node resolves a package's own name only through its exports, from the
+  // importing file's nearest manifest; a nested scope without that name
+  // reaches an installed package of the same name instead.
+  const selfNames = new Map<string, Promise<string | undefined>>();
+  const selfNameOf = (parent: string) => {
+    const start = dirname(parent);
+    let found = selfNames.get(start);
+    if (!found) {
+      found = (async () => {
+        for (let directory = start; ; directory = dirname(directory)) {
+          if (basename(directory) === "node_modules") return undefined;
+          const text = await manifestText(join(directory, "package.json"));
+          if (text !== undefined) {
+            try {
+              const { name, exports } = JSON.parse(
+                text.replace(/^\uFEFF/, ""),
+              ) as { name?: unknown; exports?: unknown };
+              return typeof name === "string" &&
+                exports !== undefined &&
+                exports !== null
+                ? name
+                : undefined;
+            } catch {
+              return undefined;
+            }
+          }
+          if (dirname(directory) === directory) return undefined;
+        }
+      })();
+      selfNames.set(start, found);
     }
-  })();
+    return found;
+  };
   // Emitted imports name the packages, as aliases and symlinks hide them in paths.
   // An import nft cannot resolve still names a package the artifact needs.
   const imports: { name: string; parent: string }[] = [];
@@ -389,18 +461,28 @@ export async function traceRuntimeDependencies(
       try {
         resolved = await resolve(scoped.request, scoped.parent, job, cjsResolve);
       } catch (cause) {
-        // An import nft cannot resolve still names a package the artifact needs.
-        if (record && name) imports.push({ name, parent });
-        else if (mapped && inServer(parent))
-          imports.push({ name: mapped, parent });
-        throw cause;
+        // nft can reject a package whose exports list a missing fallback
+        // that Node never reaches; Node's own selection still loads a file.
+        const selected = await exportsFallback(
+          scoped.request,
+          scoped.parent,
+          cjsResolve,
+        );
+        if (selected !== undefined) resolved = selected;
+        else {
+          // An import nft cannot resolve still names a package the artifact needs.
+          if (record && name) imports.push({ name, parent });
+          else if (mapped && inServer(parent))
+            imports.push({ name: mapped, parent });
+          throw cause;
+        }
       }
       // Only a self-reference of the emitted package, which keeps its name and exports,
       // names no dependency; a linked external package can also resolve inside.
       if (
         record &&
         name &&
-        !(name === emittedName && [resolved].flat().every(inServer))
+        !(name === (await selfNameOf(parent)) && [resolved].flat().every(inServer))
       )
         imports.push({ name, parent });
       // An imports map naming a package needs that package's binding, even
@@ -461,13 +543,26 @@ export async function traceRuntimeDependencies(
               ? [mapped]
               : await installedBindings(target, parent)) {
               if (inServer(parent)) imports.push({ name: binding, parent });
-              loads.push({ parent, target, request: { name: binding } });
+              loads.push({
+                parent,
+                target,
+                request:
+                  mapped && selection
+                    ? { name: binding, from: selection.scope }
+                    : { name: binding },
+              });
             }
         }
         // A mapped package resolved into the server output is still loaded by
         // name from a package outside it.
         else if (specifier.startsWith("#") && mapped && !inServer(parent))
-          loads.push({ parent, target, request: { name: mapped } });
+          loads.push({
+            parent,
+            target,
+            request: selection
+              ? { name: mapped, from: selection.scope }
+              : { name: mapped },
+          });
       }
       return resolved;
     },

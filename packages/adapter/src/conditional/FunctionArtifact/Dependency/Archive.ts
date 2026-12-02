@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+	dirname,
 	isAbsolute,
 	join,
 	posix,
@@ -605,11 +606,25 @@ async function verifyTracedFilesArePacked(
 							`The npm archive of the local runtime package at ${directory} omits ${target}. Include this file in the package.`,
 						);
 					}
+					// Node starts the lookup at the loader's folder, or at the
+					// declaring package's for an imports-map target, wherever the
+					// artifact places this package.
+					const lookup = toPosix(
+						relative(directory, request.from ?? dirname(parent)),
+					);
 					const found = (from: string) =>
 						owners.some(
 							(owner) =>
-								emittedBinding(locations, from, request.name) ===
-								owner.location,
+								emittedBinding(
+									locations,
+									lookup === "" ||
+										lookup === ".." ||
+										lookup.startsWith("../") ||
+										posix.isAbsolute(lookup)
+										? from
+										: posix.join(from, lookup),
+									request.name,
+								) === owner.location,
 						);
 					if (!emittedAt.every(found))
 						throw new Error(

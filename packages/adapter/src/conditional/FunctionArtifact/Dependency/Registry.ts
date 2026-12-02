@@ -402,12 +402,16 @@ async function selectRegistryVersion(
 
 /** Not deprecated, with engines the function runtime satisfies. */
 function usable(row: PublishedVersion): boolean {
+	return !row.deprecated && enginesAllow(row);
+}
+
+/** Whether the function runtime satisfies a version's engines.node. */
+function enginesAllow(row: PublishedVersion): boolean {
 	return (
-		!row.deprecated &&
-		(row.engines?.node === undefined ||
-			semver.satisfies(FUNCTION_NODE_VERSION, row.engines.node, {
-				includePrerelease: true,
-			}))
+		row.engines?.node === undefined ||
+		semver.satisfies(FUNCTION_NODE_VERSION, row.engines.node, {
+			includePrerelease: true,
+		})
 	);
 }
 
@@ -488,7 +492,10 @@ async function selectOnce(
 		return (
 			candidate !== undefined &&
 			fresh?.row !== undefined &&
-			usable(candidate) !== usable(fresh.row)
+			// npm-pick-manifest ranks deprecation and engines separately.
+			(Boolean(candidate.deprecated) !==
+				Boolean(fresh.row.deprecated) ||
+				enginesAllow(candidate) !== enginesAllow(fresh.row))
 		);
 	};
 	const unchanged = async (

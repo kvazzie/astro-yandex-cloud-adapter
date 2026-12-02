@@ -978,11 +978,11 @@ export async function readPnpmLocalBindings(modules: string) {
 		)
 			return undefined;
 		const tarball = lock?.packages?.[name]?.resolution?.tarball;
-		// A GitHub codeload tarball is pnpm's record of a Git dependency.
+		// A GitHub codeload tarball of a commit is pnpm's record of a Git
+		// dependency; another codeload URL, such as a tag's, is a plain tarball.
 		if (
-			/^https:\/\/codeload\.github\.com\//i.test(
-				tarball ?? reference,
-			)
+			lock?.packages?.[name]?.resolution?.gitHosted === true ||
+			gitOrigin(directory, location, manifest) !== undefined
 		)
 			return undefined;
 		return tarball ?? reference;
@@ -1055,7 +1055,14 @@ export async function readPnpmLocalBindings(modules: string) {
 					child.location !== join(storeModules(owner), slot))
 			)
 				return false;
-			return fileRequest(ownerBase(ownerKey)) === target;
+			// The manifest may name the same folder through another link.
+			const requested = fileRequest(ownerBase(ownerKey));
+			if (requested === undefined) return false;
+			try {
+				return realpathSync(requested) === realTarget;
+			} catch {
+				return requested === target;
+			}
 		}
 		if (!childKey) return false;
 		// Metadata left from an earlier install names another package or
@@ -1276,6 +1283,7 @@ export async function readInstalledProvenance(
 		requirement: string,
 		directory: string,
 		installedDirectory: string,
+		useOverrideBase?: boolean,
 	) => Promise<boolean>,
 ): Promise<ReadonlyMap<string, BindingProvenance>> {
 	const applicationDirectory = fileURLToPath(applicationRoot);
@@ -1418,6 +1426,7 @@ export async function readInstalledProvenance(
 							requirement,
 							directory,
 							installed.directory,
+							override.useOverrideBase === true,
 						))
 					)
 						presentLocal.add(selected);

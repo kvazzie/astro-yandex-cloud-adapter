@@ -757,6 +757,63 @@ describe("install registry metadata", () => {
 		expect(stableReads).toBe(2);
 	});
 
+	it("reads again when the tagged version trades its deprecation for incompatible engines", async () => {
+		let stableReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				if (args.includes("child@>=0.0.0")) stableReads++;
+				// After the first candidate read, 2.0.0 is no longer deprecated but
+				// requires a newer Node; it stays unusable either way.
+				const fresh =
+					stableReads > 1 ||
+					(tagRead(args) && stableReads === 1);
+				const tags = { latest: "2.0.0" };
+				const tagged = {
+					version: "2.0.0",
+					"dist-tags": tags,
+					...(fresh
+						? { engines: { node: ">=99" } }
+						: { deprecated: "use 1.0.0" }),
+				};
+				const rows = [
+					{
+						version: "1.0.0",
+						"dist-tags": tags,
+						deprecated: "old",
+					},
+					tagged,
+				];
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						args.includes("child@>=0.0.0")
+							? rows
+							: args.includes("child@*") || tagRead(args)
+								? tagged
+								: {
+										...rows.find((row) =>
+											args.includes(`child@${row.version}`),
+										),
+										dist: {
+											tarball:
+												"https://registry.example.test/child.tgz",
+										},
+									},
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toBeDefined();
+		// The confirming read disagreed with the first snapshot, so it ran again.
+		expect(stableReads).toBe(2);
+	});
+
 	it("takes the configured tag from the stable rows when both tag reads fail", async () => {
 		const tags = { latest: "1.0.0" };
 		command.mockImplementation(

@@ -416,6 +416,7 @@ export async function resolvePinnedRuntimeDependencies(
 		requirement: string,
 		directory: string,
 		installedDirectory: string,
+		useOverrideBase = false,
 	): Promise<boolean> => {
 		// npm resolves an archive-installed declarer's requests beside its
 		// archive, which package-lock.json records for the declarer's folder.
@@ -453,12 +454,16 @@ export async function resolvePinnedRuntimeDependencies(
 			: undefined;
 		// npm's current record decides the base; an older row's archive that
 		// still exists must hold the installed declarer.
-		const bases = await archiveBases(
-			archive,
-			current !== undefined,
-			directory,
-			current ? undefined : declarerRow?.integrity,
-		);
+		// npm resolves an overridden edge's request from the override root,
+		// as the resolver does.
+		const bases = useOverrideBase
+			? [overrideDirectory]
+			: await archiveBases(
+					archive,
+					current !== undefined,
+					directory,
+					current ? undefined : declarerRow?.integrity,
+				);
 		return someBase(bases, async (base) => {
 			const request =
 				base === undefined
