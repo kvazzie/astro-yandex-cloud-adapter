@@ -3595,9 +3595,14 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
-	it.each([false, true])(
-		"reads a linked slot's archive base from its target's row (hidden lockfile: %s)",
-		async (hidden) => {
+	it.each([
+		{ hidden: false, direct: true },
+		{ hidden: true, direct: true },
+		// Only the link reaches carrier, so its row alone decides the origin.
+		{ hidden: true, direct: false },
+	])(
+		"reads a linked slot's archive base from its target's row (hidden lockfile: $hidden, app declares carrier: $direct)",
+		async ({ hidden, direct }) => {
 			const workspace = await realpath(
 				await mkdtemp(
 					join(tmpdir(), "yandex-link-target-archive-base-"),
@@ -3609,7 +3614,9 @@ describe("runtime dependency regressions", () => {
 					app: {
 						name: "app",
 						dependencies: {
-							carrier: "file:../vendor/carrier-1.0.0.tgz",
+							...(direct
+								? { carrier: "file:../vendor/carrier-1.0.0.tgz" }
+								: {}),
 							x: "1.0.0",
 						},
 					},
@@ -3625,7 +3632,11 @@ describe("runtime dependency regressions", () => {
 					"app/node_modules/x": {
 						name: "x",
 						version: "1.0.0",
-						dependencies: { carrier: "file:../carrier" },
+						// Without the app's own declaration, x reaches carrier through a
+						// registry range that npm satisfied with a link, as after npm link.
+						dependencies: {
+							carrier: direct ? "file:../carrier" : "^1.0.0",
+						},
 					},
 					"app/node_modules/leaf": {
 						name: "leaf",
@@ -3693,6 +3704,8 @@ describe("runtime dependency regressions", () => {
 						join(root, "node_modules/.package-lock.json"),
 						JSON.stringify({ lockfileVersion: 3, packages }),
 					);
+					// npm's hidden lockfile alone then records the link and its target.
+					if (!direct) await rm(join(root, "package-lock.json"));
 				}
 				const graph = await resolveWithLocalSources(
 					pathToFileURL(`${root}/`),
@@ -3703,6 +3716,13 @@ describe("runtime dependency regressions", () => {
 					graph.find(({ name }) => name === "leaf"),
 				).toMatchObject({
 					localDirectory: join(root, "node_modules/leaf"),
+				});
+				// The link's target came from a local archive: carrier is local,
+				// not a registry pin.
+				expect(
+					graph.find(({ name }) => name === "carrier"),
+				).toMatchObject({
+					localDirectory: join(root, "node_modules/carrier"),
 				});
 			} finally {
 				await rm(workspace, { recursive: true, force: true });

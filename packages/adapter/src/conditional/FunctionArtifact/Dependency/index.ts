@@ -119,6 +119,21 @@ export async function resolvePinnedRuntimeDependencies(
 		installationManager(location) === "pnpm"
 			? Promise.resolve(undefined)
 			: readNpmOrigin(location, manifest);
+	// npm reads a linked slot as its target's node, whose row records the
+	// origin; the link row stands in when that row is unavailable.
+	const npmCurrentOrigin: typeof readNpmOrigin = async (
+		location,
+		manifest,
+	) => {
+		const linked = await npmOrigin(location, manifest);
+		if (linked?.entry.link !== true) return linked;
+		return (
+			(await npmOrigin(
+				resolve(linked.directory, linked.resolved),
+				manifest,
+			)) ?? linked
+		);
+	};
 	// npm resolves an archive-installed package's relative requests beside the
 	// archive, and a directory-installed package's requests from its folder.
 	// When only a package-lock.json row names an archive that no longer
@@ -140,14 +155,10 @@ export async function resolvePinnedRuntimeDependencies(
 			name: source.registryName ?? packageName,
 			version: source.version,
 		};
-		const linked = await npmOrigin(source.location, identity);
-		const current =
-			linked?.entry.link === true
-				? await npmOrigin(
-						resolve(linked.directory, linked.resolved),
-						identity,
-					)
-				: linked;
+		const current = await npmCurrentOrigin(
+			source.location,
+			identity,
+		);
 		// A package-lock.json row describes this package only while its
 		// identity and version match the installed one.
 		const origin =
@@ -370,9 +381,13 @@ export async function resolvePinnedRuntimeDependencies(
 					? "registry"
 					: "other";
 		}
-		const origin = await npmOrigin(location, manifest);
+		const origin = await npmCurrentOrigin(location, manifest);
 		if (!origin) return undefined;
-		if (origin.resolved.startsWith("file:")) return "local";
+		if (
+			origin.resolved.startsWith("file:") ||
+			origin.entry.link === true
+		)
+			return "local";
 		return hasLocalLockOrigin({ resolved: origin.resolved })
 			? "other"
 			: "registry";
@@ -468,7 +483,7 @@ export async function resolvePinnedRuntimeDependencies(
 		if (!installed || installed.local) return installed;
 		// npm's fresh hidden lockfile describes the current copy; an older
 		// package-lock.json row decides only without it.
-		const current = await npmOrigin(
+		const current = await npmCurrentOrigin(
 			installed.location,
 			installed.manifest,
 		);
@@ -504,7 +519,10 @@ export async function resolvePinnedRuntimeDependencies(
 		};
 		if (
 			current
-				? !hasLocalLockOrigin({ resolved: current.resolved })
+				? !hasLocalLockOrigin({
+						resolved: current.resolved,
+						link: current.entry.link === true,
+					})
 				: !lock ||
 					!entry ||
 					!hasLocalLockOrigin(entry) ||
