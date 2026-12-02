@@ -2771,10 +2771,12 @@ describe("Function Artifact mutation plans", () => {
 					dependencies: { leaf: "2.0.0" },
 				},
 			);
+			// npm would install this uninstalled child fresh.
 			expect(resolve).toHaveBeenCalledWith(
 				"helper",
 				range,
 				expect.any(URL),
+				true,
 			);
 		},
 	);
@@ -5350,6 +5352,7 @@ require('node:fs').writeFileSync('generated.cjs', 'module.exports = "generated b
 				"leaf",
 				"^2",
 				expect.any(URL),
+				true,
 			);
 		},
 	);
@@ -7303,7 +7306,12 @@ ${f.index}`,
 			Buffer.alloc(1024),
 		]);
 		expect(externalBundledPeers(gzipSync(tar))).toEqual([
-			{ child: "node_modules/child", name: "host", range: "^1" },
+			{
+				child: "node_modules/child",
+				name: "host",
+				range: "^1",
+				optional: false,
+			},
 		]);
 	});
 
@@ -7332,6 +7340,7 @@ ${f.index}`,
 					child: "node_modules/child",
 					name: "host",
 					range: "^1",
+					optional: false,
 				},
 			]);
 		},
