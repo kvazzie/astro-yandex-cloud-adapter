@@ -9,7 +9,7 @@ import {
 	realpath,
 	stat,
 } from "node:fs/promises";
-import { constants, realpathSync } from "node:fs";
+import { constants, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import {
 	basename,
@@ -987,6 +987,30 @@ export async function readPnpmLocalBindings(modules: string) {
 		// A missing or truncated lockfile can leave the owner's key without a
 		// snapshot: pnpm's record then says nothing about the edge.
 		if (!snapshots[ownerKey]) return undefined;
+		// A snapshot left from an earlier install of another owner package or
+		// version says nothing about the edges the installed owner declares.
+		const ownerManifest = (() => {
+			try {
+				return JSON.parse(
+					stripJsonBom(
+						readFileSync(join(owner, "package.json"), "utf8"),
+					),
+				) as { name?: unknown; version?: unknown };
+			} catch {
+				return undefined;
+			}
+		})();
+		const ownerName = withoutPeers(ownerKey);
+		const ownerVersion = versionOf(ownerKey);
+		if (
+			ownerManifest &&
+			((ownerVersion !== undefined &&
+				ownerVersion !== ownerManifest.version) ||
+				(ownerManifest.name !== undefined &&
+					ownerManifest.name !==
+						ownerName.slice(0, ownerName.indexOf("@", 1))))
+		)
+			return undefined;
 		const childKey = locator(child.directory, child.location);
 		const reference =
 			snapshots[ownerKey]?.optionalDependencies?.[slot] ??
@@ -1064,12 +1088,10 @@ export async function readPnpmLocalBindings(modules: string) {
 			child.location !== join(storeModules(owner), slot)
 		)
 			return false;
-		// A remote tarball reference must still be the requested URL.
+		// A remote tarball reference must still be the requested URL; a request
+		// of another kind, such as file:, is no longer the remote copy.
 		if (/^https?:/.test(withoutPeers(spec)))
-			return (
-				requestedUrl === undefined ||
-				withoutPeers(spec) === requestedUrl
-			);
+			return withoutPeers(spec) === requestedUrl;
 		if (!spec.startsWith("file:")) return true;
 		// The lock may predate an edit to the owner's manifest. Its archive is
 		// current only when the declared file still resolves to it.

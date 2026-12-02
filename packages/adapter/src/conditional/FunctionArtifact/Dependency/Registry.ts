@@ -592,7 +592,9 @@ async function selectOnce(
 		// npm-pick-manifest takes a usable configured tag without reading
 		// other versions; a fresh read must confirm it, also when the first
 		// wildcard read failed.
-		if (head && (row === undefined || usable(row))) {
+		// The fresh reads below decide usability: a deprecation can be lifted
+		// in between, and the final check still rejects one that stays.
+		if (head) {
 			// The configured tag must still name the version npm would take,
 			// and that version must still be usable when the fallback returns.
 			// A confirming tag read that fails leaves the final wildcard read

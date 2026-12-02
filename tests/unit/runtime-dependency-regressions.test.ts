@@ -88,6 +88,35 @@ function tarball(
 	return gzip ? gzipSync(tar) : tar;
 }
 
+/**
+ * Runs a read that must not wait on a pipe. A watchdog releases a reader that
+ * blocks anyway, so the test fails on its assertion instead of hanging.
+ */
+async function withoutWaitingOn<T>(
+	pipe: string,
+	read: () => Promise<T>,
+): Promise<T> {
+	let released = false;
+	const watchdog = setTimeout(() => {
+		released = true;
+		void import("node:fs/promises")
+			.then(({ open }) =>
+				open(
+					pipe,
+					fsConstants.O_WRONLY | fsConstants.O_NONBLOCK,
+				),
+			)
+			.then((writer) => writer.close())
+			.catch(() => undefined);
+	}, 1_000);
+	try {
+		return await read();
+	} finally {
+		clearTimeout(watchdog);
+		expect(released).toBe(false);
+	}
+}
+
 function resolveWithLocalSources(
 	...args: Parameters<typeof resolvePinnedRuntimeDependencies>
 ) {
@@ -2200,22 +2229,17 @@ describe("runtime dependency regressions", () => {
 			// A pipe with no writer where npm writes its hidden lockfile.
 			await promisify(execFile)("mkfifo", [pipe]);
 			await expect(
-				createNpmOriginReader()(join(root, "node_modules/ms"), {
-					name: "ms",
-					version: "2.1.3",
-				}),
+				withoutWaitingOn(pipe, () =>
+					createNpmOriginReader()(
+						join(root, "node_modules/ms"),
+						{
+							name: "ms",
+							version: "2.1.3",
+						},
+					),
+				),
 			).resolves.toBeUndefined();
 		} finally {
-			// Release a reader the old blocking open left waiting.
-			const writer = await import("node:fs/promises")
-				.then(({ open }) =>
-					open(
-						pipe,
-						fsConstants.O_WRONLY | fsConstants.O_NONBLOCK,
-					),
-				)
-				.catch(() => undefined);
-			await writer?.close();
 			await rm(root, { recursive: true, force: true });
 		}
 	}, 3_000);
@@ -2241,19 +2265,11 @@ describe("runtime dependency regressions", () => {
 				// A pipe with no writer where pnpm writes its metadata.
 				await promisify(execFile)("mkfifo", [pipe]);
 				await expect(
-					readPnpmLocalBindings(join(root, "node_modules")),
+					withoutWaitingOn(pipe, () =>
+						readPnpmLocalBindings(join(root, "node_modules")),
+					),
 				).resolves.toBeTypeOf("function");
 			} finally {
-				// Release a reader the old blocking read left waiting.
-				const writer = await import("node:fs/promises")
-					.then(({ open }) =>
-						open(
-							pipe,
-							fsConstants.O_WRONLY | fsConstants.O_NONBLOCK,
-						),
-					)
-					.catch(() => undefined);
-				await writer?.close();
 				await rm(root, { recursive: true, force: true });
 			}
 		},
@@ -2797,6 +2813,83 @@ describe("runtime dependency regressions", () => {
 			});
 		} finally {
 			await rm(workspace, { recursive: true, force: true });
+		}
+	});
+
+	it("pins a linked registry copy from its target's current row", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-linked-registry-pin-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { x: "1.0.0" } },
+				"node_modules/x": {
+					name: "x",
+					version: "1.0.0",
+					dependencies: { ms: "^2.1.0" },
+				},
+				"node_modules/ms": { name: "ms", version: "2.1.3" },
+			});
+			await mkdir(join(root, "node_modules/x/node_modules"));
+			await symlink(
+				join(root, "node_modules/ms"),
+				join(root, "node_modules/x/node_modules/ms"),
+				"dir",
+			);
+			const before = new Date(Date.now() - 60_000);
+			for (const folder of [
+				"node_modules",
+				"node_modules/x",
+				"node_modules/x/node_modules",
+				"node_modules/ms",
+			])
+				await utimes(join(root, folder), before, before);
+			// npm recorded the link without a version; its target names the mirror.
+			await writeFile(
+				join(root, "node_modules/.package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"node_modules/x": {
+							version: "1.0.0",
+							resolved:
+								"https://registry.example.test/x-1.0.0.tgz",
+						},
+						"node_modules/x/node_modules/ms": {
+							resolved: "node_modules/ms",
+							link: true,
+						},
+						"node_modules/ms": {
+							version: "2.1.3",
+							resolved:
+								"https://mirror.example.test/ms-2.1.3.tgz",
+							integrity: "sha512-mirror",
+						},
+					},
+				}),
+			);
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/`),
+				new Set(["x"]),
+				{
+					resolve: (name, range) =>
+						name === "ms"
+							? Promise.reject(
+									new Error("the configured registry has no ms"),
+								)
+							: registryStub().resolve(name, range),
+				},
+			);
+			expect(
+				graph.find(({ name }) => name === "ms"),
+			).toMatchObject({
+				resolved: "https://mirror.example.test/ms-2.1.3.tgz",
+				integrity: "sha512-mirror",
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
 		}
 	});
 
@@ -5612,6 +5705,204 @@ describe("runtime dependency regressions", () => {
 			}
 		},
 	);
+
+	it.each([
+		[
+			"the recorded URL",
+			"https://mirror.example.test/helper.tgz",
+			true,
+		],
+		// The owner now requests file:./helper.tgz, which names no URL.
+		["a file: request", undefined, false],
+	] as const)(
+		"binds pnpm's remote record only to %s",
+		async (_case, requestedUrl, bound) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-pnpm-remote-kind-"),
+				),
+			);
+			try {
+				const key =
+					"helper@https://mirror.example.test/helper.tgz";
+				await mkdir(join(root, "node_modules/.pnpm"), {
+					recursive: true,
+				});
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						nodeLinker: "hoisted",
+						hoistedLocations: {
+							"carrier@1.0.0": ["node_modules/carrier"],
+							[key]: ["node_modules/helper"],
+						},
+					}),
+				);
+				await writeFile(
+					join(root, "node_modules/.pnpm/lock.yaml"),
+					JSON.stringify({
+						lockfileVersion: "9.0",
+						snapshots: {
+							"carrier@1.0.0": {
+								dependencies: {
+									helper:
+										"https://mirror.example.test/helper.tgz",
+								},
+							},
+							[key]: {},
+						},
+					}),
+				);
+				const bindings = await readPnpmLocalBindings(
+					join(root, "node_modules"),
+				);
+				const helper = join(root, "node_modules/helper");
+				expect(
+					bindings(
+						join(root, "node_modules/carrier"),
+						"helper",
+						{
+							directory: helper,
+							location: helper,
+							manifest: { name: "helper", version: "1.0.0" },
+						} as Parameters<typeof bindings>[2],
+						() => join(root, "node_modules/carrier/helper.tgz"),
+						requestedUrl,
+					),
+				).toBe(bound);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each([
+		["the recorded owner", "1.0.0", false],
+		// carrier@2.0.0 replaced the hoisted 1.0.0 that the snapshot describes.
+		["a replaced owner", "2.0.0", undefined],
+	] as const)(
+		"reads a pnpm snapshot without the edge only for %s",
+		async (_case, installedVersion, expected) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-pnpm-stale-owner-"),
+				),
+			);
+			try {
+				await writeManifests(root, {
+					"node_modules/carrier": {
+						name: "carrier",
+						version: installedVersion,
+						dependencies: { leaf: "file:./leaf.tgz" },
+					},
+				});
+				await mkdir(join(root, "node_modules/.pnpm"));
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						nodeLinker: "hoisted",
+						hoistedLocations: {
+							"carrier@1.0.0": ["node_modules/carrier"],
+							"leaf@1.0.0": ["node_modules/leaf"],
+						},
+					}),
+				);
+				await writeFile(
+					join(root, "node_modules/.pnpm/lock.yaml"),
+					JSON.stringify({
+						lockfileVersion: "9.0",
+						snapshots: { "carrier@1.0.0": {}, "leaf@1.0.0": {} },
+					}),
+				);
+				const bindings = await readPnpmLocalBindings(
+					join(root, "node_modules"),
+				);
+				const leaf = join(root, "node_modules/leaf");
+				expect(
+					bindings(
+						join(root, "node_modules/carrier"),
+						"leaf",
+						{
+							directory: leaf,
+							location: leaf,
+							manifest: { name: "leaf", version: "1.0.0" },
+						} as Parameters<typeof bindings>[2],
+						() => join(root, "node_modules/carrier/leaf.tgz"),
+					),
+				).toBe(expected);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("drops an optional Git child whose pnpm slot records a file: archive", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-pnpm-git-vs-file-")),
+		);
+		try {
+			await writeManifests(root, {
+				"": {
+					name: "app",
+					version: "1.0.0",
+					dependencies: { carrier: "1.0.0" },
+				},
+				// carrier now asks for leaf from Git; pnpm nested the old archive.
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: {
+						leaf: `github:owner/leaf#${"a".repeat(40)}`,
+					},
+				},
+				"node_modules/carrier/node_modules/leaf": {
+					name: "leaf",
+					version: "1.0.0",
+				},
+			});
+			await mkdir(join(root, "node_modules/.pnpm"));
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: {
+						"carrier@1.0.0": ["node_modules/carrier"],
+						"leaf@file:leaf.tgz": [
+							"node_modules/carrier/node_modules/leaf",
+						],
+					},
+				}),
+			);
+			await writeFile(
+				join(root, "node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					lockfileVersion: "9.0",
+					packages: {
+						"leaf@file:leaf.tgz": {
+							resolution: { tarball: "file:leaf.tgz" },
+							version: "1.0.0",
+						},
+					},
+					snapshots: {
+						"carrier@1.0.0": {
+							optionalDependencies: { leaf: "file:leaf.tgz" },
+						},
+						"leaf@file:leaf.tgz": { optional: true },
+					},
+				}),
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier"]),
+				registryStub(),
+			);
+			expect(graph.some(({ name }) => name === "leaf")).toBe(
+				false,
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 
 	it("ignores a non-string pnpm snapshot reference", async () => {
 		const root = await realpath(
@@ -10775,6 +11066,69 @@ describe("runtime dependency regressions", () => {
 			await rm(root, { recursive: true, force: true });
 		}
 	});
+
+	it.each([
+		[
+			"require through an imports map",
+			"require('#config');",
+			"entry.cjs",
+			"config prod.cjs",
+		],
+		[
+			"an ES module bare import",
+			"import 'b/config%20prod.mjs';",
+			"entry.mjs",
+			"config prod.mjs",
+		],
+	])(
+		"decodes a subpath in the nearest package folder, even without a manifest (%s)",
+		async (_case, source, entry, file) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-nearest-package-folder-"),
+				),
+			);
+			try {
+				const a = join(root, "node_modules/a");
+				await writeManifests(root, {
+					"node_modules/a": {
+						name: "a",
+						version: "1.0.0",
+						main: entry,
+						imports: { "#config": "b/config%20prod.cjs" },
+					},
+					// A farther b has a manifest; Node 22.12 still takes the nearer folder.
+					"node_modules/b": { name: "b", version: "1.0.0" },
+				});
+				await mkdir(join(a, "node_modules/b"), {
+					recursive: true,
+				});
+				await writeFile(join(a, entry), source);
+				for (const folder of [
+					join(a, "node_modules/b"),
+					join(root, "node_modules/b"),
+				])
+					await writeFile(
+						join(folder, file),
+						"module.exports = 1;",
+					);
+				const output = join(root, "server");
+				await mkdir(output);
+				const trace = await traceRuntimeDependencies(
+					[{ path: "index.cjs", contents: "require('a');" }],
+					pathToFileURL(`${output}/`),
+				);
+				expect(trace.files).toContain(
+					join(a, "node_modules/b", file),
+				);
+				expect(trace.files).not.toContain(
+					join(root, "node_modules/b", file),
+				);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("does not trace an imports-map target that Node rejects", async () => {
 		const root = await realpath(

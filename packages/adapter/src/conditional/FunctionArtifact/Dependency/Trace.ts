@@ -199,18 +199,20 @@ export async function traceRuntimeDependencies(
     for (let directory = dirname(from); ; directory = dirname(directory)) {
       if (basename(directory) !== "node_modules") {
         const root = join(directory, "node_modules", packageName);
-        const path = join(root, "package.json");
-        const file = planned.get(path);
-        const text =
-          file?.contents ??
-          (file?.binaryContents === undefined
-            ? await readFile(file?.from ?? path, "utf8").catch(() => undefined)
-            : Buffer.from(file.binaryContents).toString("utf8"));
-        if (text !== undefined) {
+        const text = await manifestText(join(root, "package.json"));
+        // Node takes the nearest package folder, with or without a manifest.
+        const folder =
+          text !== undefined ||
+          [...planned.keys()].some((path) => path.startsWith(root + sep)) ||
+          (await stat(root).then(
+            (info) => info.isDirectory(),
+            () => false,
+          ));
+        if (folder) {
           try {
-            const { exports } = JSON.parse(text.replace(/^\uFEFF/, "")) as {
-              exports?: unknown;
-            };
+            const { exports } = (
+              text === undefined ? {} : JSON.parse(text.replace(/^\uFEFF/, ""))
+            ) as { exports?: unknown };
             if (exports !== undefined && exports !== null) return undefined;
             return fileURLToPath(
               new URL(`.${subpath}`, pathToFileURL(`${root}/`)),
@@ -320,9 +322,9 @@ export async function traceRuntimeDependencies(
       const scoped =
         selection && declaring && (mapped || selection.target.startsWith("./"))
           ? {
+              // Node resolves a mapped package target as a URL in both modes.
               request: mapped
-                ? (!cjsResolve &&
-                    (await urlSubpath(selection.target, declaring))) ||
+                ? (await urlSubpath(selection.target, declaring)) ||
                   selection.target
                 : fileURLToPath(
                     new URL(selection.target, pathToFileURL(declaring)),
@@ -340,8 +342,12 @@ export async function traceRuntimeDependencies(
       // Node loads a "./" imports-map target, and any path an ES module
       // names, as the exact file, with no extension or index lookup; nft
       // would add both.
+      // A mapped package target is a URL in both modes, so its decoded path
+      // is exact too.
       const exact =
-        selection && !mapped && selection.target.startsWith("./")
+        selection &&
+        (selection.target.startsWith("./") ||
+          (mapped && isAbsolute(scoped.request)))
           ? scoped.request
           : cjsResolve
             ? undefined

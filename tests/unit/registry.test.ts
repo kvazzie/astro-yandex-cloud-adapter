@@ -664,6 +664,37 @@ describe("install registry metadata", () => {
 		expect(wildcardReads).toBe(2);
 	});
 
+	it("confirms a wildcard tag whose deprecation was lifted while the candidates could not be read", async () => {
+		let wildcardReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args.includes("child@>=0.0.0"))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				// The first wildcard read still shows the deprecation the registry lifted.
+				const deprecated =
+					args.includes("child@*") && ++wildcardReads === 1;
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version: "2.0.0",
+						"dist-tags": { latest: "2.0.0" },
+						...(deprecated ? { deprecated: "use 1.0.0" } : {}),
+						...(args.includes("child@2.0.0")
+							? {
+									dist: {
+										tarball:
+											"https://registry.example.test/child-2.0.0.tgz",
+									},
+								}
+							: {}),
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({ version: "2.0.0" });
+	});
+
 	it("takes the configured tag from the stable rows when both tag reads fail", async () => {
 		const tags = { latest: "1.0.0" };
 		command.mockImplementation(

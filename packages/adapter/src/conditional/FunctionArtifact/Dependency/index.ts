@@ -692,6 +692,7 @@ export async function resolvePinnedRuntimeDependencies(
 				return "contradicts";
 			// A pnpm record of another version than the folder holds conflicts
 			// with the copy: pnpm did not install what is there now.
+			let pnpmKey: string | undefined;
 			if (installation?.manager === "pnpm") {
 				const bindings = await pnpmLocalBindings(
 					installation.directories,
@@ -700,6 +701,7 @@ export async function resolvePinnedRuntimeDependencies(
 					installed.directory,
 					installed.location,
 				);
+				pnpmKey = key;
 				const recorded =
 					key === undefined
 						? undefined
@@ -728,7 +730,11 @@ export async function resolvePinnedRuntimeDependencies(
 						// Without npm's hidden lockfile, package-lock.json records
 						// the installed copy's commit while its identity matches.
 						lockedOrigin(installed));
-			if (recordedGit === undefined) return "none";
+			// pnpm's current record of another kind, such as a file: archive,
+			// is no Git request's copy; only a slot without a record leaves the
+			// other checks to decide.
+			if (recordedGit === undefined)
+				return pnpmKey === undefined ? "none" : "contradicts";
 			return satisfiesGitRequest(
 				git,
 				recordedGit,
@@ -1007,9 +1013,11 @@ export async function resolvePinnedRuntimeDependencies(
 				// npm's current hidden lockfile records from another origin.
 				// npm's fresh hidden lockfile row describes the installed copy and
 				// pins its tarball; an older package-lock.json row is a fallback.
+				// A linked slot's own row names only its folder; its target's row
+				// records the origin.
 				const current =
 					source.directory && source.location
-						? await npmOrigin(source.location, {
+						? await npmCurrentOrigin(source.location, {
 								name: source.registryName ?? packageName,
 								version: source.version,
 							})

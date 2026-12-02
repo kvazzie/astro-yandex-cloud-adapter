@@ -6,7 +6,8 @@ import {
 	relative,
 	sep,
 } from "node:path";
-import { readFile, realpath, stat } from "node:fs/promises";
+import { open, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
 import { gunzipSync } from "node:zlib";
 
 import pack from "libnpmpack";
@@ -240,10 +241,21 @@ export async function installedFromArchive(
 			return false;
 		const real = await realpath(file).catch(() => undefined);
 		if (real === undefined || real !== file) return false;
-		// npm extracts regular files; reading a pipe or device could block.
-		if (!(await stat(real).catch(() => undefined))?.isFile())
-			return false;
-		const installed = await readFile(real).catch(
+		// npm extracts regular files; one non-blocking handle checks and reads
+		// the file, so a pipe or device swapped in after a check cannot block.
+		const installed = await open(
+			real,
+			constants.O_RDONLY | (constants.O_NONBLOCK ?? 0),
+		).then(
+			async (handle) => {
+				try {
+					return (await handle.stat()).isFile()
+						? await handle.readFile()
+						: undefined;
+				} finally {
+					await handle.close();
+				}
+			},
 			() => undefined,
 		);
 		if (!installed?.equals(contents)) return false;
