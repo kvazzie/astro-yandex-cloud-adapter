@@ -814,6 +814,56 @@ describe("install registry metadata", () => {
 		expect(stableReads).toBe(2);
 	});
 
+	it("reads again when a confirmed in-range tag version is missing from the candidates", async () => {
+		let candidateReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				const tags = { latest: "1.0.0" };
+				if (tagRead(args))
+					return Promise.resolve({
+						stdout: JSON.stringify({
+							version: "1.0.0",
+							"dist-tags": tags,
+						}),
+					});
+				if (args.includes("child@^1")) {
+					candidateReads++;
+					// The first candidate read predates 1.0.0's row.
+					const rows =
+						candidateReads === 1
+							? ["1.9.0"]
+							: ["1.0.0", "1.9.0"];
+					return Promise.resolve({
+						stdout: JSON.stringify(
+							rows.map((version) => ({
+								version,
+								"dist-tags": tags,
+							})),
+						),
+					});
+				}
+				return Promise.resolve({
+					stdout: JSON.stringify({
+						version: "1.0.0",
+						dist: {
+							tarball:
+								"https://registry.example.test/child-1.0.0.tgz",
+						},
+					}),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "^1"),
+		).resolves.toMatchObject({ version: "1.0.0" });
+		expect(candidateReads).toBe(2);
+	});
+
 	it("takes the configured tag from the stable rows when both tag reads fail", async () => {
 		const tags = { latest: "1.0.0" };
 		command.mockImplementation(

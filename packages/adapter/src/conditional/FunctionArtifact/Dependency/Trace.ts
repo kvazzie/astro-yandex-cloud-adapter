@@ -172,51 +172,70 @@ export async function traceRuntimeDependencies(
   ): Promise<string | undefined> => {
     const packageName = barePackageName(request);
     if (packageName === undefined) return undefined;
-    for (let directory = dirname(from); ; directory = dirname(directory)) {
-      if (basename(directory) !== "node_modules") {
-        const root = join(directory, "node_modules", packageName);
-        const text = await manifestText(join(root, "package.json"));
+    // The file a package folder's exports select for this request, if any.
+    const selectIn = async (
+      root: string,
+      exports: unknown,
+    ): Promise<string | undefined> => {
+      // Exports sugar names the package root alone.
+      const map =
+        typeof exports === "string" ||
+        Array.isArray(exports) ||
+        (exports &&
+          typeof exports === "object" &&
+          !Object.keys(exports).some((key) => key.startsWith(".")))
+          ? { ".": exports }
+          : exports;
+      const target = selectImport(
+        map,
+        `.${request.slice(packageName.length)}`,
+        new Set([
+          "node",
+          "node-addons",
+          "module-sync",
+          cjs ? "require" : "import",
+          "default",
+        ]),
+        true,
+      );
+      if (typeof target !== "string") return undefined;
+      const path = fileURLToPath(new URL(target, pathToFileURL(`${root}/`)));
+      return planned.has(path) ||
+        (await stat(path).then(
+          (info) => info.isFile(),
+          () => false,
+        ))
+        ? path
+        : undefined;
+    };
+    const parse = (text: string) =>
+      JSON.parse(text.replace(/^\uFEFF/, "")) as {
+        name?: unknown;
+        exports?: unknown;
+      };
+    try {
+      // Node resolves a package's own name through its exports first.
+      for (let directory = dirname(from); ; directory = dirname(directory)) {
+        if (basename(directory) === "node_modules") break;
+        const text = await manifestText(join(directory, "package.json"));
         if (text !== undefined) {
-          try {
-            const { exports } = JSON.parse(text.replace(/^\uFEFF/, "")) as {
-              exports?: unknown;
-            };
-            // Exports sugar names the package root alone.
-            const map =
-              typeof exports === "string" ||
-              Array.isArray(exports) ||
-              (exports &&
-                typeof exports === "object" &&
-                !Object.keys(exports).some((key) => key.startsWith(".")))
-                ? { ".": exports }
-                : exports;
-            const target = selectImport(
-              map,
-              `.${request.slice(packageName.length)}`,
-              new Set([
-                "node",
-                "node-addons",
-                "module-sync",
-                cjs ? "require" : "import",
-                "default",
-              ]),
-            );
-            if (typeof target !== "string" || !target.startsWith("./"))
-              return undefined;
-            const path = fileURLToPath(new URL(target, pathToFileURL(`${root}/`)));
-            return planned.has(path) ||
-              (await stat(path).then(
-                (info) => info.isFile(),
-                () => false,
-              ))
-              ? path
-              : undefined;
-          } catch {
-            return undefined;
-          }
+          const { name, exports } = parse(text);
+          if (name === packageName && exports !== undefined && exports !== null)
+            return selectIn(directory, exports);
+          break;
         }
+        if (dirname(directory) === directory) break;
       }
-      if (dirname(directory) === directory) return undefined;
+      for (let directory = dirname(from); ; directory = dirname(directory)) {
+        if (basename(directory) !== "node_modules") {
+          const root = join(directory, "node_modules", packageName);
+          const text = await manifestText(join(root, "package.json"));
+          if (text !== undefined) return selectIn(root, parse(text).exports);
+        }
+        if (dirname(directory) === directory) return undefined;
+      }
+    } catch {
+      return undefined;
     }
   };
   // A manifest as the artifact will hold it: planned text, bytes or a copy.
@@ -458,24 +477,24 @@ export async function traceRuntimeDependencies(
         ))
       )
         throw new Error(`Cannot find module ${exact}`);
+      // Node 22.12 loads the one file its exports select under the runtime's
+      // conditions; nft can reject a package over a missing fallback Node
+      // never reaches, or trace every conditional target at once.
+      const selected = await exportsFallback(
+        scoped.request,
+        scoped.parent,
+        cjsResolve,
+      );
       try {
-        resolved = await resolve(scoped.request, scoped.parent, job, cjsResolve);
+        resolved =
+          selected ??
+          (await resolve(scoped.request, scoped.parent, job, cjsResolve));
       } catch (cause) {
-        // nft can reject a package whose exports list a missing fallback
-        // that Node never reaches; Node's own selection still loads a file.
-        const selected = await exportsFallback(
-          scoped.request,
-          scoped.parent,
-          cjsResolve,
-        );
-        if (selected !== undefined) resolved = selected;
-        else {
-          // An import nft cannot resolve still names a package the artifact needs.
-          if (record && name) imports.push({ name, parent });
-          else if (mapped && inServer(parent))
-            imports.push({ name: mapped, parent });
-          throw cause;
-        }
+        // An import nft cannot resolve still names a package the artifact needs.
+        if (record && name) imports.push({ name, parent });
+        else if (mapped && inServer(parent))
+          imports.push({ name: mapped, parent });
+        throw cause;
       }
       // Only a self-reference of the emitted package, which keeps its name and exports,
       // names no dependency; a linked external package can also resolve inside.
@@ -666,6 +685,8 @@ function selectImport(
   imports: unknown,
   specifier: string,
   conditions: ReadonlySet<string>,
+  // Exports targets must be relative; Node skips any other in an array.
+  exportsTargets = false,
 ): string | null | undefined {
   if (!imports || typeof imports !== "object" || Array.isArray(imports))
     return undefined;
@@ -707,7 +728,11 @@ function selectImport(
     // array move on; it inserts the capture literally, "$" included, and
     // only for a pattern key: an exact key's target keeps a literal "*".
     if (typeof value === "string") {
-      if (invalidImportTarget(value)) return null;
+      if (
+        invalidImportTarget(value) ||
+        (exportsTargets && !value.startsWith("./"))
+      )
+        return null;
       if (!pattern) return value;
       // Node rejects a capture through ".", ".." or node_modules before it
       // joins a relative target, so the URL never normalizes it away.

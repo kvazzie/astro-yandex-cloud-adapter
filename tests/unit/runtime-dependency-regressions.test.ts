@@ -2276,6 +2276,58 @@ describe("runtime dependency regressions", () => {
 		3_000,
 	);
 
+	it("does not wait on a pipe manifest while walking pnpm's global store", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-pnpm-global-pipe-")),
+		);
+		const other = join(
+			root,
+			"store/v10/links/@/other/1.0.0/hash/node_modules/other",
+		);
+		const pipe = join(other, "package.json");
+		try {
+			await mkdir(other, { recursive: true });
+			// An unrelated slot's manifest is a pipe with no writer.
+			await promisify(execFile)("mkfifo", [pipe]);
+			await mkdir(join(root, "node_modules/.pnpm"), {
+				recursive: true,
+			});
+			await symlink(
+				other,
+				join(root, "node_modules/other"),
+				"dir",
+			);
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "isolated",
+					virtualStoreDir: "../store/v10/links",
+				}),
+			);
+			await writeFile(
+				join(root, "node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					lockfileVersion: "9.0",
+					importers: {
+						".": {
+							dependencies: {
+								other: { specifier: "1.0.0", version: "1.0.0" },
+							},
+						},
+					},
+					snapshots: { "other@1.0.0": {} },
+				}),
+			);
+			await expect(
+				withoutWaitingOn(pipe, () =>
+					readPnpmLocalBindings(join(root, "node_modules")),
+				),
+			).resolves.toBeTypeOf("function");
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	}, 3_000);
+
 	it("does not read a pipe where package-lock.json names an archive", async () => {
 		const root = await realpath(
 			await mkdtemp(join(tmpdir(), "yandex-lock-archive-pipe-")),
@@ -6349,6 +6401,130 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
+	it.each([true, false])(
+		"skips an optional local child without a version, and rejects a required one (optional: %s)",
+		async (optional) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-versionless-local-child-"),
+				),
+			);
+			try {
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						dependencies: { carrier: "1.0.0" },
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						[optional ? "optionalDependencies" : "dependencies"]:
+							{
+								leaf: "file:./leaf.tgz",
+							},
+					},
+					// The installed child's manifest records no version.
+					"node_modules/carrier/node_modules/leaf": {
+						name: "leaf",
+					},
+				});
+				const planning = resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				);
+				if (optional)
+					expect(
+						(await planning).some(({ name }) => name === "leaf"),
+					).toBe(false);
+				else await expect(planning).rejects.toThrow(/"leaf"/);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("keeps an npm remote tarball copy local for another consumer's registry range", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-remote-provenance-consumer-"),
+			),
+		);
+		try {
+			const url = "https://mirror.example.test/leaf.tgz";
+			await writeManifests(root, {
+				"": {
+					name: "app",
+					dependencies: { carrier: "1.0.0", provider: "1.0.0" },
+				},
+				// carrier asked for the tarball; provider reaches the same hoisted copy.
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					dependencies: { leaf: url },
+				},
+				"node_modules/provider": {
+					name: "provider",
+					version: "1.0.0",
+					dependencies: { leaf: "^1.0.0" },
+				},
+				"node_modules/leaf": { name: "leaf", version: "1.0.0" },
+			});
+			const before = new Date(Date.now() - 60_000);
+			for (const folder of [
+				"node_modules",
+				"node_modules/carrier",
+				"node_modules/provider",
+				"node_modules/leaf",
+			])
+				await utimes(join(root, folder), before, before);
+			await writeFile(
+				join(root, "node_modules/.package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"node_modules/carrier": {
+							version: "1.0.0",
+							resolved:
+								"https://registry.example.test/carrier-1.0.0.tgz",
+							dependencies: { leaf: url },
+						},
+						"node_modules/provider": {
+							version: "1.0.0",
+							resolved:
+								"https://registry.example.test/provider-1.0.0.tgz",
+							dependencies: { leaf: "^1.0.0" },
+						},
+						"node_modules/leaf": {
+							version: "1.0.0",
+							resolved: url,
+						},
+					},
+				}),
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["provider"]),
+				{
+					// The registry's leaf@1.0.0 can hold other code than the tarball.
+					resolve: (name, range) =>
+						name === "leaf"
+							? Promise.reject(
+									new Error("leaf must stay installed"),
+								)
+							: registryStub().resolve(name, range),
+				},
+			);
+			expect(
+				graph.find(({ name }) => name === "leaf"),
+			).toMatchObject({
+				localDirectory: join(root, "node_modules/leaf"),
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("ignores a non-string pnpm snapshot reference", async () => {
 		const root = await realpath(
 			await mkdtemp(
@@ -6862,6 +7038,23 @@ describe("runtime dependency regressions", () => {
 				Object.defineProperty(process, "platform", original);
 				await rm(root, { recursive: true, force: true });
 			}
+		},
+	);
+
+	it.each([0, 1])(
+		"reads a tar that ends cleanly after %i zero blocks, as node-tar does",
+		(zeroBlocks) => {
+			const manifest = '{"name":"leaf","version":"1.0.0"}';
+			const archive = Buffer.concat([
+				tarball(
+					[["package/package.json", manifest]],
+					false,
+				).subarray(0, -1024),
+				Buffer.alloc(512 * zeroBlocks),
+			]);
+			expect(readPackedManifest(archive)).toMatchObject({
+				name: "leaf",
+			});
 		},
 	);
 
@@ -11962,6 +12155,124 @@ describe("runtime dependency regressions", () => {
 			}
 		},
 	);
+
+	it("traces only the conditional export Node 22.12 selects", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-exports-selected-only-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"node_modules/dep": {
+					name: "dep",
+					version: "1.0.0",
+					exports: {
+						"module-sync": "./sync.mjs",
+						default: "./legacy.mjs",
+					},
+				},
+			});
+			// nft 1.11.12 traces both targets; Node loads only sync.mjs.
+			for (const file of ["sync.mjs", "legacy.mjs"])
+				await writeFile(
+					join(root, "node_modules/dep", file),
+					"export default 1;",
+				);
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[{ path: "index.mjs", contents: "import 'dep';" }],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.files).toContain(
+				join(root, "node_modules/dep/sync.mjs"),
+			);
+			expect(trace.files).not.toContain(
+				join(root, "node_modules/dep/legacy.mjs"),
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("skips a non-relative exports array entry as Node 22.12 does", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-exports-array-skip-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"node_modules/dep": {
+					name: "dep",
+					version: "1.0.0",
+					// Node skips "unused" and loads the decoded second target.
+					exports: ["unused", "./entry%20prod.mjs"],
+				},
+			});
+			await writeFile(
+				join(root, "node_modules/dep/entry prod.mjs"),
+				"export default 1;",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[{ path: "index.mjs", contents: "import 'dep';" }],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.files).toContain(
+				join(root, "node_modules/dep/entry prod.mjs"),
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("resolves a self-export with a query before searching installed packages", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-self-export-query-")),
+		);
+		try {
+			await writeManifests(root, {
+				"node_modules/selfdep": {
+					name: "selfdep",
+					version: "1.0.0",
+					main: "index.js",
+				},
+			});
+			await writeFile(
+				join(root, "node_modules/selfdep/index.js"),
+				"module.exports = 1;",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			// Only the self-reference reaches entry.mjs: it is no planned entry.
+			await writeFile(
+				join(output, "entry.mjs"),
+				"import 'selfdep';",
+			);
+			const trace = await traceRuntimeDependencies(
+				[
+					{
+						path: "package.json",
+						contents: JSON.stringify({
+							name: "app",
+							exports: "./entry.mjs?mode=one",
+						}),
+					},
+					{ path: "index.mjs", contents: "import 'app';" },
+				],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.files).toContain(
+				join(root, "node_modules/selfdep/index.js"),
+			);
+			expect(trace.packages.has("app")).toBe(false);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 
 	it("does not trace an imports-map target that Node rejects", async () => {
 		const root = await realpath(

@@ -826,16 +826,18 @@ export async function readPnpmLocalBindings(modules: string) {
 						locked.indexOf("@", 1) + 1,
 					);
 					if (semver.valid(lockedVersion)) {
-						const installed = await readFile(
+						// A manifest that is no regular file, such as a pipe, names no
+						// package; reading it must not wait on a writer.
+						const installed = await readRegularFile(
 							join(real, "package.json"),
-							"utf8",
 						)
-							.then(
-								(text) =>
-									JSON.parse(stripJsonBom(text)) as {
-										name?: unknown;
-										version?: unknown;
-									},
+							.then((text) =>
+								text === false
+									? undefined
+									: (JSON.parse(stripJsonBom(text)) as {
+											name?: unknown;
+											version?: unknown;
+										}),
 							)
 							.catch(() => undefined);
 						if (
@@ -1277,6 +1279,7 @@ export async function readInstalledProvenance(
 	recordedOrigin: (
 		location: string,
 		manifest: PackageJson,
+		requirement?: string,
 	) => Promise<"local" | "registry" | "other" | undefined>,
 	localSourceMatches: (
 		name: string,
@@ -1413,12 +1416,16 @@ export async function readInstalledProvenance(
 				const origin = await recordedOrigin(
 					installed.location,
 					installed.manifest,
+					requirement,
 				);
 				if (local && !owned) {
 					// A recorded registry copy in the inherited slot is not this edge's
 					// local package; the edge's own copy was not installed there.
 					if (origin !== "registry")
 						inheritedLocal.add(selected);
+					// A record of this very request, such as its remote URL, shows
+					// the local source supplied the copy.
+					if (origin === "local") presentLocal.add(selected);
 					if (
 						origin === undefined &&
 						(await localSourceMatches(

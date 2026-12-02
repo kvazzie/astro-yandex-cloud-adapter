@@ -576,9 +576,17 @@ async function selectOnce(
 					: undefined,
 			);
 		}
+		// A confirmed in-range tag version that the candidates do not list
+		// comes from a later registry state than the candidate read.
+		const confirmed = after.tag?.version;
 		if (
-			after.tag?.version !== before.tag?.version ||
-			disagrees(after.tag, versions)
+			confirmed !== before.tag?.version ||
+			disagrees(after.tag, versions) ||
+			(confirmed !== undefined &&
+				satisfiesRequirement(packageName, requirement, {
+					version: confirmed,
+				}) &&
+				!versions.some(({ version }) => version === confirmed))
 		)
 			throw changed();
 		return npmSelection(

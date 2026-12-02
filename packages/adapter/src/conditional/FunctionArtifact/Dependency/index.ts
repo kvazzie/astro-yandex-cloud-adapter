@@ -327,6 +327,7 @@ export async function resolvePinnedRuntimeDependencies(
 	const recordedOrigin = async (
 		location: string,
 		manifest: PackageJson,
+		requirement?: string,
 	): Promise<"local" | "registry" | "other" | undefined> => {
 		const installation = installedAt(location);
 		if (installation?.manager === "pnpm") {
@@ -397,6 +398,14 @@ export async function resolvePinnedRuntimeDependencies(
 		}
 		const origin = await npmCurrentOrigin(location, manifest);
 		if (!origin) return undefined;
+		// npm records a remote tarball request by its URL, which reads like a
+		// registry mirror's; for that request it is the local source.
+		if (
+			requirement !== undefined &&
+			/^https?:\/\//i.test(requirement) &&
+			origin.resolved === requirement
+		)
+			return "local";
 		if (
 			origin.resolved.startsWith("file:") ||
 			origin.entry.link === true ||
@@ -1221,7 +1230,18 @@ export async function resolvePinnedRuntimeDependencies(
 									// The repeated lookup below applies the local-source gate once
 									// this edge's compatibility is known.
 									() => false,
-								)
+								).catch(async (cause: unknown) => {
+									// An optional child without an exact version is skipped below;
+									// a required one still fails here.
+									if (!optional) throw cause;
+									return inspectInstalledSource(
+										childBase,
+										name,
+										override.spec,
+										provenance,
+										appRoot,
+									);
+								})
 							: await inspectInstalledSource(
 									childBase,
 									name,

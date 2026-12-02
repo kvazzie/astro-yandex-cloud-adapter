@@ -139,7 +139,9 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 		)
 			files.push([name, contents]);
 	}
-	throw new Error("Invalid npm tarball end marker.");
+	// node-tar 6.2.1 accepts a clean end after complete entries, with or
+	// without zero blocks; a truncated body fails the size check above.
+	return files;
 }
 
 /** node-tar splits entry names on "/", and on "\\" too only on Windows. */
