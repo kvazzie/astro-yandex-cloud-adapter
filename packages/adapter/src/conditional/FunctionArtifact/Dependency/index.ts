@@ -136,10 +136,18 @@ export async function resolvePinnedRuntimeDependencies(
 			row?.link && typeof row.resolved === "string" && lock
 				? (lock.packages?.[row.resolved] ?? row)
 				: row;
-		const current = await npmOrigin(source.location, {
+		const identity = {
 			name: source.registryName ?? packageName,
 			version: source.version,
-		});
+		};
+		const linked = await npmOrigin(source.location, identity);
+		const current =
+			linked?.entry.link === true
+				? await npmOrigin(
+						resolve(linked.directory, linked.resolved),
+						identity,
+					)
+				: linked;
 		// A package-lock.json row describes this package only while its
 		// identity and version match the installed one.
 		const origin =
@@ -334,7 +342,9 @@ export async function resolvePinnedRuntimeDependencies(
 					manifest.name
 			)
 				return "local";
-			const key = (await locators).get(location);
+			// The hoisted linker records a folder's key by location; an isolated
+			// install's key comes from its identity-checked store folder.
+			const key = (await locators).get(location) ?? bound;
 			if (key === undefined) return undefined;
 			// Metadata left from an earlier install describes another version.
 			const recordedVersion = (
@@ -1296,11 +1306,13 @@ export async function resolvePinnedRuntimeDependencies(
 								)
 							)
 								continue;
-							// pnpm records the commit of a Git child in a slot it installed,
-							// also below an owner it did not install.
-							const pnpmGit =
+							// pnpm records the commit of a Git child, or the URL of a remote
+							// tarball child, in a slot it installed, also below an owner it
+							// did not install.
+							const pnpmRecord =
 								pnpmBinding === undefined &&
-								gitRequest(name, edgeSpec) &&
+								(gitRequest(name, edgeSpec) ||
+									remoteRequest(name, edgeSpec)) &&
 								installedAt(candidate.location)?.manager ===
 									"pnpm"
 									? await localChildEvidence(
@@ -1311,8 +1323,8 @@ export async function resolvePinnedRuntimeDependencies(
 										)
 									: undefined;
 							if (
-								pnpmGit !== undefined && pnpmGit !== "none"
-									? pnpmGit === "contradicts"
+								pnpmRecord !== undefined && pnpmRecord !== "none"
+									? pnpmRecord === "contradicts"
 									: pnpmBinding === undefined
 										? !(await someBase(specBases, (specBase) =>
 												matchesOptionalLocalRequest(

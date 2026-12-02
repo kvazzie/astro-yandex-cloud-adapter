@@ -134,6 +134,11 @@ export async function traceRuntimeDependencies(
             typeof name === "string" && exports !== undefined && exports !== null
               ? name
               : undefined;
+          // A matched key without a target fails the import in Node.
+          if (target === null)
+            throw new ImportNotDefined(
+              `Package import ${specifier} is not defined`,
+            );
           return target === undefined
             ? undefined
             : { target, scope: directory, selfName };
@@ -141,10 +146,49 @@ export async function traceRuntimeDependencies(
           // Node fails the whole import on an invalid imports map.
           if (
             cause instanceof InvalidPackageConfig ||
-            cause instanceof InvalidModuleSpecifier
+            cause instanceof InvalidModuleSpecifier ||
+            cause instanceof ImportNotDefined
           )
             throw cause;
           return undefined;
+        }
+      }
+      if (dirname(directory) === directory) return undefined;
+    }
+  };
+  // Node resolves an ES module's bare subpath as a URL inside a package
+  // without exports, so %20 decodes and a query names no file; nft reads it as
+  // a path. With exports, Node matches the encoded subpath against its keys.
+  const urlSubpath = async (
+    request: string,
+    from: string,
+  ): Promise<string | undefined> => {
+    const packageName = barePackageName(request);
+    if (packageName === undefined) return undefined;
+    const subpath = request.slice(packageName.length);
+    if (!/[?#%]/.test(subpath)) return undefined;
+    for (let directory = dirname(from); ; directory = dirname(directory)) {
+      if (basename(directory) !== "node_modules") {
+        const root = join(directory, "node_modules", packageName);
+        const path = join(root, "package.json");
+        const file = planned.get(path);
+        const text =
+          file?.contents ??
+          (file?.binaryContents === undefined
+            ? await readFile(file?.from ?? path, "utf8").catch(() => undefined)
+            : Buffer.from(file.binaryContents).toString("utf8"));
+        if (text !== undefined) {
+          try {
+            const { exports } = JSON.parse(text.replace(/^\uFEFF/, "")) as {
+              exports?: unknown;
+            };
+            if (exports !== undefined && exports !== null) return undefined;
+            return fileURLToPath(
+              new URL(`.${subpath}`, pathToFileURL(`${root}/`)),
+            );
+          } catch {
+            return undefined;
+          }
         }
       }
       if (dirname(directory) === directory) return undefined;
@@ -244,13 +288,22 @@ export async function traceRuntimeDependencies(
         selection && declaring && (mapped || selection.target.startsWith("./"))
           ? {
               request: mapped
-                ? selection.target
+                ? (!cjsResolve &&
+                    (await urlSubpath(selection.target, declaring))) ||
+                  selection.target
                 : fileURLToPath(
                     new URL(selection.target, pathToFileURL(declaring)),
                   ),
               parent: declaring,
             }
-          : { request: lookup, parent };
+          : {
+              request:
+                (!cjsResolve &&
+                  name !== undefined &&
+                  (await urlSubpath(specifier, parent))) ||
+                lookup,
+              parent,
+            };
       try {
         resolved = await resolve(scoped.request, scoped.parent, job, cjsResolve);
       } catch (cause) {
@@ -428,12 +481,15 @@ class InvalidPackageConfig extends Error {}
 /** Node's ERR_INVALID_MODULE_SPECIFIER for a capture, which no array fallback recovers. */
 class InvalidModuleSpecifier extends Error {}
 
+/** Node's ERR_PACKAGE_IMPORT_NOT_DEFINED for a matched key whose targets are all blocked. */
+class ImportNotDefined extends Error {}
+
 /** Selects an imports-map target string under the given conditions. */
 function selectImport(
   imports: unknown,
   specifier: string,
   conditions: ReadonlySet<string>,
-): string | undefined {
+): string | null | undefined {
   if (!imports || typeof imports !== "object" || Array.isArray(imports))
     return undefined;
   const map = imports as Record<string, unknown>;
@@ -517,7 +573,9 @@ function selectImport(
         }
     return undefined;
   };
-  return key === undefined ? undefined : (pick(map[key]) ?? undefined);
+  // A matched key whose targets are blocked or match no condition is not
+  // defined; Node does not look elsewhere.
+  return key === undefined ? undefined : (pick(map[key]) ?? null);
 }
 
 /** Node 22.12's segments that no package target may contain. */

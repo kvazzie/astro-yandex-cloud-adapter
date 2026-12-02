@@ -479,11 +479,13 @@ async function selectOnce(
 	const unchanged = async (
 		configured: ConfiguredTag | undefined,
 	) => {
-		if (
-			(await configuredTag(packageName, name, appRoot))
-				?.version !== configured?.version
-		)
-			throw changed();
+		const fresh = await configuredTag(
+			packageName,
+			name,
+			appRoot,
+		);
+		if (fresh?.version !== configured?.version) throw changed();
+		return fresh;
 	};
 	// The configured tag as one snapshot of the candidates names it; npm view
 	// omits prereleases from >=0.0.0, so a prerelease target is read beside them.
@@ -586,9 +588,16 @@ async function selectOnce(
 		if (head && (row === undefined || usable(row))) {
 			// The configured tag must still name the version npm would take,
 			// and that version must still be usable when the fallback returns.
-			await unchanged(configured);
+			const fresh = await unchanged(configured);
 			const again = await read("*").catch(() => undefined);
-			const current = again?.length === 1 ? again[0] : undefined;
+			// When npm view name@* fails again, the confirming read's own row
+			// shows whether the version is still usable.
+			const current =
+				again === undefined
+					? fresh?.row
+					: again.length === 1
+						? again[0]
+						: undefined;
 			// A tag that moved by the final read makes the reads run again.
 			if (
 				current?.version !== undefined &&
@@ -614,6 +623,8 @@ interface ConfiguredTag {
 	version: string;
 	/** The dist-tags that named this version when npm selected it. */
 	names: string[];
+	/** The version's selection fields from the same read. */
+	row?: PublishedVersion;
 }
 
 /**
@@ -710,6 +721,8 @@ async function configuredTag(
 				packageName,
 				"version",
 				"dist-tags",
+				"deprecated",
+				"engines",
 			],
 			appRoot,
 		));
@@ -747,15 +760,28 @@ async function configuredTag(
 	}
 	// npm prints a lone version when the package has no dist-tags to show.
 	if (typeof row === "string") row = { version: row };
-	const { version, "dist-tags": tags } = (row ?? {}) as {
+	const {
+		version,
+		"dist-tags": tags,
+		deprecated,
+		engines,
+	} = (row ?? {}) as {
 		version?: unknown;
 		"dist-tags"?: Record<string, string>;
+		deprecated?: PublishedVersion["deprecated"];
+		engines?: PublishedVersion["engines"];
 	};
 	if (typeof version !== "string")
 		throw new Error(
 			`The "install" dependency strategy cannot read the configured npm tag of "${packageName}". Check npm configuration and network access and try again.`,
 		);
-	return configuredFrom(version, tags, name);
+	const configured = configuredFrom(version, tags, name);
+	return (
+		configured && {
+			...configured,
+			row: { version, "dist-tags": tags, deprecated, engines },
+		}
+	);
 }
 
 async function requestMetadata<T>(

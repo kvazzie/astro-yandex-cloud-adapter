@@ -453,6 +453,57 @@ describe("install registry metadata", () => {
 		},
 	);
 
+	it.each([false, true])(
+		"confirms a wildcard tag through npm view name when every name@* read fails (deprecated since: %s)",
+		async (deprecatedLater) => {
+			let tagReads = 0;
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args[0] === "config")
+						return Promise.resolve({
+							stdout: "latest\n",
+							stderr: "",
+						});
+					if (
+						args.includes("child@*") ||
+						args.includes("child@>=0.0.0")
+					)
+						return Promise.reject(new Error("ETIMEDOUT"));
+					if (tagRead(args)) {
+						tagReads++;
+						return Promise.resolve({
+							stdout: JSON.stringify({
+								version: "2.0.0",
+								"dist-tags": { latest: "2.0.0" },
+								// The confirming read can show a deprecation since the first.
+								...(deprecatedLater && tagReads > 1
+									? { deprecated: "use 1.0.0" }
+									: {}),
+							}),
+						});
+					}
+					return Promise.resolve({
+						stdout: JSON.stringify({
+							version: "2.0.0",
+							dist: {
+								tarball:
+									"https://registry.example.test/child-2.0.0.tgz",
+							},
+						}),
+					});
+				},
+			);
+			const resolving = npmRegistry.resolve("child", "*");
+			if (deprecatedLater)
+				await expect(resolving).rejects.toThrow();
+			else
+				await expect(resolving).resolves.toMatchObject({
+					version: "2.0.0",
+				});
+			expect(tagReads).toBeGreaterThanOrEqual(2);
+		},
+	);
+
 	it("takes the configured tag from the stable rows when both tag reads fail", async () => {
 		const tags = { latest: "1.0.0" };
 		command.mockImplementation(
@@ -1173,6 +1224,8 @@ describe("install registry metadata", () => {
 					"child",
 					"version",
 					"dist-tags",
+					"deprecated",
+					"engines",
 				],
 				expect.objectContaining({ cwd: member }),
 			);

@@ -9,7 +9,7 @@ import {
 	realpath,
 	stat,
 } from "node:fs/promises";
-import { realpathSync } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import {
 	basename,
@@ -408,13 +408,23 @@ export function createNpmOriginReader() {
 		try {
 			// Rows and timestamp come from one unchanged file, as npm judges
 			// whether the recorded tree is current by that timestamp.
-			handle = await open(path, "r");
+			// A non-blocking handle keeps a pipe at the path from waiting for
+			// a writer; npm writes a regular file there.
+			handle = await open(
+				path,
+				constants.O_RDONLY | (constants.O_NONBLOCK ?? 0),
+			);
 			const before = await handle.stat();
+			if (!before.isFile()) return undefined;
 			const text = await handle.readFile("utf8");
 			const after = await handle.stat();
+			// npm writes the file anew; the path must still name the file read.
+			const current = await stat(path);
 			if (
 				before.mtimeMs !== after.mtimeMs ||
-				before.size !== after.size
+				before.size !== after.size ||
+				current.ino !== after.ino ||
+				current.dev !== after.dev
 			)
 				return undefined;
 			const lock = JSON.parse(stripJsonBom(text)) as {
@@ -991,6 +1001,19 @@ export async function readPnpmLocalBindings(modules: string) {
 			);
 		}
 		if (!childKey) return false;
+		// Metadata left from an earlier install names another package or
+		// version than the slot holds now; a key without a recorded version
+		// checks the name alone.
+		const keyName = withoutPeers(childKey);
+		const recordedVersion = versionOf(childKey);
+		if (
+			(child.manifest.name !== undefined &&
+				child.manifest.name !==
+					keyName.slice(0, keyName.indexOf("@", 1))) ||
+			(recordedVersion !== undefined &&
+				recordedVersion !== child.manifest.version)
+		)
+			return false;
 		// An aliased edge records the package's full key; others record only
 		// its version reference.
 		const packageName =

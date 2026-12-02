@@ -526,12 +526,14 @@ async function verifyTracedFilesArePacked(
 				);
 			continue;
 		}
-		// Only this package's own files load through its archive.
+		// Only this package's own files load through its archive, including a
+		// vendored file it packs that another planned package also holds.
 		const loaders: string[] = [];
 		for (const parent of parents.get(file) ?? [])
 			if (
 				inside(parent) &&
-				(await ownersOf(parent)).length === 0
+				((await ownersOf(parent)).length === 0 ||
+					archived.has(toPosix(relative(directory, parent))))
 			)
 				loaders.push(parent);
 		if (loaders.length === 0) continue;
