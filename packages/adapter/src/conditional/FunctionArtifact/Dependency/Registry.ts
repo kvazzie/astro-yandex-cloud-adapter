@@ -609,8 +609,21 @@ async function selectOnce(
 		}
 		throw cause;
 	}
-	await unchanged(configured);
-	const tagged = inSnapshot(configured, stable);
+	// With npm's configured tag name, the stable rows' own tags still name its
+	// version when the confirming npm view name fails, as on the other paths.
+	const confirmed = await unchanged(configured).then(
+		() => true,
+		(cause: unknown) => {
+			if (cause instanceof RegistryChanged || name === undefined)
+				throw cause;
+			return false;
+		},
+	);
+	const tagged = confirmed
+		? inSnapshot(configured, stable)
+		: stable.find((entry) => entry["dist-tags"])?.[
+				"dist-tags"
+			]?.[name!];
 	if (
 		tagged !== undefined &&
 		!stable.some(({ version }) => version === tagged)

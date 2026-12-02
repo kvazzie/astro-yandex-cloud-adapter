@@ -504,6 +504,48 @@ describe("install registry metadata", () => {
 		},
 	);
 
+	it("takes the configured tag from the stable rows when only the confirming tag read fails", async () => {
+		const tags = { latest: "1.0.0" };
+		const rows = ["1.0.0", "2.0.0"].map((version) => ({
+			version,
+			"dist-tags": tags,
+		}));
+		let tagReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				// npm view name@* and the stable rows succeed; npm view name times out.
+				if (tagRead(args)) {
+					tagReads++;
+					return Promise.reject(new Error("ETIMEDOUT"));
+				}
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						args.includes("child@*")
+							? rows[0]
+							: args.includes("child@>=0.0.0")
+								? rows
+								: {
+										...rows[0],
+										dist: {
+											tarball:
+												"https://registry.example.test/child-1.0.0.tgz",
+										},
+									},
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({ version: "1.0.0" });
+		expect(tagReads).toBe(1);
+	});
+
 	it("takes the configured tag from the stable rows when both tag reads fail", async () => {
 		const tags = { latest: "1.0.0" };
 		command.mockImplementation(
