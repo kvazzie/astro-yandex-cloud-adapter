@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import {
+	basename,
 	dirname,
 	join,
 	relative,
@@ -9,16 +10,32 @@ import {
 	sep,
 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { readFile, realpath } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import {
+	constants,
+	open,
+	readFile,
+	realpath,
+} from "node:fs/promises";
 
 import type { PackageJson } from "pkg-types";
 import npa from "npm-package-arg";
 import semver from "semver";
-import { externalBundledPeers } from "./Archive.ts";
+import ssri from "ssri";
+import {
+	externalBundledPeers,
+	installedFromArchive,
+	packLocalDirectory,
+} from "./Archive.ts";
 import {
 	readInstalledSource,
 	readInstalledProvenance,
 	readInstallationManagers,
+	pnpmPatched,
+	readPnpmInstallationBindings,
+	readPnpmHoistedLocators,
+	withoutPeers,
+	createNpmOriginReader,
 	inspectInstalledSource,
 	readInstalledBindingPath,
 	resolvePnpmCatalogs,
@@ -34,6 +51,7 @@ import {
 } from "./Metadata.ts";
 import {
 	isRegistryTag,
+	isRegistryAlias,
 	readRegistryTarball,
 	hasInstallLifecycleScripts,
 	normalizePackageBin,
@@ -55,6 +73,7 @@ interface DependencySource {
 	registryName?: string;
 	version: string;
 	directory?: string;
+	location?: string;
 	lockLocation?: string;
 	metadata?: RegistryVersionMetadata;
 	local?: boolean;
@@ -86,8 +105,155 @@ export async function resolvePinnedRuntimeDependencies(
 	);
 	const overrideDirectory =
 		overrideOwner?.directory ?? appDirectory;
-	const installationManager =
+	const installedAt =
 		await readInstallationManagers(appManifestPath);
+	const installationManager = (location: string) =>
+		installedAt(location)?.manager;
+	// npm's hidden lockfile describes only npm installations; a leftover one
+	// beside a pnpm slot says nothing about it.
+	const readNpmOrigin = createNpmOriginReader();
+	const npmOrigin: typeof readNpmOrigin = (
+		location,
+		manifest,
+	) =>
+		installationManager(location) === "pnpm"
+			? Promise.resolve(undefined)
+			: readNpmOrigin(location, manifest);
+	// npm reads a linked slot as its target's node, whose row records the
+	// origin; the link row stands in when that row is unavailable.
+	const npmCurrentOrigin: typeof readNpmOrigin = async (
+		location,
+		manifest,
+	) => {
+		const linked = await npmOrigin(location, manifest);
+		if (linked?.entry.link !== true) return linked;
+		return (
+			(await npmOrigin(
+				resolve(linked.directory, linked.resolved),
+				manifest,
+			)) ?? linked
+		);
+	};
+	// npm resolves an archive-installed package's relative requests beside the
+	// archive, and a directory-installed package's requests from its folder.
+	// When only a package-lock.json row names an archive that no longer
+	// exists, either may hold: the child's own records decide between them.
+	const installedRequestBases = async (
+		source: DependencySource & { directory: string },
+		packageName: string,
+	): Promise<string[]> => {
+		if (!source.location) return [source.directory];
+		// npm's fresh hidden lockfile describes the installed tree; package-lock.json
+		// can predate it. npm reads a linked slot as its target's node, whose
+		// row records the origin.
+		const row = activeLockEntry(source.location);
+		const locked =
+			row?.link && typeof row.resolved === "string" && lock
+				? (lock.packages?.[row.resolved] ?? row)
+				: row;
+		const identity = {
+			name: source.registryName ?? packageName,
+			version: source.version,
+		};
+		const current = await npmCurrentOrigin(
+			source.location,
+			identity,
+		);
+		// A package-lock.json row describes this package only while its
+		// identity and version match the installed one.
+		const origin =
+			current ??
+			(lock &&
+			locked?.resolved &&
+			locked.version === source.version &&
+			(locked.name ?? packageName) ===
+				(source.registryName ?? packageName)
+				? {
+						resolved: locked.resolved,
+						directory: lock.directory,
+					}
+				: undefined);
+		const archive =
+			origin &&
+			localRequestPath(
+				packageName,
+				origin.resolved,
+				origin.directory,
+			);
+		return archiveBases(
+			archive,
+			current !== undefined,
+			source.directory,
+			locked?.integrity,
+		);
+	};
+	/**
+	 * The folders an installed package's relative requests resolve from: its
+	 * archive's folder when npm installed it from that archive, else its own.
+	 */
+	const archiveBases = async (
+		archive:
+			{ path: string; type: "file" | "directory" } | undefined,
+		current: boolean,
+		installedDirectory: string,
+		integrity: unknown,
+	): Promise<string[]> => {
+		if (archive?.type !== "file") return [installedDirectory];
+		if (current) return [dirname(archive.path)];
+		// package-lock.json can predate the install, and a registry copy can
+		// share the locked archive's version: an archive that still exists must
+		// hold the copy.
+		// A removed archive, or one rebuilt since the row recorded its digest,
+		// no longer shows what npm installed: either base may hold.
+		if ((await existingRealPath(archive.path)) === undefined)
+			return [dirname(archive.path), installedDirectory];
+		const matches = await sourceMatches(
+			archive.path,
+			"file",
+			installedDirectory,
+			integrity,
+		);
+		// A digest-confirmed archive beside changed installed files still is
+		// what npm installed: both bases stay possible.
+		if (matches === undefined || matches === "changed")
+			return [dirname(archive.path), installedDirectory];
+		return matches === true
+			? [dirname(archive.path)]
+			: [installedDirectory];
+	};
+	const pnpmBindings = new Map<
+		string,
+		ReturnType<typeof readPnpmInstallationBindings>
+	>();
+	const pnpmLocalBindings = (directories: readonly string[]) => {
+		const id = directories.join("\0");
+		let lookup = pnpmBindings.get(id);
+		if (!lookup) {
+			lookup = readPnpmInstallationBindings(directories);
+			pnpmBindings.set(id, lookup);
+		}
+		return lookup;
+	};
+	const hasPnpmLocalBinding = async (
+		owner: string | undefined,
+		slot: string,
+		child: InstalledSource,
+		fileRequest: (ownerSource: string) => string | undefined,
+		requested?: string,
+		ownerManifest?: { name?: string; version?: string },
+	): Promise<boolean | undefined> => {
+		const installation = installedAt(child.location);
+		if (!owner || installation?.manager !== "pnpm")
+			return undefined;
+		return (await pnpmLocalBindings(installation.directories))(
+			owner,
+			slot,
+			child,
+			fileRequest,
+			requested,
+			ownerManifest,
+		);
+	};
 	// Prefer the nearest installation's metadata over the manifest's package manager hint.
 	const developmentFirst = (location: string) =>
 		installationManager(location) !== "pnpm";
@@ -116,16 +282,236 @@ export async function resolvePinnedRuntimeDependencies(
 		}
 		return result;
 	};
+	// npm's Edge.satisfiedBy checks the raw request when the target has its own
+	// published shrinkwrap or sits inside one.
+	// pnpm does not read the npm-shrinkwrap.json files of the packages it
+	// installs, including ones it links from outside its installation.
+	const usesRawRequest = async (
+		directory: string,
+		location: string,
+	): Promise<boolean> =>
+		installationManager(location) !== "pnpm" &&
+		((await existingRealPath(
+			join(directory, "npm-shrinkwrap.json"),
+		)) !== undefined ||
+			(await inPublishedShrinkwrap(directory)));
 	// pnpm never reads package-lock.json, so an npm lock beside its installation is stale.
 	const activeLockEntry = (location: string) =>
 		lock && installationManager(location) !== "pnpm"
 			? lock.packages?.[lockKey(lock, location)]
 			: undefined;
+	// Each slot Node may search is checked: an ancestor slot can belong to a
+	// different installation than the nearest one.
+	const findActiveLockedChild = (
+		directory: string,
+		name: string,
+	) =>
+		lock
+			? findLockedPackage(
+					lock,
+					directory,
+					name,
+					(location) => installationManager(location) !== "pnpm",
+					// Node binds an installed pnpm slot before any farther one.
+					(location) =>
+						installationManager(location) === "pnpm" &&
+						existsSync(join(location, "package.json")),
+				)
+			: undefined;
+	const pnpmLocators = new Map<
+		string,
+		Promise<ReadonlyMap<string, string>>
+	>();
+	// The installing package manager records whether a folder holds a local copy:
+	// pnpm's hoisted linker can serve a registry range from a file: package.
+	const recordedOrigin = async (
+		location: string,
+		manifest: PackageJson,
+		requirement?: string,
+	): Promise<"local" | "registry" | "other" | undefined> => {
+		const installation = installedAt(location);
+		if (installation?.manager === "pnpm") {
+			let locators = pnpmLocators.get(installation.directory);
+			if (!locators) {
+				locators = readPnpmHoistedLocators(
+					installation.directory,
+				);
+				pnpmLocators.set(installation.directory, locators);
+			}
+			// pnpm applied a patch: the installed contents are not the registry's.
+			const bound = (
+				await pnpmLocalBindings(installation.directories)
+			).keyOf(
+				await realpath(location).catch(() => location),
+				location,
+			);
+			// A patch recorded for another version is left from an earlier install.
+			if (
+				bound !== undefined &&
+				pnpmPatched(bound) &&
+				(
+					await pnpmLocalBindings(installation.directories)
+				).versionOfAt(
+					bound,
+					await realpath(location).catch(() => location),
+					location,
+				) === manifest.version &&
+				withoutPeers(bound).slice(0, bound.indexOf("@", 1)) ===
+					manifest.name
+			)
+				return "local";
+			// The hoisted linker records a folder's key by location; an isolated
+			// install's key comes from its identity-checked store folder.
+			const key = (await locators).get(location) ?? bound;
+			if (key === undefined) return undefined;
+			// Metadata left from an earlier install describes another version.
+			const recordedVersion = (
+				await pnpmLocalBindings(installation.directories)
+			).versionOfAt(
+				key,
+				await realpath(location).catch(() => location),
+				location,
+			);
+			const recordedName = withoutPeers(key).slice(
+				0,
+				key.indexOf("@", 1),
+			);
+			if (
+				(recordedVersion !== undefined &&
+					recordedVersion !== manifest.version) ||
+				(typeof manifest.name === "string" &&
+					recordedName !== manifest.name)
+			)
+				return undefined;
+			const reference = withoutPeers(key).slice(
+				key.indexOf("@", 1) + 1,
+			);
+			// A Git or remote tarball copy, such as one an override installs for
+			// a registry range, holds contents the registry does not serve.
+			const bindings = await pnpmLocalBindings(
+				installation.directories,
+			);
+			const real = await realpath(location).catch(
+				() => location,
+			);
+			return /^(?:file|link):/.test(reference) ||
+				bindings.gitOrigin(real, location, manifest) !==
+					undefined ||
+				bindings.remoteOrigin(real, location, manifest) !==
+					undefined
+				? "local"
+				: semver.valid(reference)
+					? "registry"
+					: "other";
+		}
+		const origin = await npmCurrentOrigin(location, manifest);
+		if (!origin) return undefined;
+		// npm records a remote tarball request by its URL, which reads like a
+		// registry mirror's; for that request it is the local source.
+		if (
+			requirement !== undefined &&
+			/^https?:\/\//i.test(requirement) &&
+			origin.resolved === requirement
+		)
+			return "local";
+		if (
+			origin.resolved.startsWith("file:") ||
+			origin.entry.link === true ||
+			/^(?:git(?:\+[a-z]+)?|github|gitlab|bitbucket|gist):/.test(
+				origin.resolved,
+			)
+		)
+			return "local";
+		return hasLocalLockOrigin({ resolved: origin.resolved })
+			? "other"
+			: "registry";
+	};
+	// A local tarball or folder whose package.json names the installed package
+	// and version: evidence, without install records, that it supplied the copy.
+	const localSourceMatches = async (
+		name: string,
+		requirement: string,
+		directory: string,
+		installedDirectory: string,
+		useOverrideBase = false,
+		declarerSlot?: string,
+	): Promise<boolean> => {
+		// npm's rows say nothing about a declarer pnpm linked into its slot,
+		// such as a workspace folder: its requests resolve from that folder.
+		const pnpmDeclarer =
+			declarerSlot !== undefined &&
+			installationManager(declarerSlot) === "pnpm";
+		// npm resolves an archive-installed declarer's requests beside its
+		// archive, which package-lock.json records for the declarer's folder.
+		// Only a record of the installed declarer names its archive: npm's
+		// hidden lockfile first, then a package-lock.json row of its version.
+		const declarerManifest = await readJsonFile<{
+			name?: string;
+			version?: string;
+		}>(join(directory, "package.json")).catch(() => undefined);
+		const current =
+			declarerManifest && !pnpmDeclarer
+				? await npmOrigin(directory, declarerManifest)
+				: undefined;
+		const declarerRow = pnpmDeclarer
+			? undefined
+			: activeLockEntry(directory);
+		const declarer = current
+			? {
+					resolved: current.resolved,
+					directory: current.directory,
+				}
+			: lock &&
+				  declarerRow !== undefined &&
+				  declarerRow.version === declarerManifest?.version &&
+				  (declarerRow.name ?? slotNameOf(directory)) ===
+						declarerManifest?.name
+				? {
+						resolved: declarerRow.resolved,
+						directory: lock.directory,
+					}
+				: undefined;
+		const archive = declarer?.resolved
+			? localRequestPath(
+					name,
+					declarer.resolved,
+					declarer.directory,
+				)
+			: undefined;
+		// npm's current record decides the base; an older row's archive that
+		// still exists must hold the installed declarer.
+		// npm resolves an overridden edge's request from the override root,
+		// as the resolver does.
+		const bases = useOverrideBase
+			? [overrideDirectory]
+			: await archiveBases(
+					archive,
+					current !== undefined,
+					directory,
+					current ? undefined : declarerRow?.integrity,
+				);
+		return someBase(bases, async (base) => {
+			const request =
+				base === undefined
+					? undefined
+					: localRequestPath(name, requirement, base);
+			return (
+				request !== undefined &&
+				(await sourceMatches(
+					request.path,
+					request.type,
+					installedDirectory,
+				)) === true
+			);
+		});
+	};
 	const provenance = await readInstalledProvenance(
 		appRoot,
 		developmentFirst,
 		overrides,
-		inPublishedShrinkwrap,
+		usesRawRequest,
+		recordedOrigin,
+		localSourceMatches,
 	);
 	const findInstalledPackage = async (
 		base: string,
@@ -142,17 +528,396 @@ export async function resolvePinnedRuntimeDependencies(
 			appRoot,
 			compatible,
 		);
-		if (!installed || installed.local || !lock) return installed;
+		if (!installed || installed.local) return installed;
+		// npm's fresh hidden lockfile describes the current copy; an older
+		// package-lock.json row decides only without it.
+		const current = await npmCurrentOrigin(
+			installed.location,
+			installed.manifest,
+		);
 		const entry = activeLockEntry(installed.location);
+		// An older row's archive or folder that still exists must hold this
+		// copy: a registry copy can share the version of a fork it replaced.
+		const contradicted = async () => {
+			const located =
+				lock && entry?.resolved && !entry.link
+					? localRequestPath(
+							name,
+							entry.resolved,
+							lock.directory,
+						)
+					: undefined;
+			// An archive rebuilt since the row recorded its digest no longer
+			// shows what npm installed.
+			const matches =
+				located !== undefined &&
+				(await existingRealPath(located.path)) !== undefined
+					? await sourceMatches(
+							located.path,
+							located.type,
+							installed.directory,
+							entry?.integrity,
+						)
+					: undefined;
+			// An archive that still has the digest npm recorded is what npm
+			// installed: a copy that differs from it may have changed after the
+			// install, so it stays a local copy, delivered as installed, rather
+			// than a registry tarball. A path that is no archive checks nothing.
+			return matches === "unread" || matches === false;
+		};
 		if (
-			!entry ||
-			!hasLocalLockOrigin(entry) ||
-			!(await matchesLockedInstallation(lock, entry, installed))
+			current
+				? !hasLocalLockOrigin({
+						resolved: current.resolved,
+						link: current.entry.link === true,
+					})
+				: !lock ||
+					!entry ||
+					!hasLocalLockOrigin(entry) ||
+					!(await matchesLockedInstallation(
+						lock,
+						entry,
+						installed,
+					)) ||
+					(await contradicted())
 		)
 			return installed;
 		if (!includeLocal && (compatible?.(installed) ?? true))
 			throw localRuntimeSourceRequired(name);
 		return { ...installed, local: true };
+	};
+	// npm's fresh hidden lockfile decides a lock-only owner's child before an
+	// older package-lock.json row does.
+	const ownsCurrentLocalChild = async (
+		specBase: string | undefined,
+		name: string,
+		spec: string,
+		installed: InstalledSource,
+	): Promise<boolean> => {
+		const request = specBase
+			? localRequestPath(name, spec, specBase)
+			: undefined;
+		const current =
+			request &&
+			(await npmOrigin(installed.location, installed.manifest));
+		// npm records a linked folder by its target, relative to the lockfile.
+		if (request && current)
+			return samePath(
+				current.entry.link === true
+					? resolve(current.directory, current.resolved)
+					: current.resolved.startsWith("file:")
+						? localRequestPath(
+								name,
+								current.resolved,
+								current.directory,
+							)?.path
+						: undefined,
+				request.path,
+			);
+		// npm's hidden lockfile records a remote tarball's current URL.
+		const remote = request
+			? undefined
+			: remoteRequest(name, spec);
+		const recordedRemote =
+			remote &&
+			(await npmOrigin(installed.location, installed.manifest));
+		if (remote && recordedRemote)
+			return recordedRemote.resolved === remote;
+		// npm's hidden lockfile also records a Git dependency's current commit.
+		const git = request ? undefined : gitRequest(name, spec);
+		const recordedGit =
+			git &&
+			(await npmOrigin(installed.location, installed.manifest));
+		if (git && recordedGit)
+			return satisfiesGitRequest(
+				git,
+				recordedGit.resolved,
+				installed.version,
+			);
+		// npm's rows say nothing about a pnpm slot: pnpm's own record names a
+		// Git commit or remote tarball URL, and only its contents can show a
+		// local source supplied it.
+		const installation = installedAt(installed.location);
+		if (installation?.manager === "pnpm") {
+			const remote = request
+				? undefined
+				: remoteRequest(name, spec);
+			if (remote)
+				return (
+					(
+						await pnpmLocalBindings(installation.directories)
+					).remoteOrigin(
+						installed.directory,
+						installed.location,
+						installed.manifest,
+					) === remote
+				);
+			if (git) {
+				const origin = (
+					await pnpmLocalBindings(installation.directories)
+				).gitOrigin(
+					installed.directory,
+					installed.location,
+					installed.manifest,
+				);
+				return (
+					origin !== undefined &&
+					satisfiesGitRequest(
+						git,
+						origin,
+						installed.version,
+						true,
+					)
+				);
+			}
+			// pnpm's record of a registry copy refutes a local request.
+			if (
+				(
+					await pnpmLocalBindings(installation.directories)
+				).registryInstall(
+					installed.directory,
+					installed.location,
+					installed.manifest,
+				)
+			)
+				return false;
+			return (
+				request !== undefined &&
+				(await sourceMatches(
+					request.path,
+					request.type,
+					installed.directory,
+				)) === true
+			);
+		}
+		return ownsLockOnlyLocalChild(
+			lock,
+			specBase,
+			name,
+			spec,
+			installed,
+		);
+	};
+	const lockedOrigin = (
+		installed: InstalledSource,
+	): string | undefined => {
+		const row = activeLockEntry(installed.location);
+		// npm omits a row's name when it matches the slot's.
+		return row?.resolved &&
+			row.version === installed.version &&
+			(row.name ?? slotNameOf(installed.location)) ===
+				installed.manifest.name
+			? row.resolved
+			: undefined;
+	};
+	// What npm's current record, or the existing requested source, says about
+	// an installed owner's local child: it agrees, contradicts, or says nothing.
+	const localChildEvidence = async (
+		specBase: string | undefined,
+		name: string,
+		spec: string,
+		installed: InstalledSource,
+	): Promise<"agrees" | "contradicts" | "none"> => {
+		const request = specBase
+			? localRequestPath(name, spec, specBase)
+			: undefined;
+		// npm's current row also records a Git dependency's commit.
+		const git = request ? undefined : gitRequest(name, spec);
+		if (git) {
+			// pnpm records the commit of a slot it installed itself, and a
+			// registry install there is no Git request's copy.
+			const installation = installedAt(installed.location);
+			if (
+				installation?.manager === "pnpm" &&
+				(
+					await pnpmLocalBindings(installation.directories)
+				).registryInstall(
+					installed.directory,
+					installed.location,
+					installed.manifest,
+				)
+			)
+				return "contradicts";
+			// A pnpm record of another version than the folder holds conflicts
+			// with the copy: pnpm did not install what is there now.
+			let pnpmKey: string | undefined;
+			if (installation?.manager === "pnpm") {
+				const bindings = await pnpmLocalBindings(
+					installation.directories,
+				);
+				const key = bindings.keyOf(
+					installed.directory,
+					installed.location,
+				);
+				pnpmKey = key;
+				const recorded =
+					key === undefined
+						? undefined
+						: bindings.versionOfAt(
+								key,
+								installed.directory,
+								installed.location,
+							);
+				if (
+					recorded !== undefined &&
+					recorded !== installed.version
+				)
+					return "contradicts";
+			}
+			const recordedGit =
+				installation?.manager === "pnpm"
+					? (
+							await pnpmLocalBindings(installation.directories)
+						).gitOrigin(
+							installed.directory,
+							installed.location,
+							installed.manifest,
+						)
+					: ((
+							await npmOrigin(
+								installed.location,
+								installed.manifest,
+							)
+						)?.resolved ??
+						// Without npm's hidden lockfile, package-lock.json records
+						// the installed copy's commit while its identity matches.
+						lockedOrigin(installed));
+			// pnpm's current record of another kind, such as a file: archive,
+			// is no Git request's copy; only a slot without a record leaves the
+			// other checks to decide.
+			if (recordedGit === undefined)
+				return pnpmKey === undefined ? "none" : "contradicts";
+			return satisfiesGitRequest(
+				git,
+				recordedGit,
+				installed.version,
+				installation?.manager === "pnpm",
+			)
+				? "agrees"
+				: "contradicts";
+		}
+		// npm's dep-valid compares a remote tarball request with the URL it
+		// recorded for the installed copy.
+		const remote = request
+			? undefined
+			: remoteRequest(name, spec);
+		if (!request && !remote) return "none";
+		// pnpm's record of a registry copy refutes a local or remote tarball
+		// request, also below an owner pnpm did not install.
+		const pnpm = installedAt(installed.location);
+		if (
+			pnpm?.manager === "pnpm" &&
+			(
+				await pnpmLocalBindings(pnpm.directories)
+			).registryInstall(
+				installed.directory,
+				installed.location,
+				installed.manifest,
+			)
+		)
+			return "contradicts";
+		if (remote) {
+			const bindings =
+				pnpm?.manager === "pnpm"
+					? await pnpmLocalBindings(pnpm.directories)
+					: undefined;
+			const recorded = bindings
+				? bindings.remoteOrigin(
+						installed.directory,
+						installed.location,
+						installed.manifest,
+					)
+				: ((
+						await npmOrigin(
+							installed.location,
+							installed.manifest,
+						)
+					)?.resolved ?? lockedOrigin(installed));
+			// pnpm's current record of another kind, such as a file: archive, is
+			// no remote request's copy; only a slot without a record leaves the
+			// other checks to decide.
+			if (recorded === undefined)
+				return bindings?.keyOf(
+					installed.directory,
+					installed.location,
+				) === undefined
+					? "none"
+					: "contradicts";
+			return recorded === remote ? "agrees" : "contradicts";
+		}
+		if (!request) return "none";
+		const current = await npmOrigin(
+			installed.location,
+			installed.manifest,
+		);
+		// Without a current record, an existing requested archive or folder
+		// must have supplied the copy: by link, or by its packed contents.
+		if (!current) {
+			const source = await existingRealPath(request.path);
+			// A removed archive leaves the row describing this copy to decide.
+			if (source === undefined) {
+				const recordedPath =
+					lock && lockedOrigin(installed)?.startsWith("file:")
+						? localRequestPath(
+								name,
+								lockedOrigin(installed)!,
+								lock.directory,
+							)?.path
+						: undefined;
+				if (recordedPath === undefined) return "none";
+				return (await samePath(recordedPath, request.path))
+					? "agrees"
+					: "contradicts";
+			}
+			if (source === installed.directory) return "agrees";
+			// A lock row for this archive keeps its digest: a rebuilt archive
+			// no longer shows what npm installed.
+			const row = activeLockEntry(installed.location);
+			const integrity =
+				lock &&
+				row?.resolved &&
+				// Only a row describing this copy vouches for its archive.
+				row.version === installed.version &&
+				(row.name ?? slotNameOf(installed.location)) ===
+					installed.manifest.name &&
+				(await samePath(
+					localRequestPath(name, row.resolved, lock.directory)
+						?.path,
+					request.path,
+				))
+					? row.integrity
+					: undefined;
+			const matches = await sourceMatches(
+				request.path,
+				request.type,
+				installed.directory,
+				integrity,
+			);
+			// A digest-confirmed archive is what npm installed, even where a
+			// postinstall step changed the copy since.
+			return matches === undefined
+				? "none"
+				: matches === true || matches === "changed"
+					? "agrees"
+					: "contradicts";
+		}
+		const recorded =
+			current.entry.link === true
+				? resolve(current.directory, current.resolved)
+				: current.resolved.startsWith("file:")
+					? localRequestPath(
+							name,
+							current.resolved,
+							current.directory,
+						)?.path
+					: undefined;
+		return recorded !== undefined &&
+			(recorded === request.path ||
+				((await existingRealPath(recorded)) ?? recorded) ===
+					((await existingRealPath(request.path)) ??
+						request.path))
+			? "agrees"
+			: "contradicts";
 	};
 	const lockedInstallation = async (
 		locked: LockedSelection,
@@ -303,9 +1068,49 @@ export async function resolvePinnedRuntimeDependencies(
 							join(source.directory, "package.json"),
 						)
 					: undefined;
-				const entry = source.directory
+				const locked = source.directory
 					? activeLockEntry(source.directory)
 					: undefined;
+				// An older package-lock.json row must not describe a copy that
+				// npm's current hidden lockfile records from another origin.
+				// npm's fresh hidden lockfile row describes the installed copy and
+				// pins its tarball; an older package-lock.json row is a fallback.
+				// A linked slot's own row names only its folder; its target's row
+				// records the origin.
+				const current =
+					source.directory && source.location
+						? await npmCurrentOrigin(source.location, {
+								name: source.registryName ?? packageName,
+								version: source.version,
+							})
+						: undefined;
+				// A current registry row without its URL leaves the pin to the registry.
+				// A copy planned from the registry never takes a local row's origin.
+				// A public registry row with the current row's digest still names
+				// the tarball that the current row leaves out.
+				const confirmedPublic =
+					current?.resolved === "" &&
+					locked?.resolved &&
+					!hasLocalLockOrigin(locked) &&
+					locked.version === source.version &&
+					(locked.name ?? packageName) ===
+						(source.registryName ?? packageName) &&
+					typeof locked.integrity === "string" &&
+					// ssri reads an unparseable digest as none.
+					typeof current.entry.integrity === "string" &&
+					ssri
+						.parse(current.entry.integrity)
+						?.match(locked.integrity)
+						? locked
+						: undefined;
+				const entry = current
+					? current.resolved === "" ||
+						current.resolved.startsWith("file:")
+						? confirmedPublic
+						: (current.entry as LockedPackage)
+					: locked && !source.local && hasLocalLockOrigin(locked)
+						? undefined
+						: locked;
 				const selected =
 					(source.local || source.inBundle
 						? (local as RegistryVersionMetadata)
@@ -320,8 +1125,48 @@ export async function resolvePinnedRuntimeDependencies(
 								source.version,
 								appRoot,
 							));
+				// A row without its URL still records the installed tarball's
+				// digest: the registry must serve those bytes.
+				const installedIntegrity =
+					current?.resolved === "" &&
+					!source.local &&
+					!source.inBundle &&
+					typeof current.entry.integrity === "string" &&
+					ssri.parse(current.entry.integrity)
+						? current.entry.integrity
+						: undefined;
+				// Digests of a shared algorithm must agree; npm verifies the tarball
+				// against the installed digest, which stays the pin.
+				const served = selected.integrity
+					? ssri.parse(selected.integrity)
+					: undefined;
+				const recorded = installedIntegrity
+					? ssri.parse(installedIntegrity)
+					: undefined;
+				if (
+					served &&
+					recorded &&
+					Object.keys(recorded).some(
+						(algorithm) => algorithm in served,
+					) &&
+					!recorded.match(served)
+				)
+					throw new Error(
+						`The configured npm registry serves ${source.registryName ?? packageName}@${source.version} with other contents than the installed copy that npm recorded. Reinstall the dependency and build again.`,
+					);
 				const metadata = {
 					...selected,
+					...(installedIntegrity
+						? { integrity: installedIntegrity }
+						: {}),
+					// npm's hidden lockfile omits libc; the installed manifest keeps
+					// it, as one string or a list.
+					...(selected.libc === undefined &&
+					local?.libc !== undefined
+						? {
+								libc: [local.libc as string | string[]].flat(),
+							}
+						: {}),
 					bin: normalizePackageBin(
 						source.registryName ?? packageName,
 						local?.bin === undefined ? selected.bin : local.bin,
@@ -389,12 +1234,8 @@ export async function resolvePinnedRuntimeDependencies(
 						source.overrides ?? overrides
 					).forDependency(name, range);
 					let locked =
-						!source.directory && source.lockLocation && lock
-							? findLockedPackage(
-									lock,
-									source.lockLocation,
-									name,
-								)
+						!source.directory && source.lockLocation
+							? findActiveLockedChild(source.lockLocation, name)
 							: undefined;
 					const bundleMember =
 						!peer && metadata.bundleDependencies?.includes(name);
@@ -420,14 +1261,25 @@ export async function resolvePinnedRuntimeDependencies(
 									// The repeated lookup below applies the local-source gate once
 									// this edge's compatibility is known.
 									() => false,
-								)
+								).catch((cause: unknown) => {
+									// An optional child that cannot be read, or has no exact
+									// version, is absent: a local edge is skipped below and a
+									// registry edge falls back to its lock pin. A required one
+									// still fails here.
+									if (!optional) throw cause;
+									return undefined;
+								})
 							: await inspectInstalledSource(
 									childBase,
 									name,
 									range,
 									provenance,
 									appRoot,
-								);
+								).catch((cause: unknown) => {
+									// The same holds below a lock-only or bundled parent.
+									if (!optional) throw cause;
+									return undefined;
+								});
 					const inBundle = Boolean(
 						installed &&
 						!peer &&
@@ -443,10 +1295,19 @@ export async function resolvePinnedRuntimeDependencies(
 					const shrinkwrapped =
 						!inBundle &&
 						installed !== undefined &&
-						(await inPublishedShrinkwrap(installed.directory));
+						(await usesRawRequest(
+							installed.directory,
+							installed.location,
+						));
+					const edgeSpec =
+						inBundle || shrinkwrapped ? range : override.spec;
+					// npm 10.9.0's dep-valid resolves even a raw bundled or shrinkwrapped
+					// request from the override root when an override matches the edge
+					// (from-path.js reads the edge's override, not the spec it checks).
+					const useOverrideBase = override.useOverrideBase;
 					const requirement = parseRuntimeRequirement(
 						name,
-						inBundle || shrinkwrapped ? range : override.spec,
+						edgeSpec,
 					);
 					const compatible = (candidate: {
 						version: string;
@@ -458,11 +1319,18 @@ export async function resolvePinnedRuntimeDependencies(
 							semver.satisfies(
 								candidate.version,
 								requirement.requirement,
+								{ loose: true },
 							)) &&
-						(requirement.name === name ||
+						((!isRegistryAlias(edgeSpec) &&
+							requirement.name === name) ||
 							(candidate.registryName ?? name) ===
 								requirement.name);
-					if (installed && source.directory && !inBundle)
+					if (
+						installed &&
+						source.directory &&
+						!inBundle &&
+						!requirement.local
+					)
 						installed = await findInstalledPackage(
 							childBase,
 							name,
@@ -471,27 +1339,164 @@ export async function resolvePinnedRuntimeDependencies(
 						);
 
 					if (!inBundle && requirement.local) {
-						const selected = await findInstalledPackage(
-							childBase,
-							name,
-							override.spec,
-						);
-						if (
-							!source.directory &&
-							selected &&
-							!(await ownsLockOnlyLocalChild(
-								lock,
-								override.useOverrideBase
-									? overrideDirectory
-									: localDependencyBase(
+						const specBases = useOverrideBase
+							? [overrideDirectory]
+							: source.directory
+								? await installedRequestBases(
+										{ ...source, directory: source.directory },
+										packageName,
+									)
+								: [
+										localDependencyBase(
 											lock,
 											source,
 											packageName,
 										),
+									];
+						const pnpmFileRequest = (ownerSource: string) =>
+							localRequestPath(
 								name,
-								override.spec,
-								selected,
-							))
+								edgeSpec,
+								useOverrideBase
+									? overrideDirectory
+									: ownerSource,
+							)?.path;
+						if (optional) {
+							const candidate =
+								installed ??
+								(await inspectInstalledSource(
+									childBase,
+									name,
+									edgeSpec,
+									provenance,
+									appRoot,
+								).catch(() => undefined));
+							if (!candidate?.version) continue;
+							const installedSource = {
+								...candidate,
+								version: candidate.version,
+							};
+							// pnpm's own record decides for a package it installed; npm's rules
+							// apply where pnpm's metadata does not describe the owner. A Git
+							// request's commit is checked against pnpm's record below.
+							const pnpmBinding = gitRequest(name, edgeSpec)
+								? undefined
+								: await hasPnpmLocalBinding(
+										source.directory,
+										name,
+										installedSource,
+										pnpmFileRequest,
+										remoteRequest(name, edgeSpec),
+										{
+											name: source.registryName ?? packageName,
+											version: source.version,
+										},
+									);
+							// pnpm's record of a registry copy is no local request's copy.
+							const candidateInstall = installedAt(
+								candidate.location,
+							);
+							if (
+								pnpmBinding === undefined &&
+								!gitRequest(name, edgeSpec) &&
+								candidateInstall?.manager === "pnpm" &&
+								(
+									await pnpmLocalBindings(
+										candidateInstall.directories,
+									)
+								).registryInstall(
+									installedSource.directory,
+									installedSource.location,
+									installedSource.manifest,
+								)
+							)
+								continue;
+							// pnpm records the commit of a Git child, or the URL of a remote
+							// tarball child, in a slot it installed, also below an owner it
+							// did not install.
+							const pnpmRecord =
+								pnpmBinding === undefined &&
+								(gitRequest(name, edgeSpec) ||
+									remoteRequest(name, edgeSpec)) &&
+								installedAt(candidate.location)?.manager ===
+									"pnpm"
+									? await localChildEvidence(
+											undefined,
+											name,
+											edgeSpec,
+											installedSource,
+										)
+									: undefined;
+							if (
+								pnpmRecord !== undefined && pnpmRecord !== "none"
+									? pnpmRecord === "contradicts"
+									: pnpmBinding === undefined
+										? !(await someBase(specBases, (specBase) =>
+												matchesOptionalLocalRequest(
+													activeLockEntry(candidate.location)
+														? lock
+														: undefined,
+													specBase,
+													source.directory,
+													name,
+													edgeSpec,
+													installedSource,
+													npmOrigin,
+												),
+											))
+										: !pnpmBinding
+							)
+								continue;
+						}
+						const selected = await findInstalledPackage(
+							childBase,
+							name,
+							edgeSpec,
+						);
+						// pnpm's record of a required local edge decides as for an
+						// optional one.
+						const pnpmBinding =
+							selected?.version &&
+							source.directory &&
+							!gitRequest(name, edgeSpec)
+								? await hasPnpmLocalBinding(
+										source.directory,
+										name,
+										{ ...selected, version: selected.version },
+										pnpmFileRequest,
+										remoteRequest(name, edgeSpec),
+										{
+											name: source.registryName ?? packageName,
+											version: source.version,
+										},
+									)
+								: undefined;
+						if (pnpmBinding === false)
+							throw unresolved(name, packageName, range, peer);
+						// An optional edge already proved or skipped its candidate.
+						if (
+							!optional &&
+							selected &&
+							pnpmBinding === undefined &&
+							(source.directory
+								? await contradictedForEveryBase(
+										specBases,
+										(specBase) =>
+											localChildEvidence(
+												specBase,
+												name,
+												edgeSpec,
+												selected,
+											),
+									)
+								: !(await someBase(specBases, (specBase) =>
+										ownsCurrentLocalChild(
+											specBase,
+											name,
+											edgeSpec,
+											selected,
+										),
+									)))
 						)
 							throw unresolved(name, packageName, range, peer);
 						installed = selected;
@@ -545,15 +1550,12 @@ export async function resolvePinnedRuntimeDependencies(
 							(source.directory && !optional)
 						)
 							throw unresolved(name, packageName, range, peer);
-						locked = lock
-							? findLockedPackage(
-									lock,
-									source.directory ??
-										source.lockLocation ??
-										appDirectory,
-									name,
-								)
-							: undefined;
+						locked = findActiveLockedChild(
+							source.directory ??
+								source.lockLocation ??
+								appDirectory,
+							name,
+						);
 						if (
 							locked &&
 							!compatible({
@@ -742,8 +1744,8 @@ export async function resolvePinnedRuntimeDependencies(
 			result = (async () => {
 				const owner = nodes.get(scope)?.source;
 				const locked =
-					!owner?.directory && owner?.lockLocation && lock
-						? findLockedPackage(lock, owner.lockLocation, name)
+					!owner?.directory && owner?.lockLocation
+						? findActiveLockedChild(owner.lockLocation, name)
 						: undefined;
 				const base = scope
 					? join(
@@ -1199,6 +2201,132 @@ function localRequestPath(
 	return undefined;
 }
 
+/**
+ * Whether a local tarball or folder supplied an installed copy: the copy
+ * holds every file npm packs from it, byte for byte. Name and version alone
+ * cannot tell a fork from the registry package it forks.
+ */
+/**
+ * Whether the evidence rejects every candidate request base: any agreeing
+ * base accepts, and a base without evidence decides only when no other base
+ * has any.
+ */
+async function contradictedForEveryBase(
+	bases: readonly (string | undefined)[],
+	evidence: (
+		base: string | undefined,
+	) => Promise<"agrees" | "contradicts" | "none">,
+): Promise<boolean> {
+	let contradicted = false;
+	for (const base of bases) {
+		const found = await evidence(base);
+		if (found === "agrees") return false;
+		if (found === "contradicts") contradicted = true;
+	}
+	return contradicted;
+}
+
+/**
+ * Whether two local paths name one source: the same spelling, or, while
+ * both exist, the same real path, as through a link to the archive.
+ */
+async function samePath(
+	recorded: string | undefined,
+	requested: string,
+): Promise<boolean> {
+	if (recorded === undefined) return false;
+	if (recorded === requested) return true;
+	const real = await existingRealPath(recorded);
+	return (
+		real !== undefined &&
+		real === (await existingRealPath(requested))
+	);
+}
+
+/** The package name a node_modules folder holds by its path. */
+function slotNameOf(directory: string): string {
+	const parent = basename(dirname(directory));
+	return parent.startsWith("@")
+		? `${parent}/${basename(directory)}`
+		: basename(directory);
+}
+
+/** Whether any candidate request base satisfies the check, in order. */
+async function someBase(
+	bases: readonly (string | undefined)[],
+	check: (base: string | undefined) => Promise<boolean>,
+): Promise<boolean> {
+	for (const base of bases) if (await check(base)) return true;
+	return false;
+}
+
+async function sourceMatches(
+	path: string,
+	type: "file" | "directory",
+	installedDirectory: string,
+	recordedIntegrity?: unknown,
+): Promise<boolean | undefined | "unread" | "changed"> {
+	// Only an absent source is no evidence; an unreadable one is an error.
+	const absent = (cause: unknown) => {
+		if (
+			["ENOENT", "ENOTDIR", "EISDIR"].includes(
+				(cause as NodeJS.ErrnoException).code ?? "",
+			)
+		)
+			return undefined;
+		throw cause;
+	};
+	// One non-blocking handle reads a regular archive; a pipe or device at the
+	// path, even one swapped in after a check, is no archive.
+	const readArchive = async (): Promise<
+		Buffer | false | undefined
+	> => {
+		const handle = await open(
+			path,
+			constants.O_RDONLY | (constants.O_NONBLOCK ?? 0),
+		).catch(absent);
+		if (!handle) return undefined;
+		try {
+			if (!(await handle.stat()).isFile()) return false;
+			return await handle.readFile();
+		} finally {
+			await handle.close();
+		}
+	};
+	const read =
+		type === "directory"
+			? await packLocalDirectory(path).catch(absent)
+			: await readArchive();
+	// Nothing was read, so no digest was checked either.
+	if (read === false) return "unread";
+	const bytes = read;
+	// One read decides both: an archive that no longer has the digest a lock
+	// row recorded was rebuilt, and says nothing about the installed copy.
+	// Only a digest ssri can read checks anything; with another, the bytes
+	// decide as without one.
+	const digest =
+		typeof recordedIntegrity === "string" &&
+		ssri.parse(recordedIntegrity)
+			? recordedIntegrity
+			: undefined;
+	if (
+		bytes !== undefined &&
+		type === "file" &&
+		digest !== undefined &&
+		ssri.checkData(bytes, digest) === false
+	)
+		return undefined;
+	// A source that disappeared before it was read says nothing.
+	if (bytes === undefined) return undefined;
+	if (await installedFromArchive(bytes, installedDirectory))
+		return true;
+	// An archive that still has its recorded digest is what npm installed,
+	// even where the copy changed since; a folder is never checked against one.
+	return type === "file" && digest !== undefined
+		? "changed"
+		: false;
+}
+
 async function existingRealPath(
 	path: string,
 ): Promise<string | undefined> {
@@ -1306,11 +2434,31 @@ async function ownsLockOnlyLocalChild(
 					(await existingRealPath(requested.path)) ===
 						installed.directory
 			: requirement.startsWith("workspace:");
+	// package-lock.json can name a fork that a same-version registry copy
+	// replaced: an existing archive or folder must still hold this copy.
 	if (requested)
 		return (
-			requested.path ===
-			localRequestPath(name, entry.resolved, lock.directory)
-				?.path
+			(await samePath(
+				localRequestPath(name, entry.resolved, lock.directory)
+					?.path,
+				requested.path,
+			)) &&
+			((await existingRealPath(requested.path)) === undefined ||
+				(await (async () => {
+					const matches = await sourceMatches(
+						requested.path,
+						requested.type,
+						installed.directory,
+						entry.integrity,
+					);
+					// A digest-confirmed archive is what npm installed, even where
+					// a postinstall step changed the copy since.
+					return (
+						matches === true ||
+						matches === undefined ||
+						matches === "changed"
+					);
+				})()))
 		);
 	const git = gitRequest(name, requirement);
 	if (git)
@@ -1323,6 +2471,119 @@ async function ownsLockOnlyLocalChild(
 		!/^(file|link|workspace):/.test(requirement) &&
 		entry.resolved === requirement
 	);
+}
+
+/** An optional local request can be absent even if Node finds a hoisted package in its slot. */
+async function matchesOptionalLocalRequest(
+	lock: LocalLock | undefined,
+	specBase: string | undefined,
+	ownerDirectory: string | undefined,
+	name: string,
+	spec: string,
+	installed: InstalledSource,
+	npmOrigin: ReturnType<typeof createNpmOriginReader>,
+): Promise<boolean> {
+	const request = specBase
+		? localRequestPath(name, spec, specBase)
+		: undefined;
+	if (
+		request?.type === "directory" &&
+		(await existingRealPath(request.path)) ===
+			installed.directory
+	)
+		return true;
+	// npm's hidden lockfile records what it installed in this slot, including
+	// hoisted workspace tarballs and --install-links copies. A different
+	// recorded origin means the copy is stale or belongs to another request.
+	const origin =
+		request &&
+		(await npmOrigin(installed.location, installed.manifest));
+	if (origin)
+		return (
+			origin.resolved.startsWith("file:") &&
+			(await samePath(
+				localRequestPath(name, origin.resolved, origin.directory)
+					?.path,
+				request.path,
+			))
+		);
+	// npm also records the resolved commit of a hoisted Git dependency there.
+	const git = request ? undefined : gitRequest(name, spec);
+	const recordedGit =
+		git &&
+		(await npmOrigin(installed.location, installed.manifest));
+	if (git && recordedGit)
+		return satisfiesGitRequest(
+			git,
+			recordedGit.resolved,
+			installed.version,
+		);
+	// npm compares a remote tarball request with the URL it recorded,
+	// preferring its hidden lockfile over an older package-lock.json row.
+	const remote = request ? undefined : remoteRequest(name, spec);
+	if (remote) {
+		// An older row counts only while it describes this copy.
+		const row = lock
+			? lock.packages?.[lockKey(lock, installed.location)]
+			: undefined;
+		const recorded =
+			(await npmOrigin(installed.location, installed.manifest))
+				?.resolved ??
+			(row?.resolved &&
+			row.version === installed.version &&
+			(row.name ?? slotNameOf(installed.location)) ===
+				installed.manifest.name
+				? row.resolved
+				: undefined);
+		// npm checks a remote tarball request against a recorded URL only.
+		return recorded === remote;
+	}
+	// package-lock.json can predate a --no-package-lock run; the fresh hidden
+	// lockfile above records the current install. An older row that does not
+	// establish this copy leaves a local request to its contents below.
+	if (lock) {
+		const owned = await ownsLockOnlyLocalChild(
+			lock,
+			specBase,
+			name,
+			spec,
+			installed,
+		);
+		if (owned || request === undefined) return owned;
+	}
+	// A nested installation belongs to the package declaring the edge. Without
+	// a lock or matching local path, an ancestor's slot is not ownership
+	// evidence, but npm can hoist the requested archive there.
+	const nested =
+		ownerDirectory !== undefined &&
+		installed.location ===
+			join(ownerDirectory, "node_modules", name);
+	if (!nested && request === undefined) return false;
+	// Without install records, the requested tarball or folder (npm's
+	// --install-links copy) must hold exactly this copy's packed files.
+	return (
+		request === undefined ||
+		(await sourceMatches(
+			request.path,
+			request.type,
+			installed.directory,
+		)) === true
+	);
+}
+
+/** The URL of a remote tarball request, as npm-package-arg reads it. */
+function remoteRequest(
+	name: string,
+	spec: string,
+): string | undefined {
+	try {
+		const request = npa.resolve(name, spec);
+		return request.type === "remote"
+			? (request.fetchSpec ?? undefined)
+			: undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 function gitRequest(
@@ -1343,10 +2604,14 @@ type HostedRepository = {
 };
 
 /** npm's dep-valid Git check: one repository, the requested commit if exact, and its semver range. */
+/** npm-package-arg's ::path: subdirectory, which its types leave out. */
+type GitSubdirectory = { gitSubdir?: string };
+
 function satisfiesGitRequest(
 	request: npa.Result,
 	resolved: string,
 	version: string,
+	installedByPnpm = false,
 ): boolean {
 	let locked: npa.Result;
 	try {
@@ -1354,20 +2619,33 @@ function satisfiesGitRequest(
 	} catch {
 		return false;
 	}
-	const options = {
-		noCommittish: !/^[a-fA-F0-9]{40}$/.test(
-			request.gitCommittish ?? "",
-		),
-	};
+	// A remote tarball at the repository's URL is no Git record.
+	if (locked.type !== "git") return false;
+	const commit = request.gitCommittish ?? "";
+	const options = { noCommittish: true };
 	const lockedHost = locked.hosted as
 		HostedRepository | undefined;
 	const requestedHost = request.hosted as
 		HostedRepository | undefined;
-	const sameRepository = lockedHost
-		? requestedHost?.ssh(options) === lockedHost.ssh(options)
-		: locked.fetchSpec === request.fetchSpec;
+	// npm-package-arg keeps a non-hosted URL's commit out of fetchSpec. A full
+	// object ID names one commit in either hex case.
+	const sameRepository =
+		(lockedHost
+			? requestedHost?.ssh(options) === lockedHost.ssh(options)
+			: locked.fetchSpec === request.fetchSpec) &&
+		(!/^[a-fA-F0-9]{40}$/.test(commit) ||
+			(locked.gitCommittish ?? "").toLowerCase() ===
+				commit.toLowerCase());
+	// npm's dep-valid checks an installed Git binding's manifest version
+	// against a #semver: range, whatever tag a fresh fetch would choose.
+	// pnpm installs the requested subdirectory; npm's dep-valid ignores it.
+	const subdirectory = (value: string | undefined) =>
+		(value ?? "").replace(/^\/+/, "");
 	return (
 		sameRepository &&
+		(!installedByPnpm ||
+			subdirectory((request as GitSubdirectory).gitSubdir) ===
+				subdirectory((locked as GitSubdirectory).gitSubdir)) &&
 		(!request.gitRange ||
 			semver.satisfies(version, request.gitRange, {
 				loose: true,
@@ -1384,11 +2662,15 @@ function findLockedPackage(
 	lock: LocalLock,
 	directory: string,
 	name: string,
+	active: (location: string) => boolean = () => true,
+	binds: (location: string) => boolean = () => false,
 ): LockedSelection | undefined {
 	for (const modules of createRequire(
 		join(directory, "package.json"),
 	).resolve.paths(`${name}/package.json`) ?? []) {
 		const location = join(modules, name);
+		if (binds(location)) return undefined;
+		if (!active(location)) continue;
 		const metadata = lock.packages?.[lockKey(lock, location)];
 		if (metadata?.version)
 			return {
