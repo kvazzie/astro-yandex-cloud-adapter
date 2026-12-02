@@ -3508,6 +3508,65 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
+	it("rejects pnpm's file: archive copy for an installed npm owner's required remote tarball child", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-npm-owner-pnpm-file-remote-"),
+			),
+		);
+		try {
+			const app = join(root, "app");
+			await writeManifests(root, {
+				app: {
+					name: "app",
+					version: "1.0.0",
+					dependencies: { carrier: "1.0.0" },
+				},
+				"app/node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					dependencies: {
+						leaf: "https://mirror.example.test/leaf.tgz",
+					},
+				},
+				"node_modules/leaf": { name: "leaf", version: "1.0.0" },
+			});
+			// pnpm hoisted a local archive at the root, not the requested tarball.
+			await mkdir(join(root, "node_modules/.pnpm"));
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: {
+						"leaf@file:leaf.tgz": ["node_modules/leaf"],
+					},
+				}),
+			);
+			await writeFile(
+				join(root, "node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					lockfileVersion: "9.0",
+					packages: {
+						"leaf@file:leaf.tgz": {
+							resolution: { tarball: "file:leaf.tgz" },
+							version: "1.0.0",
+						},
+					},
+					snapshots: { "leaf@file:leaf.tgz": {} },
+				}),
+			);
+			await expect(
+				resolveWithLocalSources(
+					pathToFileURL(`${app}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				),
+			).rejects.toThrow(/"leaf"/);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("does not take a remote tarball at the repository URL as an optional Git child's record", async () => {
 		const root = await realpath(
 			await mkdtemp(

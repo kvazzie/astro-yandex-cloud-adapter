@@ -808,22 +808,32 @@ export async function resolvePinnedRuntimeDependencies(
 		)
 			return "contradicts";
 		if (remote) {
-			const recorded =
+			const bindings =
 				pnpm?.manager === "pnpm"
-					? (
-							await pnpmLocalBindings(pnpm.directories)
-						).remoteOrigin(
-							installed.directory,
+					? await pnpmLocalBindings(pnpm.directories)
+					: undefined;
+			const recorded = bindings
+				? bindings.remoteOrigin(
+						installed.directory,
+						installed.location,
+						installed.manifest,
+					)
+				: ((
+						await npmOrigin(
 							installed.location,
 							installed.manifest,
 						)
-					: ((
-							await npmOrigin(
-								installed.location,
-								installed.manifest,
-							)
-						)?.resolved ?? lockedOrigin(installed));
-			if (recorded === undefined) return "none";
+					)?.resolved ?? lockedOrigin(installed));
+			// pnpm's current record of another kind, such as a file: archive, is
+			// no remote request's copy; only a slot without a record leaves the
+			// other checks to decide.
+			if (recorded === undefined)
+				return bindings?.keyOf(
+					installed.directory,
+					installed.location,
+				) === undefined
+					? "none"
+					: "contradicts";
 			return recorded === remote ? "agrees" : "contradicts";
 		}
 		if (!request) return "none";
