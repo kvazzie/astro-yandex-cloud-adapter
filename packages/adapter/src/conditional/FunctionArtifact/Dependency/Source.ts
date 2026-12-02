@@ -965,6 +965,9 @@ export async function readPnpmLocalBindings(modules: string) {
 		const ownerKey = locator(owner, owner);
 		// Without the owner's lockfile key, pnpm's metadata says nothing here.
 		if (!ownerKey) return undefined;
+		// A missing or truncated lockfile can leave the owner's key without a
+		// snapshot: pnpm's record then says nothing about the edge.
+		if (!snapshots[ownerKey]) return undefined;
 		const childKey = locator(child.directory, child.location);
 		const reference =
 			snapshots[ownerKey]?.optionalDependencies?.[slot] ??
@@ -1455,8 +1458,15 @@ export async function inspectInstalledSource(
 		? dirname(parent)
 		: parent;
 	// Registry-managed virtual stores still end in node_modules/name (or @scope/name).
+	// npm installs a remote tarball request from its URL, whose recorded
+	// origin reads like a registry mirror's; it needs includeLocal as on any
+	// other edge.
+	const remote =
+		typeof effectiveRequirement === "string" &&
+		/^https?:\/\//i.test(effectiveRequirement);
 	const local =
 		basename(container) !== "node_modules" ||
+		remote ||
 		// A local declaration does not make a recorded registry copy local.
 		(binding?.registry !== true &&
 			typeof effectiveRequirement === "string" &&

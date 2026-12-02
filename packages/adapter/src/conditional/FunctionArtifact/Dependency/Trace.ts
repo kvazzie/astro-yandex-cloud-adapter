@@ -267,6 +267,10 @@ export async function traceRuntimeDependencies(
       const selection = specifier.startsWith("#")
         ? await importsTarget(specifier, parent, cjsResolve)
         : undefined;
+      // Node fails a "#" specifier that no imports-map key in its scope
+      // matches; nft's legacy folder rule must not reach a file instead.
+      if (specifier.startsWith("#") && !selection)
+        throw new ImportNotDefined(`Package import ${specifier} is not defined`);
       if (selection)
         scopes.push({ parent, manifest: join(selection.scope, "package.json") });
       const mapped = barePackageName(selection?.target ?? "");
@@ -304,6 +308,19 @@ export async function traceRuntimeDependencies(
                 lookup,
               parent,
             };
+      // Node loads a "./" target as the exact file it names, with no
+      // extension or index lookup.
+      if (
+        selection &&
+        !mapped &&
+        selection.target.startsWith("./") &&
+        !planned.has(scoped.request) &&
+        !(await stat(scoped.request).then(
+          (info) => info.isFile(),
+          () => false,
+        ))
+      )
+        throw new Error(`Cannot find module ${scoped.request}`);
       try {
         resolved = await resolve(scoped.request, scoped.parent, job, cjsResolve);
       } catch (cause) {

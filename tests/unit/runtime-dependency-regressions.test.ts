@@ -5434,6 +5434,65 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
+	it.each([
+		["a missing lockfile", undefined, undefined],
+		[
+			"a snapshot without the edge",
+			{ "carrier@1.0.0": {} },
+			false,
+		],
+	] as const)(
+		"tells %s apart in pnpm's owner record",
+		async (_case, snapshots, expected) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-pnpm-missing-snapshot-"),
+				),
+			);
+			try {
+				await mkdir(join(root, "node_modules/.pnpm"), {
+					recursive: true,
+				});
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						nodeLinker: "hoisted",
+						hoistedLocations: {
+							"carrier@1.0.0": ["node_modules/carrier"],
+							"leaf@1.0.0": ["node_modules/leaf"],
+						},
+					}),
+				);
+				if (snapshots)
+					await writeFile(
+						join(root, "node_modules/.pnpm/lock.yaml"),
+						JSON.stringify({
+							lockfileVersion: "9.0",
+							snapshots,
+						}),
+					);
+				const bindings = await readPnpmLocalBindings(
+					join(root, "node_modules"),
+				);
+				const leaf = join(root, "node_modules/leaf");
+				expect(
+					bindings(
+						join(root, "node_modules/carrier"),
+						"leaf",
+						{
+							directory: leaf,
+							location: leaf,
+							manifest: { name: "leaf", version: "1.0.0" },
+						} as Parameters<typeof bindings>[2],
+						() => undefined,
+					),
+				).toBe(expected);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("ignores a non-string pnpm snapshot reference", async () => {
 		const root = await realpath(
 			await mkdtemp(
@@ -7761,6 +7820,62 @@ describe("runtime dependency regressions", () => {
 						optional: true,
 					});
 				else expect(nested).toBeUndefined();
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each([false, true])(
+		"requires includeLocal for a direct remote tarball as for a transitive one (includeLocal: %s)",
+		async (includeLocal) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-direct-remote-tarball-"),
+				),
+			);
+			try {
+				const url = "https://mirror.example.test/leaf.tgz";
+				await writeManifests(root, {
+					"": { name: "app", dependencies: { leaf: url } },
+					"node_modules/leaf": {
+						name: "leaf",
+						version: "1.0.0",
+					},
+				});
+				const before = new Date(Date.now() - 60_000);
+				for (const folder of [
+					"node_modules",
+					"node_modules/leaf",
+				])
+					await utimes(join(root, folder), before, before);
+				// npm records the requested URL, which reads like a registry mirror's.
+				await writeFile(
+					join(root, "node_modules/.package-lock.json"),
+					JSON.stringify({
+						lockfileVersion: 3,
+						packages: {
+							"node_modules/leaf": {
+								version: "1.0.0",
+								resolved: url,
+							},
+						},
+					}),
+				);
+				const planning = resolvePinnedRuntimeDependencies(
+					pathToFileURL(`${root}/`),
+					new Set(["leaf"]),
+					registryStub(),
+					includeLocal,
+				);
+				if (includeLocal)
+					expect(
+						(await planning).find(({ name }) => name === "leaf"),
+					).toMatchObject({
+						localDirectory: join(root, "node_modules/leaf"),
+					});
+				else
+					await expect(planning).rejects.toThrow(/includeLocal/);
 			} finally {
 				await rm(root, { recursive: true, force: true });
 			}
@@ -10391,6 +10506,56 @@ describe("runtime dependency regressions", () => {
 				expect(trace.files).toContain(
 					join(root, "node_modules/b/config prod.mjs"),
 				);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each([
+		// Node 22.12 loads a "./" target as the exact file: no feature.js.
+		[
+			"an extensionless target",
+			{ "#feature": "./feature" },
+			"#feature",
+			"feature.js",
+		],
+		// Node 22.12 dropped folder mappings: #lib/ matches nothing.
+		[
+			"a legacy folder key",
+			{ "#lib/": "./lib/" },
+			"#lib/feature.cjs",
+			"lib/feature.cjs",
+		],
+	])(
+		"does not trace what Node cannot load through %s",
+		async (_case, imports, request, file) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-imports-exact-")),
+			);
+			try {
+				const a = join(root, "node_modules/a");
+				await writeManifests(root, {
+					"node_modules/a": {
+						name: "a",
+						version: "1.0.0",
+						main: "entry.cjs",
+						imports,
+					},
+				});
+				await mkdir(join(a, "lib"));
+				await writeFile(
+					join(a, "entry.cjs"),
+					`try { require(${JSON.stringify(request)}); } catch {}`,
+				);
+				await writeFile(join(a, file), "module.exports = 1;");
+				const output = join(root, "server");
+				await mkdir(output);
+				const trace = await traceRuntimeDependencies(
+					[{ path: "index.cjs", contents: "require('a');" }],
+					pathToFileURL(`${output}/`),
+				);
+				expect(trace.files).not.toContain(join(a, file));
 			} finally {
 				await rm(root, { recursive: true, force: true });
 			}

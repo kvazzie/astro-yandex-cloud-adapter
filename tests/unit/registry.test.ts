@@ -546,6 +546,46 @@ describe("install registry metadata", () => {
 		expect(tagReads).toBe(1);
 	});
 
+	it("ignores a configured tag without a manifest when every tag read fails", async () => {
+		// latest names 2.0.0, which has no manifest among the candidates.
+		const tags = { latest: "2.0.0" };
+		const rows = ["1.0.0", "1.1.0"].map((version) => ({
+			version,
+			"dist-tags": tags,
+		}));
+		let stableReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				if (args.includes("child@*") || tagRead(args))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				if (args.includes("child@>=0.0.0")) stableReads++;
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						args.includes("child@>=0.0.0")
+							? rows
+							: {
+									...rows[1],
+									dist: {
+										tarball:
+											"https://registry.example.test/child-1.1.0.tgz",
+									},
+								},
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({ version: "1.1.0" });
+		// One consistent snapshot needs no retry.
+		expect(stableReads).toBe(1);
+	});
+
 	it("takes the configured tag from the stable rows when both tag reads fail", async () => {
 		const tags = { latest: "1.0.0" };
 		command.mockImplementation(

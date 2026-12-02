@@ -496,15 +496,22 @@ async function selectOnce(
 			];
 		let rows = await read(">=0.0.0");
 		const head = target(rows);
-		if (head !== undefined && semver.prerelease(head))
+		if (head !== undefined && semver.prerelease(head)) {
 			rows = await read(`>=0.0.0-0 || ${head}`);
+			// A tag that moved between the two reads makes them run again.
+			if (target(rows) !== head) throw changed();
+		}
 		const tagged = target(rows);
-		if (
-			tagged !== undefined &&
-			!rows.some(({ version }) => version === tagged)
-		)
-			throw changed();
-		return npmSelection(packageName, requirement, rows, tagged);
+		// npm-pick-manifest ignores a default tag whose version has no
+		// manifest and picks from the other candidates.
+		return npmSelection(
+			packageName,
+			requirement,
+			rows,
+			rows.some(({ version }) => version === tagged)
+				? tagged
+				: undefined,
+		);
 	};
 	if (requirement !== "*") {
 		// An explicit tag names its version; npm's configured tag plays no part.
@@ -619,11 +626,16 @@ async function selectOnce(
 			return false;
 		},
 	);
+	const snapshotTag = stable.find(
+		(entry) => entry["dist-tags"],
+	)?.["dist-tags"]?.[name!];
+	// Without a confirming read, a tag target with no manifest is no
+	// preference, as for npm-pick-manifest.
 	const tagged = confirmed
 		? inSnapshot(configured, stable)
-		: stable.find((entry) => entry["dist-tags"])?.[
-				"dist-tags"
-			]?.[name!];
+		: stable.some(({ version }) => version === snapshotTag)
+			? snapshotTag
+			: undefined;
 	if (
 		tagged !== undefined &&
 		!stable.some(({ version }) => version === tagged)
