@@ -108,7 +108,10 @@ export async function traceRuntimeDependencies(
     specifier: string,
     parent: string,
     cjs: boolean,
-  ): Promise<{ target: string; scope: string; selfName?: string } | undefined> => {
+  ): Promise<
+    | { target: string; candidates: string[]; scope: string; selfName?: string }
+    | undefined
+  > => {
     for (let directory = dirname(parent); ; directory = dirname(directory)) {
       if (basename(directory) === "node_modules") return undefined;
       const path = join(directory, "package.json");
@@ -123,6 +126,7 @@ export async function traceRuntimeDependencies(
           const { imports, name, exports } = JSON.parse(
             text.replace(/^\uFEFF/, ""),
           ) as { imports?: unknown; name?: unknown; exports?: unknown };
+          const candidates: string[] = [];
           const target = selectImport(
             imports,
             specifier,
@@ -133,6 +137,8 @@ export async function traceRuntimeDependencies(
               cjs ? "require" : "import",
               "default",
             ]),
+            false,
+            candidates,
           );
           // The declaring package reaches its own name through its exports.
           const selfName =
@@ -146,7 +152,12 @@ export async function traceRuntimeDependencies(
             );
           return target === undefined
             ? undefined
-            : { target, scope: directory, selfName };
+            : {
+                target,
+                candidates: candidates.length > 0 ? candidates : [target],
+                scope: directory,
+                selfName,
+              };
         } catch (cause) {
           // Node fails the whole import on an invalid imports map.
           if (
@@ -169,14 +180,21 @@ export async function traceRuntimeDependencies(
     request: string,
     from: string,
     cjs: boolean,
-  ): Promise<{ path: string; manifest: string } | undefined> => {
+  ): Promise<
+    { path: string; manifest: string } | { blocked: true } | undefined
+  > => {
     const packageName = barePackageName(request);
     if (packageName === undefined) return undefined;
-    // The file a package folder's exports select for this request, if any.
+    // The file a package folder's exports select for this request. Exports
+    // are authoritative: a subpath they block or do not map fails in Node,
+    // so no legacy lookup may find a file instead.
     const selectIn = async (
       root: string,
       exports: unknown,
-    ): Promise<{ path: string; manifest: string } | undefined> => {
+    ): Promise<
+      { path: string; manifest: string } | { blocked: true } | undefined
+    > => {
+      if (exports === undefined || exports === null) return undefined;
       // Exports sugar names the package root alone.
       const map =
         typeof exports === "string" ||
@@ -198,7 +216,7 @@ export async function traceRuntimeDependencies(
         ]),
         true,
       );
-      if (typeof target !== "string") return undefined;
+      if (typeof target !== "string") return { blocked: true };
       const path = fileURLToPath(new URL(target, pathToFileURL(`${root}/`)));
       // Node reads the manifest that supplies the export when the artifact
       // runs, as it reads an imports map's.
@@ -208,7 +226,7 @@ export async function traceRuntimeDependencies(
           () => false,
         ))
         ? { path, manifest: join(root, "package.json") }
-        : undefined;
+        : { blocked: true };
     };
     const parse = (text: string) =>
       JSON.parse(text.replace(/^\uFEFF/, "")) as {
@@ -238,6 +256,53 @@ export async function traceRuntimeDependencies(
       }
     } catch {
       return undefined;
+    }
+  };
+  // Whether the nearest package a bare request names selects, through its
+  // exports, a target Node rejects as invalid for exports.
+  const invalidExportTarget = async (
+    request: string,
+    from: string,
+    cjs: boolean,
+  ): Promise<boolean> => {
+    const packageName = barePackageName(request);
+    if (packageName === undefined) return false;
+    for (let directory = dirname(from); ; directory = dirname(directory)) {
+      if (basename(directory) !== "node_modules") {
+        const text = await manifestText(
+          join(directory, "node_modules", packageName, "package.json"),
+        );
+        if (text !== undefined) {
+          try {
+            const { exports } = JSON.parse(text.replace(/^\uFEFF/, "")) as {
+              exports?: unknown;
+            };
+            if (exports === undefined || exports === null) return false;
+            const map =
+              typeof exports === "string" ||
+              Array.isArray(exports) ||
+              (typeof exports === "object" &&
+                !Object.keys(exports).some((key) => key.startsWith(".")))
+                ? { ".": exports }
+                : exports;
+            const target = selectImport(
+              map,
+              `.${request.slice(packageName.length)}`,
+              new Set([
+                "node",
+                "node-addons",
+                "module-sync",
+                cjs ? "require" : "import",
+                "default",
+              ]),
+            );
+            return typeof target === "string" && !target.startsWith("./");
+          } catch {
+            return false;
+          }
+        }
+      }
+      if (dirname(directory) === directory) return false;
     }
   };
   // A manifest as the artifact will hold it: planned text, bytes or a copy.
@@ -409,9 +474,23 @@ export async function traceRuntimeDependencies(
       const record = name !== undefined && inServer(parent);
       // An imports map can name a fixed external package that nft cannot
       // resolve, such as a wildcard target; Node still loads that package.
-      const selection = specifier.startsWith("#")
+      let selection = specifier.startsWith("#")
         ? await importsTarget(specifier, parent, cjsResolve)
         : undefined;
+      // Node tries each array entry in turn and moves past a package whose
+      // exports select an invalid target (ERR_INVALID_PACKAGE_TARGET).
+      if (selection && selection.candidates.length > 1)
+        for (const candidate of selection.candidates)
+          if (
+            !(await invalidExportTarget(
+              candidate,
+              join(selection.scope, "package.json"),
+              cjsResolve,
+            ))
+          ) {
+            selection = { ...selection, target: candidate };
+            break;
+          }
       // Node fails a "#" specifier that no imports-map key in its scope
       // matches; nft's legacy folder rule must not reach a file instead.
       if (specifier.startsWith("#") && !selection)
@@ -447,9 +526,11 @@ export async function traceRuntimeDependencies(
             }
           : {
               request:
+                // An ES module stops at the nearest package folder, with or
+                // without a manifest, as an imports-map target does.
                 (!cjsResolve &&
                   name !== undefined &&
-                  (await urlSubpath(specifier, parent))) ||
+                  (await urlSubpath(specifier, parent, true))) ||
                 lookup,
               parent,
             };
@@ -487,8 +568,11 @@ export async function traceRuntimeDependencies(
         scoped.parent,
         cjsResolve,
       );
-      if (selected) scopes.push({ parent, manifest: selected.manifest });
+      if (selected && "path" in selected)
+        scopes.push({ parent, manifest: selected.manifest });
       try {
+        if (selected && "blocked" in selected)
+          throw new Error(`Package subpath ${scoped.request} is not exported`);
         resolved =
           selected?.path ??
           (await resolve(scoped.request, scoped.parent, job, cjsResolve));
@@ -690,6 +774,8 @@ function selectImport(
   conditions: ReadonlySet<string>,
   // Exports targets must be relative; Node skips any other in an array.
   exportsTargets = false,
+  // Every array entry's target in order, for a caller that must try each.
+  candidates?: string[],
 ): string | null | undefined {
   if (!imports || typeof imports !== "object" || Array.isArray(imports))
     return undefined;
@@ -747,11 +833,18 @@ function selectImport(
     // target after a null one; entries that match nothing fall through.
     if (Array.isArray(value)) {
       let blocked = value.length === 0;
+      let first: string | undefined;
       for (const entry of value) {
         const selected = pick(entry);
-        if (typeof selected === "string") return selected;
+        if (typeof selected === "string") {
+          if (!candidates) return selected;
+          candidates.push(selected);
+          first ??= selected;
+          continue;
+        }
         if (selected === null) blocked = true;
       }
+      if (first !== undefined) return first;
       return blocked ? null : undefined;
     }
     // Node rejects any other primitive target the same way.

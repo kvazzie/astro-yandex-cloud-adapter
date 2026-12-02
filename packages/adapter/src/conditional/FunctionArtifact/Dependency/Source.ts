@@ -738,14 +738,26 @@ export async function readPnpmLocalBindings(modules: string) {
 	};
 	// pnpm 10.34.9 keeps the project's current lockfile in node_modules/.pnpm
 	// beside any other virtual store; older versions kept it in the store.
-	const storeLock = await readLock(
-		join(virtualStore, "lock.yaml"),
-	);
+	// When both exist, the one pnpm wrote last describes the current install;
+	// the other is left from a different version's layout.
+	const storePath = join(virtualStore, "lock.yaml");
+	const projectPath = join(modules, ".pnpm", "lock.yaml");
+	const storeLock = await readLock(storePath);
+	const projectLock =
+		projectPath === storePath
+			? undefined
+			: await readLock(projectPath);
+	const written = (path: string) =>
+		stat(path).then(
+			({ mtimeMs }) => mtimeMs,
+			() => -Infinity,
+		);
 	let lock =
-		storeLock === undefined &&
-		virtualStore !== join(modules, ".pnpm")
-			? await readLock(join(modules, ".pnpm", "lock.yaml"))
-			: storeLock;
+		storeLock !== undefined &&
+		projectLock !== undefined &&
+		(await written(projectPath)) < (await written(storePath))
+			? storeLock
+			: (projectLock ?? storeLock);
 	lock ??= null;
 	// The global virtual store, <storeDir>/links, names each store folder by
 	// a graph hash and keeps no lockfile. The hoisted linker never uses it.
@@ -938,19 +950,23 @@ export async function readPnpmLocalBindings(modules: string) {
 				? `::path:${resolution.path}`
 				: "";
 		if (
+			// A readable lockfile can hold values pnpm never writes here.
 			resolution?.type === "git" &&
-			resolution.repo &&
-			resolution.commit
+			typeof resolution.repo === "string" &&
+			resolution.repo !== "" &&
+			typeof resolution.commit === "string" &&
+			resolution.commit !== ""
 		)
 			// npm reads git:// as written and other transports with git+.
 			return resolution.repo.startsWith("git://")
 				? `${resolution.repo}#${resolution.commit}${subdirectory}`
 				: `git+${resolution.repo.replace(/^git\+/, "")}#${resolution.commit}${subdirectory}`;
-		const hosted = resolution?.tarball
-			? /^https:\/\/codeload\.github\.com\/([^/]+)\/([^/]+)\/tar\.gz\/([0-9a-f]{40})$/i.exec(
-					resolution.tarball,
-				)
-			: null;
+		const hosted =
+			typeof resolution?.tarball === "string"
+				? /^https:\/\/codeload\.github\.com\/([^/]+)\/([^/]+)\/tar\.gz\/([0-9a-f]{40})$/i.exec(
+						resolution.tarball,
+					)
+				: null;
 		// GitHub serves a Gist's tarball under codeload.github.com/gist.
 		return hosted
 			? hosted[1]!.toLowerCase() === "gist"
@@ -980,7 +996,12 @@ export async function readPnpmLocalBindings(modules: string) {
 				manifest.name !== name.slice(0, at))
 		)
 			return undefined;
-		const tarball = lock?.packages?.[name]?.resolution?.tarball;
+		const recordedTarball =
+			lock?.packages?.[name]?.resolution?.tarball;
+		const tarball =
+			typeof recordedTarball === "string"
+				? recordedTarball
+				: undefined;
 		// A GitHub codeload tarball of a commit is pnpm's record of a Git
 		// dependency; another codeload URL, such as a tag's, is a plain tarball.
 		if (

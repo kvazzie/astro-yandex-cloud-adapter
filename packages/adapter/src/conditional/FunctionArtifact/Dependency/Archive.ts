@@ -70,19 +70,29 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 		).trim();
 		// node-tar also reads a base-256 size, flagged by the first byte's high bit.
 		const rawSize = header.subarray(124, 136);
+		// node-tar reads a directory, including an old-style file entry whose
+		// path ends in "/", as having no body, whatever its size field says.
+		const rawType = header[156];
+		const directory =
+			rawType === 53 ||
+			((rawType === 48 || rawType === 0) &&
+				(
+					nextPath ?? readString(header.subarray(0, 100))
+				).endsWith("/"));
 		// node-tar applies a global PAX size after the entry's own, so it wins.
-		const size =
-			globalSize ??
-			nextSize ??
-			(rawSize[0]! & 0x80
-				? rawSize[0] === 0x80
-					? rawSize
-							.subarray(1)
-							.reduce((value, byte) => value * 256 + byte, 0)
-					: NaN
-				: /^[0-7]+$/.test(sizeField)
-					? Number.parseInt(sizeField, 8)
-					: NaN);
+		const size = directory
+			? 0
+			: (globalSize ??
+				nextSize ??
+				(rawSize[0]! & 0x80
+					? rawSize[0] === 0x80
+						? rawSize
+								.subarray(1)
+								.reduce((value, byte) => value * 256 + byte, 0)
+						: NaN
+					: /^[0-7]+$/.test(sizeField)
+						? Number.parseInt(sizeField, 8)
+						: NaN));
 		nextSize = undefined;
 		const start = offset + 512;
 		if (!Number.isSafeInteger(size) || start + size > tar.length)
