@@ -18,12 +18,28 @@ import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 
 const command = vi.hoisted(() => vi.fn());
-vi.mock("node:child_process", () => {
+vi.mock("node:child_process", async () => {
+	const { tmpdir } = await import("node:os");
+	const { pathToFileURL } = await import("node:url");
 	const execFile = () => {};
+	// npm config read outside the project, as for user and global settings
+	// where a workspace setting makes npm reject it in the project, finds no
+	// cutoff here.
+	const outside = pathToFileURL(`${tmpdir()}/`).href;
 	Object.defineProperty(
 		execFile,
 		Symbol.for("nodejs.util.promisify.custom"),
-		{ value: command },
+		{
+			value: (
+				file: string,
+				args: string[],
+				options?: { cwd?: unknown },
+			) =>
+				args.includes("config") &&
+				String(options?.cwd) === outside
+					? Promise.resolve({ stdout: "null\n", stderr: "" })
+					: (command(file, args, options) as Promise<unknown>),
+		},
 	);
 	return { execFile };
 });
@@ -1791,6 +1807,14 @@ describe("install registry metadata", () => {
 		async ({ answer, version }) => {
 			command.mockImplementation(
 				(_file: string, args: string[]) => {
+					// npm config names next, which no row's dist-tags hold, so npm
+					// view name reports E404; otherwise npm config is unreadable.
+					if (args[0] === "config")
+						return answer === "E404"
+							? Promise.resolve({ stdout: "next\n", stderr: "" })
+							: Promise.reject(
+									new Error("Command failed: npm config"),
+								);
 					if (args.includes("child@*"))
 						return Promise.reject(
 							new Error("Command failed: npm view"),
@@ -1883,6 +1907,10 @@ describe("install registry metadata", () => {
 	// npm view applies no before cutoff; npm install's npm-pick-manifest
 	// takes only versions published by then, the configured tag's included.
 	describe("npm's before cutoff", () => {
+		// npm config prints a configured date as Date#toString does.
+		const cutoff = new Date(
+			"2020-06-01T00:00:00.000Z",
+		).toString();
 		const tags = { latest: "1.1.0", beta: "1.1.0" };
 		const time = {
 			"1.0.0": "2020-01-01T00:00:00.000Z",
@@ -1926,14 +1954,13 @@ describe("install registry metadata", () => {
 			);
 
 		it.each([
-			// npm config prints the date in the host's local form.
-			["Mon Jun 01 2020 03:00:00 GMT+0300", "^1.0.0", "1.0.0"],
+			[cutoff, "^1.0.0", "1.0.0"],
 			["null", "^1.0.0", "1.1.0"],
-			["Mon Jun 01 2020 03:00:00 GMT+0300", "*", "1.0.0"],
+			[cutoff, "*", "1.0.0"],
 			["null", "*", "1.1.0"],
 			// A tag published after the cutoff gives way to the highest
 			// earlier version below it.
-			["Mon Jun 01 2020 03:00:00 GMT+0300", "beta", "1.0.0"],
+			[cutoff, "beta", "1.0.0"],
 			["null", "beta", "1.1.0"],
 		])(
 			"with before=%s selects child@%s as %s",
@@ -1942,6 +1969,261 @@ describe("install registry metadata", () => {
 				await expect(
 					npmRegistry.resolve("child", range),
 				).resolves.toMatchObject({ version });
+			},
+		);
+	});
+
+	describe("npm's before cutoff in other layouts", () => {
+		const cutoff = new Date("2020-06-01T00:00:00.000Z");
+		const time = {
+			"1.0.0-beta.1": "2020-01-01T00:00:00.000Z",
+			"1.0.0": "2020-01-01T00:00:00.000Z",
+			"1.1.0": "2021-01-01T00:00:00.000Z",
+			"1.2.0": "2021-02-01T00:00:00.000Z",
+		};
+		const viewed = (specifier: string) =>
+			specifier.slice("child@".length);
+		const reply = (value: unknown) =>
+			Promise.resolve({
+				stdout: JSON.stringify(value),
+				stderr: "",
+			});
+
+		it("selects a prerelease tag target when the package has no stable release", async () => {
+			const tags = { latest: "1.0.0-beta.1" };
+			const row = {
+				version: "1.0.0-beta.1",
+				"dist-tags": tags,
+				time,
+			};
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args[0] === "config")
+						return Promise.resolve({
+							stdout: `${args[2] === "before" ? cutoff.toString() : "latest"}\n`,
+							stderr: "",
+						});
+					const version = viewed(args[args.indexOf("--") + 1]!);
+					// npm view lists no stable version for >=0.0.0 (E404).
+					if (version === ">=0.0.0")
+						return Promise.reject(new Error("E404"));
+					return reply(
+						version === "*" || version.includes("||")
+							? row
+							: row,
+					);
+				},
+			);
+			await expect(
+				npmRegistry.resolve("child", "*"),
+			).resolves.toMatchObject({
+				version: "1.0.0-beta.1",
+			});
+		});
+
+		it("reads publication times once, not with every candidate row", async () => {
+			const tags = { latest: "1.1.0" };
+			const rows = ["1.0.0", "1.1.0"].map((version) => ({
+				version,
+				"dist-tags": tags,
+			}));
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args[0] === "config")
+						return Promise.resolve({
+							stdout: `${args[2] === "before" ? cutoff.toString() : "latest"}\n`,
+							stderr: "",
+						});
+					const version = viewed(args[args.indexOf("--") + 1]!);
+					const exact = rows.find(
+						(row) => row.version === version,
+					);
+					return reply(
+						version === "*"
+							? { ...rows[1], time }
+							: exact
+								? {
+										...exact,
+										time,
+										dist: {
+											tarball:
+												"https://registry.example.test/child.tgz",
+										},
+									}
+								: rows,
+					);
+				},
+			);
+			await expect(
+				npmRegistry.resolve("child", "^1.0.0"),
+			).resolves.toMatchObject({ version: "1.0.0" });
+			const timed = command.mock.calls.filter(
+				([, args]) =>
+					(args as string[])[0] === "view" &&
+					(args as string[]).includes("time"),
+			);
+			expect(timed).toHaveLength(1);
+			expect(timed[0]![1]).toContain("child@*");
+		});
+
+		it("reads again when an explicit tag's full row names another target than its read", async () => {
+			let tagged = "1.1.0";
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args[0] === "config")
+						return Promise.resolve({
+							stdout: `${args[2] === "before" ? cutoff.toString() : "latest"}\n`,
+							stderr: "",
+						});
+					const version = viewed(args[args.indexOf("--") + 1]!);
+					const tags = { latest: "1.0.0", beta: tagged };
+					const row = (v: string) => ({
+						version: v,
+						"dist-tags": tags,
+						time,
+					});
+					if (version === "*") return reply(row("1.0.0"));
+					if (version === "beta") return reply(row(tagged));
+					// The full row of the pick shows beta moved since it was read.
+					if (version === "1.0.0") {
+						tagged = "1.2.0";
+						return reply({
+							...row("1.0.0"),
+							"dist-tags": { latest: "1.0.0", beta: "1.2.0" },
+							dist: {
+								tarball:
+									"https://registry.example.test/child.tgz",
+							},
+						});
+					}
+					return reply(
+						[row("1.0.0"), row("1.1.0"), row("1.2.0")].filter(
+							({ version: v }) =>
+								// The fallback reads "<=" the tag's target.
+								v.localeCompare(
+									version.replace(/^<=/, ""),
+									undefined,
+									{
+										numeric: true,
+									},
+								) <= 0,
+						),
+					);
+				},
+			);
+			await expect(
+				npmRegistry.resolve("child", "beta"),
+			).resolves.toMatchObject({ version: "1.0.0" });
+			// The selection ran again after the full row contradicted its tag read.
+			expect(
+				command.mock.calls.filter(([, args]) =>
+					(args as string[]).includes("child@beta"),
+				),
+			).toHaveLength(2);
+		});
+
+		it.each(["project .npmrc", "environment"] as const)(
+			"applies a cutoff from the %s when npm config rejects the workspace",
+			async (layer) => {
+				const root = await realpath(
+					await mkdtemp(
+						join(tmpdir(), "yandex-npm-before-layer-"),
+					),
+				);
+				try {
+					if (layer === "environment")
+						vi.stubEnv("npm_config_before", "2020-06-01");
+					else
+						await writeFile(
+							join(root, ".npmrc"),
+							"workspace=app\nbefore=2020-06-01\n",
+						);
+					const app = join(root, "app");
+					await mkdir(app);
+					const tags = { latest: "1.1.0" };
+					const rows = ["1.0.0", "1.1.0"].map((version) => ({
+						version,
+						"dist-tags": tags,
+						time,
+					}));
+					command.mockImplementation(
+						(_file: string, args: string[]) => {
+							// npm 10.9.0 rejects npm config under a workspace setting.
+							if (args[0] === "config")
+								return Promise.reject(
+									Object.assign(
+										new Error("Command failed: npm config"),
+										{
+											code: "ENOWORKSPACES",
+										},
+									),
+								);
+							const version = viewed(
+								args[args.indexOf("--") + 1]!,
+							);
+							const exact = rows.find(
+								(row) => row.version === version,
+							);
+							return reply(
+								version === "*"
+									? rows[1]
+									: exact
+										? {
+												...exact,
+												dist: {
+													tarball:
+														"https://registry.example.test/child.tgz",
+												},
+											}
+										: rows,
+							);
+						},
+					);
+					await expect(
+						npmRegistry.resolve(
+							"child",
+							"^1.0.0",
+							pathToFileURL(`${app}/`),
+						),
+					).resolves.toMatchObject({ version: "1.0.0" });
+				} finally {
+					await rm(root, { recursive: true, force: true });
+				}
+			},
+		);
+
+		it.each([true, false])(
+			"applies the cutoff to an exact version only when npm would install it fresh (%s)",
+			async (fresh) => {
+				command.mockImplementation(
+					(_file: string, args: string[]) =>
+						args[0] === "config"
+							? Promise.resolve({
+									stdout: `${args[2] === "before" ? cutoff.toString() : "latest"}\n`,
+									stderr: "",
+								})
+							: reply({
+									version: "1.1.0",
+									"dist-tags": { latest: "1.1.0" },
+									time,
+									dist: {
+										tarball:
+											"https://registry.example.test/child.tgz",
+									},
+								}),
+				);
+				const resolving = npmRegistry.resolve(
+					"child",
+					"1.1.0",
+					undefined,
+					fresh,
+				);
+				if (fresh)
+					await expect(resolving).rejects.toThrow(/before date/);
+				else
+					await expect(resolving).resolves.toMatchObject({
+						version: "1.1.0",
+					});
 			},
 		);
 	});

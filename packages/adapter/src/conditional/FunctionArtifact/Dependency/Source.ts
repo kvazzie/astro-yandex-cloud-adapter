@@ -688,6 +688,19 @@ export function withoutPeers(key: string): string {
 }
 
 /** Reads the installed pnpm tree's ownership evidence for optional local edges. */
+/**
+ * A remote tarball URL as pnpm 10.33.2 records it: parsed as a WHATWG URL,
+ * so the host is lowercase and "." segments are gone (probe), while npm
+ * records the requested spelling.
+ */
+export function pnpmTarballUrl(url: string): string {
+	try {
+		return new URL(url).href;
+	} catch {
+		return url;
+	}
+}
+
 /** A workspace: request: the workspace project's name and its range. */
 export interface PnpmWorkspaceRequest {
 	workspace: string;
@@ -1204,7 +1217,10 @@ export async function readPnpmLocalBindings(modules: string) {
 		// A remote tarball reference must still be the requested URL; a request
 		// of another kind, such as file:, is no longer the remote copy.
 		if (/^https?:/.test(withoutPeers(spec)))
-			return withoutPeers(spec) === requestedUrl;
+			return (
+				requestedUrl !== undefined &&
+				withoutPeers(spec) === pnpmTarballUrl(requestedUrl)
+			);
 		if (!spec.startsWith("file:")) return true;
 		// The lock may predate an edit to the owner's manifest. Its archive is
 		// current only when the declared file still resolves to it.

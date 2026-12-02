@@ -254,7 +254,26 @@ export async function traceRuntimeDependencies(
         if (basename(directory) !== "node_modules") {
           const root = join(directory, "node_modules", packageName);
           const text = await manifestText(join(root, "package.json"));
-          if (text !== undefined) return selectIn(root, parse(text).exports);
+          if (text !== undefined) {
+            const { exports, main } = parse(text) as {
+              exports?: unknown;
+              main?: unknown;
+            };
+            if (exports !== undefined && exports !== null)
+              return selectIn(root, exports);
+            // require fails at a folder whose main names no loadable file and
+            // that has no index, as Node 22.12's tryPackage does; nft would
+            // look farther. Without main, require moves on as nft does.
+            if (
+              cjs &&
+              request === packageName &&
+              typeof main === "string" &&
+              main !== "" &&
+              !(await legacyMainLoads(root, main))
+            )
+              return { blocked: true };
+            return undefined;
+          }
           // A nearer folder without a manifest is the package Node loads when
           // it holds the requested file or an index: an ES module stops at the
           // folder, and require at a file it can load there.
@@ -266,6 +285,32 @@ export async function traceRuntimeDependencies(
     } catch {
       return undefined;
     }
+  };
+  // Whether require loads something from a folder whose manifest names main:
+  // a file first, such as node_modules/dep.js, then main as a file, with an
+  // extension or as a folder index, then the folder's own index.
+  const legacyMainLoads = async (root: string, main: string) => {
+    const isFile = (path: string) =>
+      planned.has(path) ||
+      stat(path).then(
+        (info) => info.isFile(),
+        () => false,
+      );
+    const entry = resolvePath(root, main);
+    for (const path of [
+      root,
+      ...[".js", ".json", ".node"].map((extension) => root + extension),
+      entry,
+      ...[".js", ".json", ".node"].map((extension) => entry + extension),
+      ...["index.js", "index.json", "index.node"].map((index) =>
+        join(entry, index),
+      ),
+      ...["index.js", "index.json", "index.node"].map((index) =>
+        join(root, index),
+      ),
+    ])
+      if (await isFile(path)) return true;
+    return false;
   };
   // Whether Node stops at a package folder that has no manifest: always for
   // an ES module, and for require only when a file it would load is there.
@@ -372,10 +417,19 @@ export async function traceRuntimeDependencies(
       }
       for (let directory = dirname(from); ; directory = dirname(directory)) {
         if (basename(directory) !== "node_modules") {
-          const text = await manifestText(
-            join(directory, "node_modules", packageName, "package.json"),
-          );
+          const root = join(directory, "node_modules", packageName);
+          const text = await manifestText(join(root, "package.json"));
           if (text !== undefined) return invalidIn(parse(text).exports);
+          // Node 22.12's packageResolve stops at the nearest package folder,
+          // with or without a manifest; one without has no exports to reject.
+          if (
+            [...planned.keys()].some((path) => path.startsWith(root + sep)) ||
+            (await stat(root).then(
+              (info) => info.isDirectory(),
+              () => false,
+            ))
+          )
+            return false;
         }
         if (dirname(directory) === directory) return false;
       }
@@ -383,13 +437,20 @@ export async function traceRuntimeDependencies(
       return false;
     }
   };
-  // Whether a loader's source spells a specifier out as a string literal.
+  // Whether a loader's source spells a specifier out as a string literal,
+  // escapes decoded, such as a Windows path's doubled backslashes.
+  const literals = new Map<string, Promise<Set<string>>>();
   const literalIn = async (parent: string, specifier: string) => {
-    const text = await manifestText(parent);
-    if (text === undefined) return false;
-    return [specifier, pathToFileURL(specifier).href].some((spelled) =>
-      ['"', "'", "`"].some((quote) => text.includes(`${quote}${spelled}${quote}`)),
-    );
+    let found = literals.get(parent);
+    if (!found)
+      literals.set(
+        parent,
+        (found = manifestText(parent).then(
+          (text) => new Set(text === undefined ? [] : stringLiterals(text)),
+        )),
+      );
+    const spelled = await found;
+    return spelled.has(specifier) || spelled.has(pathToFileURL(specifier).href);
   };
   // A manifest as the artifact will hold it: planned text, bytes or a copy.
   const manifestText = async (path: string): Promise<string | undefined> => {
@@ -832,16 +893,33 @@ export async function traceRuntimeDependencies(
       ...(await Promise.all([...(moduleEdges.get(path) ?? [])].map(canonical))),
     );
   }
+  // A native binary that a module loads, such as through node-gyp-build,
+  // loads the shared libraries nft emits beside it.
+  const binaries = new Set<string>();
+  for (const path of fileList) {
+    if (extname(path) !== ".node") continue;
+    const parents = [...(reasons.get(path)?.parents ?? [])].map(absolute);
+    if (
+      (await Promise.all(parents.map(canonical))).some((parent) =>
+        modules.has(parent),
+      )
+    )
+      binaries.add(await canonical(absolute(path)));
+  }
   const traced = new Set<string>();
   const parentsOf = new Map<string, readonly string[]>();
   for (const path of fileList) {
     const file = absolute(path);
+    const sharedlib = reasons.get(path)?.type.includes("sharedlib") ?? false;
     // nft also analyzes a JavaScript file read as text; what only that
     // analysis reaches is never loaded, so only module parents load a file,
     // while the text file itself is read.
     const parents: string[] = [];
-    for (const parent of [...(reasons.get(path)?.parents ?? [])].map(absolute))
-      if (modules.has(await canonical(parent))) parents.push(parent);
+    for (const parent of [...(reasons.get(path)?.parents ?? [])].map(absolute)) {
+      const loader = await canonical(parent);
+      if (modules.has(loader) || (sharedlib && binaries.has(loader)))
+        parents.push(parent);
+    }
     // A server file loaded from outside the server output, such as by a local
     // package, still needs its edge for archive validation.
     if (inServer(file) && parents.every(inServer)) continue;
@@ -923,8 +1001,12 @@ function selectImport(
   // Set once an entry Node would only reach after earlier ones fail throws.
   let failed = false;
   // Node matches a specifier containing "*" only against patterns.
+  // Node 22.12 also skips an exports key that matches a subpath ending in "/"
+  // exactly, and tries the patterns instead.
   let key: string | undefined =
-    Object.hasOwn(map, specifier) && !specifier.includes("*")
+    Object.hasOwn(map, specifier) &&
+    !specifier.includes("*") &&
+    !(exportsTargets && specifier.endsWith("/"))
       ? specifier
       : undefined;
   let match = "";
@@ -1045,6 +1127,48 @@ function selectImport(
   // A matched key whose targets are blocked or match no condition is not
   // defined; Node does not look elsewhere.
   return key === undefined ? undefined : (pick(map[key]) ?? null);
+}
+
+/**
+ * The values of a source's quoted string literals and template literals
+ * without substitutions, escapes decoded as JavaScript reads them.
+ */
+function* stringLiterals(text: string): Generator<string> {
+  for (const [, , body] of text.matchAll(
+    /(["'`])((?:\\[\s\S]|(?!\1)[^\\\n$]|\$(?!\{))*)\1/g,
+  ))
+    yield body!.replace(
+      /\\(?:u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(\r\n|[\s\S]))/g,
+      (_, braced?: string, unicode?: string, hex?: string, other?: string) => {
+        const code = braced ?? unicode ?? hex;
+        if (code !== undefined) {
+          const point = Number.parseInt(code, 16);
+          return point <= 0x10ffff ? String.fromCodePoint(point) : "";
+        }
+        // A line continuation adds nothing; a known escape is its character.
+        if (
+          other === "\n" ||
+          other === "\r" ||
+          other === "\r\n" ||
+          other === "\u2028" ||
+          other === "\u2029"
+        )
+          return "";
+        return (
+          (
+            {
+              n: "\n",
+              r: "\r",
+              t: "\t",
+              b: "\b",
+              f: "\f",
+              v: "\v",
+              0: "\0",
+            } as Record<string, string>
+          )[other!] ?? other!
+        );
+      },
+    );
 }
 
 /** Node 22.12's segments that no package target may contain. */
