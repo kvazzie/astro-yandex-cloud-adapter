@@ -3170,11 +3170,22 @@ describe("Function Artifact mutation plans", () => {
 				),
 				{ recursive: true },
 			);
-			if (pnpm)
+			if (pnpm) {
 				await writeFile(
 					new URL("node_modules/.modules.yaml", f.root),
 					"layoutVersion: 5\n",
 				);
+				// pnpm ignores npm's overrides and records its own rules, whose
+				// parent selector matches the installed parent's version.
+				await mkdir(new URL("node_modules/.pnpm/", f.root));
+				await writeFile(
+					new URL("node_modules/.pnpm/lock.yaml", f.root),
+					JSON.stringify({
+						lockfileVersion: "9.0",
+						overrides: { [`${scope}>leaf`]: "2.0.0" },
+					}),
+				);
+			}
 			await writeFile(
 				new URL("package.json", f.root),
 				JSON.stringify({
