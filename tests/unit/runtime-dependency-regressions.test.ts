@@ -5570,6 +5570,89 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
+	it.each([true, false])(
+		"keeps a pnpm Git copy that an override installs for a range (includeLocal: %s)",
+		async (includeLocal) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-pnpm-git-override-"),
+				),
+			);
+			try {
+				const commit = "1".repeat(40);
+				const tarball = `https://codeload.github.com/owner/leaf/tar.gz/${commit}`;
+				const key = `leaf@${tarball}`;
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						version: "1.0.0",
+						dependencies: { leaf: "^1" },
+						pnpm: {
+							overrides: { leaf: `github:owner/leaf#${commit}` },
+						},
+					},
+					"node_modules/leaf": {
+						name: "leaf",
+						version: "1.0.0",
+					},
+				});
+				await mkdir(join(root, "node_modules/.pnpm"));
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						nodeLinker: "hoisted",
+						hoistedLocations: { [key]: ["node_modules/leaf"] },
+					}),
+				);
+				await writeFile(
+					join(root, "node_modules/.pnpm/lock.yaml"),
+					JSON.stringify({
+						lockfileVersion: "9.0",
+						importers: {
+							".": {
+								dependencies: {
+									leaf: {
+										specifier: `github:owner/leaf#${commit}`,
+										version: tarball,
+									},
+								},
+							},
+						},
+						packages: {
+							[key]: {
+								resolution: { tarball },
+								version: "1.0.0",
+							},
+						},
+						snapshots: { [key]: {} },
+					}),
+				);
+				const planning = resolvePinnedRuntimeDependencies(
+					pathToFileURL(`${root}/`),
+					new Set(["leaf"]),
+					{
+						// The registry would serve other code at the same version.
+						resolve: () =>
+							Promise.reject(
+								new Error("leaf must stay installed"),
+							),
+					},
+					includeLocal,
+				);
+				if (includeLocal)
+					expect(
+						(await planning).find(({ name }) => name === "leaf"),
+					).toMatchObject({
+						localDirectory: join(root, "node_modules/leaf"),
+					});
+				else
+					await expect(planning).rejects.toThrow(/includeLocal/);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("keeps an isolated pnpm tarball that an override installs for a range", async () => {
 		const root = await realpath(
 			await mkdtemp(
@@ -5828,6 +5911,8 @@ describe("runtime dependency regressions", () => {
 							manifest: { name: "leaf", version: "1.0.0" },
 						} as Parameters<typeof bindings>[2],
 						() => join(root, "node_modules/carrier/leaf.tgz"),
+						undefined,
+						{ name: "carrier", version: installedVersion },
 					),
 				).toBe(expected);
 			} finally {
@@ -5899,6 +5984,28 @@ describe("runtime dependency regressions", () => {
 			expect(graph.some(({ name }) => name === "leaf")).toBe(
 				false,
 			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("reads pnpm bindings when a file stands where node_modules/.pnpm belongs", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-pnpm-folder-is-file-"),
+			),
+		);
+		try {
+			await mkdir(join(root, "node_modules"));
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({ nodeLinker: "isolated" }),
+			);
+			// An incomplete restore left a file in place of the folder.
+			await writeFile(join(root, "node_modules/.pnpm"), "");
+			await expect(
+				readPnpmLocalBindings(join(root, "node_modules")),
+			).resolves.toBeTypeOf("function");
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}
@@ -11034,7 +11141,17 @@ describe("runtime dependency regressions", () => {
 			// An installed namesake without exports would decode the subpath.
 			await writeManifests(root, {
 				"node_modules/app": { name: "app", version: "1.0.0" },
+				// Only the self-exported module loads this package.
+				"node_modules/selfdep": {
+					name: "selfdep",
+					version: "1.0.0",
+					main: "index.js",
+				},
 			});
+			await writeFile(
+				join(root, "node_modules/selfdep/index.js"),
+				"module.exports = 1;",
+			);
 			await writeFile(
 				join(root, "node_modules/app/encoded name"),
 				"module.exports = 1;",
@@ -11051,7 +11168,10 @@ describe("runtime dependency regressions", () => {
 							exports: { "./encoded%20name": "./self.mjs" },
 						}),
 					},
-					{ path: "self.mjs", contents: "export default 1;" },
+					{
+						path: "self.mjs",
+						contents: "import 'selfdep'; export default 1;",
+					},
 					{
 						path: "index.mjs",
 						contents: "import 'app/encoded%20name';",
@@ -11061,6 +11181,10 @@ describe("runtime dependency regressions", () => {
 			);
 			expect(trace.files).not.toContain(
 				join(root, "node_modules/app/encoded name"),
+			);
+			// The self-reference reached self.mjs, which loads selfdep.
+			expect(trace.files).toContain(
+				join(root, "node_modules/selfdep/index.js"),
 			);
 		} finally {
 			await rm(root, { recursive: true, force: true });
@@ -11124,6 +11248,75 @@ describe("runtime dependency regressions", () => {
 				expect(trace.files).not.toContain(
 					join(root, "node_modules/b", file),
 				);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each([
+		// Node 22.12 loads a mapped package subpath as the exact file in both modes.
+		[
+			"require('#feature')",
+			"entry.cjs",
+			"try { require('#feature'); } catch {}",
+			false,
+		],
+		[
+			"import('#feature')",
+			"entry.mjs",
+			"try { await import('#feature'); } catch {}",
+			false,
+		],
+		[
+			"import('b/feature')",
+			"entry.mjs",
+			"try { await import('b/feature'); } catch {}",
+			false,
+		],
+		// A plain CommonJS require still adds the extension.
+		[
+			"require('b/feature')",
+			"entry.cjs",
+			"require('b/feature');",
+			true,
+		],
+	])(
+		"follows Node's exact subpath rule for %s",
+		async (_case, entry, source, traced) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-exact-package-subpath-"),
+				),
+			);
+			try {
+				const a = join(root, "node_modules/a");
+				await writeManifests(root, {
+					"node_modules/a": {
+						name: "a",
+						version: "1.0.0",
+						main: entry,
+						imports: { "#feature": "b/feature" },
+					},
+					// b has no exports; only feature.js exists.
+					"node_modules/b": { name: "b", version: "1.0.0" },
+				});
+				await writeFile(join(a, entry), source);
+				await writeFile(
+					join(root, "node_modules/b/feature.js"),
+					"module.exports = 1;",
+				);
+				const output = join(root, "server");
+				await mkdir(output);
+				const trace = await traceRuntimeDependencies(
+					[{ path: "index.cjs", contents: "require('a');" }],
+					pathToFileURL(`${output}/`),
+				);
+				expect(
+					trace.files.has(
+						join(root, "node_modules/b/feature.js"),
+					),
+				).toBe(traced);
 			} finally {
 				await rm(root, { recursive: true, force: true });
 			}

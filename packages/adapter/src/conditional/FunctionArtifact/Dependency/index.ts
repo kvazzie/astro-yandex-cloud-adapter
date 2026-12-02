@@ -240,6 +240,7 @@ export async function resolvePinnedRuntimeDependencies(
 		child: InstalledSource,
 		fileRequest: (ownerSource: string) => string | undefined,
 		requested?: string,
+		ownerManifest?: { name?: string; version?: string },
 	): Promise<boolean | undefined> => {
 		const installation = installedAt(child.location);
 		if (!owner || installation?.manager !== "pnpm")
@@ -250,6 +251,7 @@ export async function resolvePinnedRuntimeDependencies(
 			child,
 			fileRequest,
 			requested,
+			ownerManifest,
 		);
 	};
 	// Prefer the nearest installation's metadata over the manifest's package manager hint.
@@ -375,7 +377,16 @@ export async function resolvePinnedRuntimeDependencies(
 			const reference = withoutPeers(key).slice(
 				key.indexOf("@", 1) + 1,
 			);
-			return /^(?:file|link):/.test(reference)
+			// A Git copy, such as one an override installs for a registry range,
+			// holds contents the registry does not serve.
+			return /^(?:file|link):/.test(reference) ||
+				(
+					await pnpmLocalBindings(installation.directories)
+				).gitOrigin(
+					await realpath(location).catch(() => location),
+					location,
+					manifest,
+				) !== undefined
 				? "local"
 				: semver.valid(reference)
 					? "registry"
@@ -385,7 +396,10 @@ export async function resolvePinnedRuntimeDependencies(
 		if (!origin) return undefined;
 		if (
 			origin.resolved.startsWith("file:") ||
-			origin.entry.link === true
+			origin.entry.link === true ||
+			/^(?:git(?:\+[a-z]+)?|github|gitlab|bitbucket|gist):/.test(
+				origin.resolved,
+			)
 		)
 			return "local";
 		return hasLocalLockOrigin({ resolved: origin.resolved })
@@ -1314,6 +1328,10 @@ export async function resolvePinnedRuntimeDependencies(
 										installedSource,
 										pnpmFileRequest,
 										remoteRequest(name, edgeSpec),
+										{
+											name: source.registryName ?? packageName,
+											version: source.version,
+										},
 									);
 							// pnpm's record of a registry copy is no local request's copy.
 							const candidateInstall = installedAt(
@@ -1388,6 +1406,10 @@ export async function resolvePinnedRuntimeDependencies(
 										{ ...selected, version: selected.version },
 										pnpmFileRequest,
 										remoteRequest(name, edgeSpec),
+										{
+											name: source.registryName ?? packageName,
+											version: source.version,
+										},
 									)
 								: undefined;
 						if (pnpmBinding === false)

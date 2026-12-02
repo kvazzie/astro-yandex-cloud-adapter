@@ -476,15 +476,35 @@ async function selectOnce(
 	};
 	// npm's configured tag, read again after the candidates: a tag that moved,
 	// appeared or disappeared in between makes the reads incoherent.
+	// The same version deprecated, or given other engines, since the
+	// candidates were read makes the reads incoherent too.
+	const disagrees = (
+		fresh: ConfiguredTag | undefined,
+		rows: readonly PublishedVersion[] | undefined,
+	) => {
+		const candidate =
+			fresh?.row &&
+			rows?.find(({ version }) => version === fresh.version);
+		return (
+			candidate !== undefined &&
+			fresh?.row !== undefined &&
+			usable(candidate) !== usable(fresh.row)
+		);
+	};
 	const unchanged = async (
 		configured: ConfiguredTag | undefined,
+		rows?: readonly PublishedVersion[],
 	) => {
 		const fresh = await configuredTag(
 			packageName,
 			name,
 			appRoot,
 		);
-		if (fresh?.version !== configured?.version) throw changed();
+		if (
+			fresh?.version !== configured?.version ||
+			disagrees(fresh, rows)
+		)
+			throw changed();
 		return fresh;
 	};
 	// The configured tag as one snapshot of the candidates names it; npm view
@@ -549,7 +569,10 @@ async function selectOnce(
 					: undefined,
 			);
 		}
-		if (after.tag?.version !== before.tag?.version)
+		if (
+			after.tag?.version !== before.tag?.version ||
+			disagrees(after.tag, versions)
+		)
 			throw changed();
 		return npmSelection(
 			packageName,
@@ -627,7 +650,7 @@ async function selectOnce(
 	}
 	// With npm's configured tag name, the stable rows' own tags still name its
 	// version when the confirming npm view name fails, as on the other paths.
-	const confirmed = await unchanged(configured).then(
+	const confirmed = await unchanged(configured, stable).then(
 		() => true,
 		(cause: unknown) => {
 			if (cause instanceof RegistryChanged || name === undefined)

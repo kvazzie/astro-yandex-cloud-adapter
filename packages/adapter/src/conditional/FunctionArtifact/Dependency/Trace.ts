@@ -167,8 +167,9 @@ export async function traceRuntimeDependencies(
     );
   };
   // Node resolves an ES module's bare subpath as a URL inside a package
-  // without exports, so %20 decodes and a query names no file; nft reads it as
-  // a path. With exports, Node matches the encoded subpath against its keys.
+  // without exports: %20 decodes, a query names no file, and no extension is
+  // added; nft reads it as a path. With exports, Node matches the encoded
+  // subpath against its keys.
   const urlSubpath = async (
     request: string,
     from: string,
@@ -176,7 +177,8 @@ export async function traceRuntimeDependencies(
     const packageName = barePackageName(request);
     if (packageName === undefined) return undefined;
     const subpath = request.slice(packageName.length);
-    if (!/[?#%]/.test(subpath)) return undefined;
+    // A package root resolves through its main fields instead.
+    if (subpath === "") return undefined;
     // Node resolves a package's own name through its exports first.
     for (let directory = dirname(from); ; directory = dirname(directory)) {
       if (basename(directory) === "node_modules") break;

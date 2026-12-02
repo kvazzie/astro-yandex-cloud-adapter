@@ -90,7 +90,22 @@ function tagVersion(rows: unknown, tag: string) {
 				}),
 			)
 		: Promise.resolve({
-				stdout: JSON.stringify({ version, "dist-tags": tags }),
+				// npm view prints the requested selection fields of that version.
+				stdout: JSON.stringify({
+					version,
+					"dist-tags": tags,
+					...Object.fromEntries(
+						Object.entries(
+							// The latest listed row: the tag read follows the others.
+							(
+								[rows].flat() as Record<string, unknown>[]
+							).findLast((row) => row?.version === version) ??
+								{},
+						).filter(([field]) =>
+							["deprecated", "engines"].includes(field),
+						),
+					),
+				}),
 				stderr: "",
 			});
 }
@@ -693,6 +708,53 @@ describe("install registry metadata", () => {
 		await expect(
 			npmRegistry.resolve("child", "*"),
 		).resolves.toMatchObject({ version: "2.0.0" });
+	});
+
+	it("reads again when the tagged version is deprecated after the candidate read", async () => {
+		let stableReads = 0;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				if (args.includes("child@>=0.0.0")) stableReads++;
+				// latest keeps 1.0.0, which is deprecated after the first candidate read.
+				const deprecated =
+					stableReads > 1 ||
+					(tagRead(args) && stableReads === 1);
+				const tags = { latest: "1.0.0" };
+				const first = {
+					version: "1.0.0",
+					"dist-tags": tags,
+					...(deprecated ? { deprecated: "use 2.0.0" } : {}),
+				};
+				const rows = [
+					first,
+					{ version: "2.0.0", "dist-tags": tags },
+				];
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						args.includes("child@>=0.0.0")
+							? rows
+							: args.includes("child@*") || tagRead(args)
+								? first
+								: {
+										...rows[1],
+										dist: {
+											tarball:
+												"https://registry.example.test/child-2.0.0.tgz",
+										},
+									},
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({ version: "2.0.0" });
+		expect(stableReads).toBe(2);
 	});
 
 	it("takes the configured tag from the stable rows when both tag reads fail", async () => {

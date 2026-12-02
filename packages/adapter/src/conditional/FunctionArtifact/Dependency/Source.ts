@@ -9,7 +9,7 @@ import {
 	realpath,
 	stat,
 } from "node:fs/promises";
-import { constants, readFileSync, realpathSync } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import {
 	basename,
@@ -724,7 +724,12 @@ export async function readPnpmLocalBindings(modules: string) {
 				return null;
 			}
 		} catch (cause) {
-			if ((cause as NodeJS.ErrnoException).code !== "ENOENT")
+			// A file where pnpm keeps its folder leaves no lockfile either.
+			if (
+				!["ENOENT", "ENOTDIR"].includes(
+					(cause as NodeJS.ErrnoException).code ?? "",
+				)
+			)
 				throw cause;
 			return undefined;
 		}
@@ -980,6 +985,7 @@ export async function readPnpmLocalBindings(modules: string) {
 		child: InstalledSource,
 		fileRequest: (ownerSource: string) => string | undefined,
 		requestedUrl?: string,
+		ownerManifest?: { name?: unknown; version?: unknown },
 	): boolean | undefined => {
 		const ownerKey = locator(owner, owner);
 		// Without the owner's lockfile key, pnpm's metadata says nothing here.
@@ -988,18 +994,8 @@ export async function readPnpmLocalBindings(modules: string) {
 		// snapshot: pnpm's record then says nothing about the edge.
 		if (!snapshots[ownerKey]) return undefined;
 		// A snapshot left from an earlier install of another owner package or
-		// version says nothing about the edges the installed owner declares.
-		const ownerManifest = (() => {
-			try {
-				return JSON.parse(
-					stripJsonBom(
-						readFileSync(join(owner, "package.json"), "utf8"),
-					),
-				) as { name?: unknown; version?: unknown };
-			} catch {
-				return undefined;
-			}
-		})();
+		// version says nothing about the edges the installed owner declares;
+		// the caller supplies the identity it read for the owner.
 		const ownerName = withoutPeers(ownerKey);
 		const ownerVersion = versionOf(ownerKey);
 		if (
