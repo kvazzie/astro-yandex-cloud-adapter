@@ -251,12 +251,52 @@ export async function traceRuntimeDependencies(
           const root = join(directory, "node_modules", packageName);
           const text = await manifestText(join(root, "package.json"));
           if (text !== undefined) return selectIn(root, parse(text).exports);
+          // A nearer folder without a manifest is the package Node loads when
+          // it holds the requested file or an index: an ES module stops at the
+          // folder, and require at a file it can load there.
+          if (await loadableWithoutManifest(root, request, packageName, cjs))
+            return undefined;
         }
         if (dirname(directory) === directory) return undefined;
       }
     } catch {
       return undefined;
     }
+  };
+  // Whether Node stops at a package folder that has no manifest: always for
+  // an ES module, and for require only when a file it would load is there.
+  const loadableWithoutManifest = async (
+    root: string,
+    request: string,
+    packageName: string,
+    cjs: boolean,
+  ): Promise<boolean> => {
+    const isFile = (path: string) =>
+      planned.has(path) ||
+      stat(path).then(
+        (info) => info.isFile(),
+        () => false,
+      );
+    const isFolder =
+      [...planned.keys()].some((path) => path.startsWith(root + sep)) ||
+      (await stat(root).then(
+        (info) => info.isDirectory(),
+        () => false,
+      ));
+    if (!isFolder) return false;
+    if (!cjs) return true;
+    const target = join(root, request.slice(packageName.length));
+    for (const path of [
+      target,
+      `${target}.js`,
+      `${target}.json`,
+      `${target}.node`,
+      join(target, "index.js"),
+      join(target, "index.json"),
+      join(target, "index.node"),
+    ])
+      if (await isFile(path)) return true;
+    return false;
   };
   // Whether the nearest package a bare request names selects, through its
   // exports, a target Node rejects as invalid for exports.
@@ -835,7 +875,15 @@ function selectImport(
       let blocked = value.length === 0;
       let first: string | undefined;
       for (const entry of value) {
-        const selected = pick(entry);
+        let selected: string | null | undefined;
+        try {
+          selected = pick(entry);
+        } catch (cause) {
+          // Node evaluates later entries only after earlier ones fail, so an
+          // entry it would never reach ends the collection instead.
+          if (first !== undefined) break;
+          throw cause;
+        }
         if (typeof selected === "string") {
           if (!candidates) return selected;
           candidates.push(selected);

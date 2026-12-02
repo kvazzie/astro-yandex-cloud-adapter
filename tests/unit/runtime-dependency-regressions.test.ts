@@ -6865,6 +6865,99 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
+	it("skips an optional local child whose manifest cannot be read", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-optional-malformed-manifest-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { carrier: "1.0.0" } },
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: { leaf: "file:./leaf.tgz" },
+				},
+			});
+			await mkdir(
+				join(root, "node_modules/carrier/node_modules/leaf"),
+				{
+					recursive: true,
+				},
+			);
+			await writeFile(
+				join(
+					root,
+					"node_modules/carrier/node_modules/leaf/package.json",
+				),
+				"{ not json",
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier"]),
+				registryStub(),
+			);
+			expect(graph.some(({ name }) => name === "leaf")).toBe(
+				false,
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("pins an optional registry child from the lock when its installed copy has no version", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-optional-versionless-registry-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { carrier: "1.0.0" } },
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: { leaf: "^1" },
+				},
+				// The installed child's manifest records no version.
+				"node_modules/carrier/node_modules/leaf": {
+					name: "leaf",
+				},
+			});
+			await writeFile(
+				join(root, "package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"": { name: "app" },
+						"node_modules/carrier": {
+							version: "1.0.0",
+							resolved:
+								"https://registry.example.test/carrier-1.0.0.tgz",
+							optionalDependencies: { leaf: "^1" },
+						},
+						"node_modules/carrier/node_modules/leaf": {
+							version: "1.0.0",
+							resolved:
+								"https://registry.example.test/leaf-1.0.0.tgz",
+							optional: true,
+						},
+					},
+				}),
+			);
+			await expect(
+				resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				),
+			).resolves.toBeDefined();
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("ignores a non-string pnpm snapshot reference", async () => {
 		const root = await realpath(
 			await mkdtemp(
@@ -12807,6 +12900,57 @@ describe("runtime dependency regressions", () => {
 		}
 	});
 
+	it("requires a nearer index without a manifest before a farther package's exports", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-cjs-nearer-index-")),
+		);
+		try {
+			await writeManifests(root, {
+				"node_modules/dep": {
+					name: "dep",
+					version: "1.0.0",
+					exports: "./far.js",
+				},
+			});
+			await writeFile(
+				join(root, "node_modules/dep/far.js"),
+				"module.exports = 'far';",
+			);
+			const output = join(root, "app/server");
+			await mkdir(output, { recursive: true });
+			// Node 22.12 require loads this index from the nearer folder.
+			const nearer = join(root, "app/node_modules/dep");
+			await mkdir(nearer, { recursive: true });
+			await writeFile(
+				join(nearer, "index.js"),
+				"module.exports = 'near';",
+			);
+			const trace = await traceRuntimeDependencies(
+				[{ path: "index.cjs", contents: "require('dep');" }],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.files).toContain(join(nearer, "index.js"));
+			expect(trace.files).not.toContain(
+				join(root, "node_modules/dep/far.js"),
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("reads an archive entry whose final block padding is cut short, as npm extracts it", () => {
+		// node-tar 6.2.1 warns TAR_BAD_ARCHIVE but still emits the entry, and
+		// pacote only logs tar warnings.
+		const manifest = '{"name":"leaf","version":"1.0.0"}';
+		const archive = tarball(
+			[["package/package.json", manifest]],
+			false,
+		).subarray(0, 512 + manifest.length);
+		expect(readPackedManifest(archive)).toMatchObject({
+			name: "leaf",
+		});
+	});
+
 	it("does not trace a file that a package's exports block", async () => {
 		const root = await realpath(
 			await mkdtemp(
@@ -12972,6 +13116,58 @@ describe("runtime dependency regressions", () => {
 				join(root, "node_modules/selfdep/index.js"),
 			);
 			expect(trace.packages.has("app")).toBe(false);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("selects an imports-map array's first target without evaluating later entries", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-imports-array-lazy-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"node_modules/selfdep": {
+					name: "selfdep",
+					version: "1.0.0",
+					main: "index.js",
+				},
+			});
+			await writeFile(
+				join(root, "node_modules/selfdep/index.js"),
+				"module.exports = 1;",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			// Only the imports map reaches driver.mjs: it is no planned entry.
+			await writeFile(
+				join(output, "driver.mjs"),
+				"import 'selfdep';",
+			);
+			const trace = await traceRuntimeDependencies(
+				[
+					{
+						path: "package.json",
+						contents: JSON.stringify({
+							name: "app",
+							// Node 22.12 loads driver.mjs and never reads the numeric key.
+							imports: {
+								"#driver": [
+									"./driver.mjs",
+									{ "0": "./unused.mjs" },
+								],
+							},
+						}),
+					},
+					{ path: "index.mjs", contents: "import '#driver';" },
+				],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.files).toContain(
+				join(root, "node_modules/selfdep/index.js"),
+			);
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}

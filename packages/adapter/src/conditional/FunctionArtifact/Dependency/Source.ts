@@ -562,13 +562,26 @@ async function readModulesYaml(
 async function readRegularFile(
 	path: string,
 ): Promise<string | false> {
+	const read = await readRegularFileWithTime(path);
+	return read === false ? false : read.text;
+}
+
+/**
+ * Reads a regular file and the modification time of those same contents
+ * through one handle, so a replacement in between cannot pair them wrongly.
+ */
+async function readRegularFileWithTime(
+	path: string,
+): Promise<{ text: string; mtimeMs: number } | false> {
 	const handle = await open(
 		path,
 		constants.O_RDONLY | (constants.O_NONBLOCK ?? 0),
 	);
 	try {
-		if (!(await handle.stat()).isFile()) return false;
-		return await handle.readFile("utf8");
+		const before = await handle.stat();
+		if (!before.isFile()) return false;
+		const text = await handle.readFile("utf8");
+		return { text, mtimeMs: before.mtimeMs };
 	} finally {
 		await handle.close();
 	}
@@ -712,16 +725,26 @@ export async function readPnpmLocalBindings(modules: string) {
 			string | { version?: string }
 		>;
 	};
-	const readLock = async (path: string) => {
+	// A lockfile with the time of the contents read; null contents describe
+	// nothing, and undefined means there is no lockfile.
+	const readLock = async (
+		path: string,
+	): Promise<
+		{ lock: PnpmLock | null; mtimeMs: number } | undefined
+	> => {
 		try {
-			const text = await readRegularFile(path);
+			const read = await readRegularFileWithTime(path);
 			// A pipe or device where pnpm writes its lockfile describes nothing.
-			if (text === false) return null;
+			if (read === false)
+				return { lock: null, mtimeMs: -Infinity };
 			// A lockfile pnpm did not finish writing describes nothing.
 			try {
-				return parseYaml(text) as PnpmLock;
+				return {
+					lock: parseYaml(read.text) as PnpmLock,
+					mtimeMs: read.mtimeMs,
+				};
 			} catch {
-				return null;
+				return { lock: null, mtimeMs: read.mtimeMs };
 			}
 		} catch (cause) {
 			// A file where pnpm keeps its folder leaves no lockfile either, and
@@ -747,17 +770,12 @@ export async function readPnpmLocalBindings(modules: string) {
 		projectPath === storePath
 			? undefined
 			: await readLock(projectPath);
-	const written = (path: string) =>
-		stat(path).then(
-			({ mtimeMs }) => mtimeMs,
-			() => -Infinity,
-		);
 	let lock =
 		storeLock !== undefined &&
 		projectLock !== undefined &&
-		(await written(projectPath)) < (await written(storePath))
-			? storeLock
-			: (projectLock ?? storeLock);
+		projectLock.mtimeMs < storeLock.mtimeMs
+			? storeLock.lock
+			: (projectLock?.lock ?? storeLock?.lock);
 	lock ??= null;
 	// The global virtual store, <storeDir>/links, names each store folder by
 	// a graph hash and keeps no lockfile. The hoisted linker never uses it.

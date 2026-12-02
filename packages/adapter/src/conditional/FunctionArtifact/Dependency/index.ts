@@ -1252,17 +1252,13 @@ export async function resolvePinnedRuntimeDependencies(
 									// The repeated lookup below applies the local-source gate once
 									// this edge's compatibility is known.
 									() => false,
-								).catch(async (cause: unknown) => {
-									// An optional child without an exact version is skipped below;
-									// a required one still fails here.
+								).catch((cause: unknown) => {
+									// An optional child that cannot be read, or has no exact
+									// version, is absent: a local edge is skipped below and a
+									// registry edge falls back to its lock pin. A required one
+									// still fails here.
 									if (!optional) throw cause;
-									return inspectInstalledSource(
-										childBase,
-										name,
-										override.spec,
-										provenance,
-										appRoot,
-									);
+									return undefined;
 								})
 							: await inspectInstalledSource(
 									childBase,
@@ -1361,7 +1357,7 @@ export async function resolvePinnedRuntimeDependencies(
 									edgeSpec,
 									provenance,
 									appRoot,
-								));
+								).catch(() => undefined));
 							if (!candidate?.version) continue;
 							const installedSource = {
 								...candidate,
