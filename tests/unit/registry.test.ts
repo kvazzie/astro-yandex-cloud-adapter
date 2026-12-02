@@ -405,6 +405,79 @@ describe("install registry metadata", () => {
 		});
 	});
 
+	it("takes the configured tag from the stable rows when both tag reads fail", async () => {
+		const tags = { latest: "1.0.0" };
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				if (args.includes("child@*") || tagRead(args))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				const rows = [
+					{ version: "1.0.0", "dist-tags": tags },
+					{ version: "2.0.0", "dist-tags": tags },
+				];
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						args.includes("child@>=0.0.0")
+							? rows
+							: {
+									...rows[0],
+									dist: {
+										tarball:
+											"https://registry.example.test/child-1.0.0.tgz",
+									},
+								},
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({ version: "1.0.0" });
+	});
+
+	it("reads a prerelease configured tag beside the stable rows when both tag reads fail", async () => {
+		const tags = { latest: "2.0.0-rc.1" };
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				if (args.includes("child@*") || tagRead(args))
+					return Promise.reject(new Error("ETIMEDOUT"));
+				const stable = { version: "1.0.0", "dist-tags": tags };
+				const prerelease = {
+					version: "2.0.0-rc.1",
+					"dist-tags": tags,
+				};
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						args.includes("child@>=0.0.0")
+							? [stable]
+							: args.includes("child@>=0.0.0-0 || 2.0.0-rc.1")
+								? [stable, prerelease]
+								: {
+										...prerelease,
+										dist: {
+											tarball:
+												"https://registry.example.test/child-2.0.0-rc.1.tgz",
+										},
+									},
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "*"),
+		).resolves.toMatchObject({ version: "2.0.0-rc.1" });
+	});
+
 	it("rejects a wildcard tag that moved while the other candidates could not be read", async () => {
 		command.mockImplementation(
 			(_file: string, args: string[]) => {
@@ -491,31 +564,48 @@ describe("install registry metadata", () => {
 		},
 	);
 
-	it("selects from the range when the configured tag reads as a range", async () => {
-		// NPM_CONFIG_TAG=1.2: npm view lists the versions 1.2 matches, and npm
-		// install finds no dist-tag named 1.2.
-		const tags = { latest: "1.2.2" };
-		const rows = ["1.2.1", "1.2.2", "1.3.0"].map((version) => ({
-			version,
-			"dist-tags": tags,
-		}));
-		command.mockImplementation((_file: string, args: string[]) =>
-			Promise.resolve({
-				stdout: JSON.stringify(
-					tagRead(args)
-						? rows.slice(0, 2)
-						: args.includes("child@^1.0.0")
-							? rows
-							: rows.find((row) =>
-									args.includes(`child@${row.version}`),
+	it.each([true, false])(
+		"selects from the range when the configured tag reads as a range (npm config readable: %s)",
+		async (readable) => {
+			// NPM_CONFIG_TAG=1.2: npm view lists the versions 1.2 matches, and npm
+			// install finds no dist-tag named 1.2.
+			const tags = { latest: "1.2.2" };
+			const rows = ["1.2.1", "1.2.2", "1.3.0"].map(
+				(version) => ({
+					version,
+					"dist-tags": tags,
+				}),
+			);
+			command.mockImplementation(
+				(_file: string, args: string[]) =>
+					args[0] === "config"
+						? readable
+							? Promise.resolve({ stdout: "1.2\n", stderr: "" })
+							: Promise.reject(new Error("ENOWORKSPACES"))
+						: Promise.resolve({
+								stdout: JSON.stringify(
+									tagRead(args)
+										? rows.slice(0, 2)
+										: args.includes("child@^1.0.0")
+											? rows
+											: rows.find((row) =>
+													args.includes(`child@${row.version}`),
+												),
 								),
-				),
-			}),
-		);
-		await expect(
-			npmRegistry.resolve("child", "^1.0.0"),
-		).resolves.toMatchObject({ version: "1.3.0" });
-	});
+							}),
+			);
+			await expect(
+				npmRegistry.resolve("child", "^1.0.0"),
+			).resolves.toMatchObject({ version: "1.3.0" });
+			// A readable range-like tag name skips the tag read entirely.
+			if (readable)
+				expect(
+					command.mock.calls.some(([, args]) =>
+						tagRead(args as string[]),
+					),
+				).toBe(false);
+		},
+	);
 
 	it("selects from the range when the configured tag name is no dist-tag", async () => {
 		// npm 10.9.0 with tag=4.0: npm view reads 4.0 as a range and reports
@@ -830,6 +920,11 @@ describe("install registry metadata", () => {
 		).resolves.toMatchObject({
 			version: "1.3.0",
 		});
+		expect(
+			command.mock.calls.some(([, args]) =>
+				tagRead(args as string[]),
+			),
+		).toBe(false);
 	});
 
 	it("prefers npm's configured tag inside a loose range like 01.x", async () => {
@@ -1241,7 +1336,7 @@ describe("install registry metadata", () => {
 			(_file: string, args: string[]) => {
 				const specifier = args[args.indexOf("--") + 1]!;
 				calls.push(tagRead(args) ? "tag" : specifier);
-				// beta and 2.0.0 appear once the first candidate read has run.
+				// beta and 1.0.0 appear once the first candidate read has run.
 				if (tagRead(args))
 					return candidatesRead
 						? Promise.resolve({
@@ -1260,19 +1355,26 @@ describe("install registry metadata", () => {
 									},
 								),
 							);
-				if (specifier === "child@>=1") candidatesRead = true;
 				const tags = { beta: "1.0.0" };
 				const rows = ["1.0.0", "2.0.0"].map((entry) => ({
 					version: entry,
 					"dist-tags": tags,
 				}));
+				// The first candidate snapshot predates beta and 1.0.0, so only a
+				// resolver that uses the retry's payload can select 1.0.0.
+				const first =
+					specifier === "child@>=1" && !candidatesRead;
+				if (specifier === "child@>=1") candidatesRead = true;
 				return Promise.resolve({
 					stdout: JSON.stringify(
-						specifier === "child@>=1"
-							? rows
-							: rows.find(
-									(row) => `child@${row.version}` === specifier,
-								),
+						first
+							? [{ version: "2.0.0" }]
+							: specifier === "child@>=1"
+								? rows
+								: rows.find(
+										(row) =>
+											`child@${row.version}` === specifier,
+									),
 					),
 				});
 			},

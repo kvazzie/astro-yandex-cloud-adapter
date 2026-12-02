@@ -37,9 +37,18 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 	let nextPath: string | undefined;
 	// npm applies a PAX size record to the following entry, as it does a path.
 	let nextSize: number | undefined;
+	// node-tar ends the archive at two zero blocks in a row and reads on past
+	// a single one.
+	let sawZero = false;
 	for (let offset = 0; offset + 512 <= tar.length;) {
 		const header = tar.subarray(offset, offset + 512);
-		if (header.every((byte) => byte === 0)) return files;
+		if (header.every((byte) => byte === 0)) {
+			if (sawZero) return files;
+			sawZero = true;
+			offset += 512;
+			continue;
+		}
+		sawZero = false;
 		// node-tar rejects a header whose checksum does not match, counting the
 		// checksum field itself as spaces.
 		const recorded = Number.parseInt(

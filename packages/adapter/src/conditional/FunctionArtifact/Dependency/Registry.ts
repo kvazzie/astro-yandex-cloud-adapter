@@ -485,6 +485,25 @@ async function selectOnce(
 		)
 			throw changed();
 	};
+	// The configured tag as one snapshot of the candidates names it; npm view
+	// omits prereleases from >=0.0.0, so a prerelease target is read beside them.
+	const fromStableTags = async (tagName: string) => {
+		const target = (rows: readonly PublishedVersion[]) =>
+			rows.find((entry) => entry["dist-tags"])?.["dist-tags"]?.[
+				tagName
+			];
+		let rows = await read(">=0.0.0");
+		const head = target(rows);
+		if (head !== undefined && semver.prerelease(head))
+			rows = await read(`>=0.0.0-0 || ${head}`);
+		const tagged = target(rows);
+		if (
+			tagged !== undefined &&
+			!rows.some(({ version }) => version === tagged)
+		)
+			throw changed();
+		return npmSelection(packageName, requirement, rows, tagged);
+	};
 	if (requirement !== "*") {
 		// An explicit tag names its version; npm's configured tag plays no part.
 		if (isRegistryTag(requirement))
@@ -512,12 +531,22 @@ async function selectOnce(
 	// fails, npm view name tells an absent tag (E404) from another failure.
 	const versions = await read("*").catch(() => undefined);
 	const row = versions?.length === 1 ? versions[0] : undefined;
+	// With npm's configured tag name, the stable rows' own tags still name its
+	// version when npm view name fails too.
+	let unread = false;
 	const configured =
 		versions === undefined
-			? await configuredTag(packageName, name, appRoot)
+			? await configuredTag(packageName, name, appRoot).catch(
+					(cause: unknown) => {
+						if (name === undefined) throw cause;
+						unread = true;
+						return undefined;
+					},
+				)
 			: row?.version === undefined
 				? undefined
 				: configuredFrom(row.version, row["dist-tags"], name);
+	if (unread) return fromStableTags(name!);
 	const head = configured?.version;
 	// npm view omits prereleases from >=0.0.0, so a prerelease tag target is
 	// requested beside the stable rows; semver collapses ">=0.0.0 || x" to "*".

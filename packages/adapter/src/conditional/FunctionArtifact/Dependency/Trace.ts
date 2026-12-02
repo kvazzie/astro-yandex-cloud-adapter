@@ -139,7 +139,11 @@ export async function traceRuntimeDependencies(
             : { target, scope: directory, selfName };
         } catch (cause) {
           // Node fails the whole import on an invalid imports map.
-          if (cause instanceof InvalidPackageConfig) throw cause;
+          if (
+            cause instanceof InvalidPackageConfig ||
+            cause instanceof InvalidModuleSpecifier
+          )
+            throw cause;
           return undefined;
         }
       }
@@ -233,22 +237,22 @@ export async function traceRuntimeDependencies(
       // Node resolves an external imports-map target from the declaring
       // package, not from the importing file, and a "./" target as a URL
       // there; nft may not follow either, as after a null array entry.
+      // A target the declaring package cannot resolve is not retried from the
+      // importer, whose node_modules can hold a copy Node never reaches.
       const declaring = selection && join(selection.scope, "package.json");
       const scoped =
         selection && declaring && (mapped || selection.target.startsWith("./"))
-          ? await resolve(
-              mapped
+          ? {
+              request: mapped
                 ? selection.target
                 : fileURLToPath(
                     new URL(selection.target, pathToFileURL(declaring)),
                   ),
-              declaring,
-              job,
-              cjsResolve,
-            ).catch(() => undefined)
-          : undefined;
+              parent: declaring,
+            }
+          : { request: lookup, parent };
       try {
-        resolved = scoped ?? (await resolve(lookup, parent, job, cjsResolve));
+        resolved = await resolve(scoped.request, scoped.parent, job, cjsResolve);
       } catch (cause) {
         // An import nft cannot resolve still names a package the artifact needs.
         if (record && name) imports.push({ name, parent });
@@ -421,6 +425,9 @@ export async function traceRuntimeDependencies(
 /** Node's ERR_INVALID_PACKAGE_CONFIG, which no array fallback recovers. */
 class InvalidPackageConfig extends Error {}
 
+/** Node's ERR_INVALID_MODULE_SPECIFIER for a capture, which no array fallback recovers. */
+class InvalidModuleSpecifier extends Error {}
+
 /** Selects an imports-map target string under the given conditions. */
 function selectImport(
   imports: unknown,
@@ -466,12 +473,15 @@ function selectImport(
     // Node rejects an invalid target, which blocks like null and lets an
     // array move on; it inserts the capture literally, "$" included, and
     // only for a pattern key: an exact key's target keeps a literal "*".
-    if (typeof value === "string")
-      return invalidImportTarget(value)
-        ? null
-        : pattern
-          ? value.replaceAll("*", () => match)
-          : value;
+    if (typeof value === "string") {
+      if (invalidImportTarget(value)) return null;
+      if (!pattern) return value;
+      // Node rejects a capture through ".", ".." or node_modules before it
+      // joins a relative target, so the URL never normalizes it away.
+      if (value.startsWith("./") && invalidSegment.test(match))
+        throw new InvalidModuleSpecifier(`Invalid module specifier ${specifier}`);
+      return value.replaceAll("*", () => match);
+    }
     // Node blocks with an empty array, or one whose entries end without a
     // target after a null one; entries that match nothing fall through.
     if (Array.isArray(value)) {

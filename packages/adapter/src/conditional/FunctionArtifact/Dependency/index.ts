@@ -32,7 +32,7 @@ import {
 	readInstalledProvenance,
 	readInstallationManagers,
 	pnpmPatched,
-	readPnpmLocalBindings,
+	readPnpmInstallationBindings,
 	readPnpmHoistedLocators,
 	withoutPeers,
 	createNpmOriginReader,
@@ -156,7 +156,25 @@ export async function resolvePinnedRuntimeDependencies(
 				origin.resolved,
 				origin.directory,
 			);
-		if (archive?.type !== "file") return [source.directory];
+		return archiveBases(
+			archive,
+			current !== undefined,
+			source.directory,
+			locked?.integrity,
+		);
+	};
+	/**
+	 * The folders an installed package's relative requests resolve from: its
+	 * archive's folder when npm installed it from that archive, else its own.
+	 */
+	const archiveBases = async (
+		archive:
+			{ path: string; type: "file" | "directory" } | undefined,
+		current: boolean,
+		installedDirectory: string,
+		integrity: unknown,
+	): Promise<string[]> => {
+		if (archive?.type !== "file") return [installedDirectory];
 		if (current) return [dirname(archive.path)];
 		// package-lock.json can predate the install, and a registry copy can
 		// share the locked archive's version: an archive that still exists must
@@ -164,34 +182,31 @@ export async function resolvePinnedRuntimeDependencies(
 		// A removed archive, or one rebuilt since the row recorded its digest,
 		// no longer shows what npm installed: either base may hold.
 		if ((await existingRealPath(archive.path)) === undefined)
-			return [dirname(archive.path), source.directory];
+			return [dirname(archive.path), installedDirectory];
 		const matches = await sourceMatches(
 			archive.path,
 			"file",
-			source.directory,
-			locked?.integrity,
+			installedDirectory,
+			integrity,
 		);
 		// A digest-confirmed archive beside changed installed files still is
 		// what npm installed: both bases stay possible.
-		if (
-			matches === undefined ||
-			(matches === false &&
-				typeof locked?.integrity === "string")
-		)
-			return [dirname(archive.path), source.directory];
+		if (matches === undefined || matches === "changed")
+			return [dirname(archive.path), installedDirectory];
 		return matches === true
 			? [dirname(archive.path)]
-			: [source.directory];
+			: [installedDirectory];
 	};
 	const pnpmBindings = new Map<
 		string,
-		ReturnType<typeof readPnpmLocalBindings>
+		ReturnType<typeof readPnpmInstallationBindings>
 	>();
-	const pnpmLocalBindings = (modules: string) => {
-		let lookup = pnpmBindings.get(modules);
+	const pnpmLocalBindings = (directories: readonly string[]) => {
+		const id = directories.join("\0");
+		let lookup = pnpmBindings.get(id);
 		if (!lookup) {
-			lookup = readPnpmLocalBindings(modules);
-			pnpmBindings.set(modules, lookup);
+			lookup = readPnpmInstallationBindings(directories);
+			pnpmBindings.set(id, lookup);
 		}
 		return lookup;
 	};
@@ -205,7 +220,7 @@ export async function resolvePinnedRuntimeDependencies(
 		const installation = installedAt(child.location);
 		if (!owner || installation?.manager !== "pnpm")
 			return undefined;
-		return (await pnpmLocalBindings(installation.directory))(
+		return (await pnpmLocalBindings(installation.directories))(
 			owner,
 			slot,
 			child,
@@ -298,7 +313,7 @@ export async function resolvePinnedRuntimeDependencies(
 			}
 			// pnpm applied a patch: the installed contents are not the registry's.
 			const bound = (
-				await pnpmLocalBindings(installation.directory)
+				await pnpmLocalBindings(installation.directories)
 			).keyOf(
 				await realpath(location).catch(() => location),
 				location,
@@ -308,7 +323,7 @@ export async function resolvePinnedRuntimeDependencies(
 				bound !== undefined &&
 				pnpmPatched(bound) &&
 				(
-					await pnpmLocalBindings(installation.directory)
+					await pnpmLocalBindings(installation.directories)
 				).versionOf(bound) === manifest.version &&
 				withoutPeers(bound).slice(0, bound.indexOf("@", 1)) ===
 					manifest.name
@@ -318,7 +333,7 @@ export async function resolvePinnedRuntimeDependencies(
 			if (key === undefined) return undefined;
 			// Metadata left from an earlier install describes another version.
 			const recordedVersion = (
-				await pnpmLocalBindings(installation.directory)
+				await pnpmLocalBindings(installation.directories)
 			).versionOf(key);
 			const recordedName = withoutPeers(key).slice(
 				0,
@@ -389,13 +404,14 @@ export async function resolvePinnedRuntimeDependencies(
 					declarer.directory,
 				)
 			: undefined;
-		// npm's current record decides the base; an older row leaves both.
-		const bases =
-			archive?.type === "file"
-				? current
-					? [dirname(archive.path)]
-					: [directory, dirname(archive.path)]
-				: [directory];
+		// npm's current record decides the base; an older row's archive that
+		// still exists must hold the installed declarer.
+		const bases = await archiveBases(
+			archive,
+			current !== undefined,
+			directory,
+			current ? undefined : declarerRow?.integrity,
+		);
 		return someBase(bases, async (base) => {
 			const request =
 				base === undefined
@@ -469,11 +485,7 @@ export async function resolvePinnedRuntimeDependencies(
 			// installed: a copy that differs from it may have changed after the
 			// install, so it stays a local copy, delivered as installed, rather
 			// than a registry tarball. A path that is no archive checks nothing.
-			return (
-				matches === "unread" ||
-				(matches === false &&
-					typeof entry?.integrity !== "string")
-			);
+			return matches === "unread" || matches === false;
 		};
 		if (
 			current
@@ -547,7 +559,7 @@ export async function resolvePinnedRuntimeDependencies(
 		if (installation?.manager === "pnpm") {
 			if (git) {
 				const origin = (
-					await pnpmLocalBindings(installation.directory)
+					await pnpmLocalBindings(installation.directories)
 				).gitOrigin(
 					installed.directory,
 					installed.location,
@@ -566,7 +578,7 @@ export async function resolvePinnedRuntimeDependencies(
 			// pnpm's record of a registry copy refutes a local request.
 			if (
 				(
-					await pnpmLocalBindings(installation.directory)
+					await pnpmLocalBindings(installation.directories)
 				).registryInstall(
 					installed.directory,
 					installed.location,
@@ -622,7 +634,7 @@ export async function resolvePinnedRuntimeDependencies(
 			if (
 				installation?.manager === "pnpm" &&
 				(
-					await pnpmLocalBindings(installation.directory)
+					await pnpmLocalBindings(installation.directories)
 				).registryInstall(
 					installed.directory,
 					installed.location,
@@ -634,7 +646,7 @@ export async function resolvePinnedRuntimeDependencies(
 			// with the copy: pnpm did not install what is there now.
 			if (installation?.manager === "pnpm") {
 				const bindings = await pnpmLocalBindings(
-					installation.directory,
+					installation.directories,
 				);
 				const key = bindings.keyOf(
 					installed.directory,
@@ -653,7 +665,7 @@ export async function resolvePinnedRuntimeDependencies(
 			const recordedGit =
 				installation?.manager === "pnpm"
 					? (
-							await pnpmLocalBindings(installation.directory)
+							await pnpmLocalBindings(installation.directories)
 						).gitOrigin(
 							installed.directory,
 							installed.location,
@@ -695,7 +707,9 @@ export async function resolvePinnedRuntimeDependencies(
 		const pnpm = installedAt(installed.location);
 		if (
 			pnpm?.manager === "pnpm" &&
-			(await pnpmLocalBindings(pnpm.directory)).registryInstall(
+			(
+				await pnpmLocalBindings(pnpm.directories)
+			).registryInstall(
 				installed.directory,
 				installed.location,
 				installed.manifest,
@@ -753,8 +767,7 @@ export async function resolvePinnedRuntimeDependencies(
 			// postinstall step changed the copy since.
 			return matches === undefined
 				? "none"
-				: matches === true ||
-					  (matches === false && typeof integrity === "string")
+				: matches === true || matches === "changed"
 					? "agrees"
 					: "contradicts";
 		}
@@ -1220,14 +1233,17 @@ export async function resolvePinnedRuntimeDependencies(
 								version: candidate.version,
 							};
 							// pnpm's own record decides for a package it installed; npm's rules
-							// apply where pnpm's metadata does not describe the owner.
-							const pnpmBinding = await hasPnpmLocalBinding(
-								source.directory,
-								name,
-								installedSource,
-								pnpmFileRequest,
-								remoteRequest(name, edgeSpec),
-							);
+							// apply where pnpm's metadata does not describe the owner. A Git
+							// request's commit is checked against pnpm's record below.
+							const pnpmBinding = gitRequest(name, edgeSpec)
+								? undefined
+								: await hasPnpmLocalBinding(
+										source.directory,
+										name,
+										installedSource,
+										pnpmFileRequest,
+										remoteRequest(name, edgeSpec),
+									);
 							// pnpm's record of a registry copy is no local request's copy.
 							const candidateInstall = installedAt(
 								candidate.location,
@@ -1238,7 +1254,7 @@ export async function resolvePinnedRuntimeDependencies(
 								candidateInstall?.manager === "pnpm" &&
 								(
 									await pnpmLocalBindings(
-										candidateInstall.directory,
+										candidateInstall.directories,
 									)
 								).registryInstall(
 									installedSource.directory,
@@ -1290,7 +1306,9 @@ export async function resolvePinnedRuntimeDependencies(
 						// pnpm's record of a required local edge decides as for an
 						// optional one.
 						const pnpmBinding =
-							selected?.version && source.directory
+							selected?.version &&
+							source.directory &&
+							!gitRequest(name, edgeSpec)
 								? await hasPnpmLocalBinding(
 										source.directory,
 										name,
@@ -2093,7 +2111,7 @@ async function sourceMatches(
 	type: "file" | "directory",
 	installedDirectory: string,
 	recordedIntegrity?: unknown,
-): Promise<boolean | undefined | "unread"> {
+): Promise<boolean | undefined | "unread" | "changed"> {
 	// Only an absent source is no evidence; an unreadable one is an error.
 	const absent = (cause: unknown) => {
 		if (
@@ -2139,7 +2157,13 @@ async function sourceMatches(
 		return undefined;
 	// A source that disappeared before it was read says nothing.
 	if (bytes === undefined) return undefined;
-	return installedFromArchive(bytes, installedDirectory);
+	if (await installedFromArchive(bytes, installedDirectory))
+		return true;
+	// An archive that still has its recorded digest is what npm installed,
+	// even where the copy changed since; a folder is never checked against one.
+	return type === "file" && typeof recordedIntegrity === "string"
+		? "changed"
+		: false;
 }
 
 async function existingRealPath(
@@ -2271,8 +2295,7 @@ async function ownsLockOnlyLocalChild(
 					return (
 						matches === true ||
 						matches === undefined ||
-						(matches === false &&
-							typeof entry.integrity === "string")
+						matches === "changed"
 					);
 				})()))
 		);

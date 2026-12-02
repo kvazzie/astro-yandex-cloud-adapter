@@ -202,14 +202,19 @@ export async function readInstalledBindingPath(
 export async function readInstallationManagers(
 	appManifestPath: string,
 ): Promise<
-	(
-		installedLocation: string,
-	) => { directory: string; manager: "npm" | "pnpm" } | undefined
+	(installedLocation: string) =>
+		| {
+				directory: string;
+				directories: readonly string[];
+				manager: "npm" | "pnpm";
+		  }
+		| undefined
 > {
 	const inherited = new Map<string, "npm" | "pnpm">();
 	// A pnpm virtual store outside node_modules, such as the global virtual
-	// store, holds the slots of the node_modules folder that links to it.
-	const stores = new Map<string, string>();
+	// store, holds the slots of the node_modules folders that link to it,
+	// nearest first; each keeps its own lockfile.
+	const stores = new Map<string, string[]>();
 	for (const modules of createRequire(
 		appManifestPath,
 	).resolve.paths("package.json") ?? []) {
@@ -233,8 +238,11 @@ export async function readInstallationManagers(
 					const store =
 						configured &&
 						(await realpath(configured).catch(() => configured));
-					if (store && !stores.has(store))
-						stores.set(store, modules);
+					if (store)
+						stores.set(store, [
+							...(stores.get(store) ?? []),
+							modules,
+						]);
 				}
 				break;
 			} catch (cause) {
@@ -263,28 +271,29 @@ export async function readInstallationManagers(
 		let match:
 			| {
 					base: string;
-					directory: string;
+					directories: readonly string[];
 					manager: "npm" | "pnpm";
 			  }
 			| undefined;
 		const consider = (
 			base: string,
-			directory: string,
+			directories: readonly string[],
 			manager: "npm" | "pnpm",
 		) => {
 			if (
 				contains(base, installedLocation) &&
 				(match === undefined || base.length > match.base.length)
 			)
-				match = { base, directory, manager };
+				match = { base, directories, manager };
 		};
 		for (const [modules, manager] of inherited)
-			consider(modules, modules, manager);
+			consider(modules, [modules], manager);
 		for (const [store, modules] of stores)
 			consider(store, modules, "pnpm");
 		return (
 			match && {
-				directory: match.directory,
+				directory: match.directories[0]!,
+				directories: match.directories,
 				manager: match.manager,
 			}
 		);
@@ -902,7 +911,9 @@ export async function readPnpmLocalBindings(modules: string) {
 		const reference =
 			snapshots[ownerKey]?.optionalDependencies?.[slot] ??
 			snapshots[ownerKey]?.dependencies?.[slot];
-		if (!reference) return false;
+		// A readable lockfile can still hold a value pnpm never writes here.
+		if (typeof reference !== "string" || !reference)
+			return false;
 		// A link: reference has no lockfile key; pnpm links its folder, relative
 		// to the lockfile, in the owner's private slot.
 		if (reference.startsWith("link:")) {
@@ -1017,6 +1028,45 @@ export async function readPnpmLocalBindings(modules: string) {
 		keyOf: (directory: string, location: string) =>
 			locator(directory, location),
 	});
+}
+
+/**
+ * Reads the pnpm metadata of installations that share one virtual store, such
+ * as pnpm's global virtual store. Each installation's lockfile describes only
+ * the slots it linked, so the first one that records a folder answers for it.
+ */
+export async function readPnpmInstallationBindings(
+	directories: readonly string[],
+) {
+	const readers = await Promise.all(
+		directories.map((modules) => readPnpmLocalBindings(modules)),
+	);
+	const first = readers[0]!;
+	const recording = (directory: string, location: string) =>
+		readers.find(
+			(reader) =>
+				reader.keyOf(directory, location) !== undefined,
+		) ?? first;
+	return Object.assign(
+		(...args: Parameters<typeof first>) =>
+			recording(args[0], args[0])(...args),
+		{
+			gitOrigin: (...args: Parameters<typeof first.gitOrigin>) =>
+				recording(args[0], args[1]).gitOrigin(...args),
+			registryInstall: (
+				...args: Parameters<typeof first.registryInstall>
+			) => recording(args[0], args[1]).registryInstall(...args),
+			versionOf: (key: string) =>
+				readers
+					.map((reader) => reader.versionOf(key))
+					.find((version) => version !== undefined),
+			keyOf: (directory: string, location: string) =>
+				recording(directory, location).keyOf(
+					directory,
+					location,
+				),
+		},
+	);
 }
 
 async function findInstalledManifest(
