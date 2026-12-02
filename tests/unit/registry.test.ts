@@ -1,4 +1,11 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from "vitest";
 import { dirname, join, sep } from "node:path";
 import {
 	mkdir,
@@ -31,7 +38,19 @@ const selectionFields = [
 	"engines",
 ];
 
+// runNpm launches npm differently on Windows; the fixtures expect the POSIX
+// layout, and the Windows test sets its own platform.
+const hostPlatform = Object.getOwnPropertyDescriptor(
+	process,
+	"platform",
+)!;
+
+beforeEach(() => {
+	Object.defineProperty(process, "platform", { value: "linux" });
+});
+
 afterEach(() => {
+	Object.defineProperty(process, "platform", hostPlatform);
 	command.mockReset();
 	vi.unstubAllEnvs();
 });
@@ -913,6 +932,53 @@ describe("install registry metadata", () => {
 		);
 		await expect(
 			npmRegistry.resolve("child", "^1"),
+		).resolves.toMatchObject({ version: "1.1.0" });
+	});
+
+	it("selects again when the selected version's full row shows the requested tag moved", async () => {
+		// beta moves from 1.0.0 to 1.1.0 between the tag read and the exact read
+		// of 1.0.0; npm view repeats the new tags in that full row.
+		let moved = false;
+		command.mockImplementation(
+			(_file: string, args: string[]) => {
+				if (args[0] === "config")
+					return Promise.resolve({
+						stdout: "latest\n",
+						stderr: "",
+					});
+				const tags = {
+					latest: "1.0.0",
+					beta: moved ? "1.1.0" : "1.0.0",
+				};
+				const row = (version: string) => ({
+					version,
+					"dist-tags": tags,
+					dist: {
+						tarball: `https://registry.example.test/child-${version}.tgz`,
+					},
+				});
+				if (args.includes("child@1.0.0")) {
+					moved = true;
+					return Promise.resolve({
+						stdout: JSON.stringify({
+							...row("1.0.0"),
+							"dist-tags": { latest: "1.0.0", beta: "1.1.0" },
+						}),
+					});
+				}
+				if (args.includes("child@1.1.0"))
+					return Promise.resolve({
+						stdout: JSON.stringify(row("1.1.0")),
+					});
+				return Promise.resolve({
+					stdout: JSON.stringify(
+						row(tagRead(args) ? tags.latest : tags.beta),
+					),
+				});
+			},
+		);
+		await expect(
+			npmRegistry.resolve("child", "beta"),
 		).resolves.toMatchObject({ version: "1.1.0" });
 	});
 

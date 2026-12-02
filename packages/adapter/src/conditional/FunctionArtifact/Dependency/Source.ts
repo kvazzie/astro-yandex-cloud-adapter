@@ -569,10 +569,14 @@ async function readRegularFile(
 /**
  * Reads a regular file and the modification time of those same contents
  * through one handle, so a replacement in between cannot pair them wrongly.
+ * A file rewritten in place during the read is marked changed: its contents
+ * may be newer than the time taken before reading.
  */
 async function readRegularFileWithTime(
 	path: string,
-): Promise<{ text: string; mtimeMs: number } | false> {
+): Promise<
+	{ text: string; mtimeMs: number; changed: boolean } | false
+> {
 	const handle = await open(
 		path,
 		constants.O_RDONLY | (constants.O_NONBLOCK ?? 0),
@@ -581,7 +585,14 @@ async function readRegularFileWithTime(
 		const before = await handle.stat();
 		if (!before.isFile()) return false;
 		const text = await handle.readFile("utf8");
-		return { text, mtimeMs: before.mtimeMs };
+		const after = await handle.stat();
+		return {
+			text,
+			mtimeMs: after.mtimeMs,
+			changed:
+				before.mtimeMs !== after.mtimeMs ||
+				before.size !== after.size,
+		};
 	} finally {
 		await handle.close();
 	}
@@ -713,6 +724,7 @@ export async function readPnpmLocalBindings(modules: string) {
 		>;
 		importers?: Record<string, Edges>;
 		snapshots?: Record<string, Edges>;
+		overrides?: unknown;
 	} | null;
 	type Edges = {
 		dependencies?: Record<string, string | { version?: string }>;
@@ -737,6 +749,9 @@ export async function readPnpmLocalBindings(modules: string) {
 			// A pipe or device where pnpm writes its lockfile describes nothing.
 			if (read === false)
 				return { lock: null, mtimeMs: -Infinity };
+			// pnpm is rewriting this lockfile now, so it is the newest record,
+			// but the contents read may mix two versions.
+			if (read.changed) return { lock: null, mtimeMs: Infinity };
 			// A lockfile pnpm did not finish writing describes nothing.
 			try {
 				return {
@@ -750,12 +765,22 @@ export async function readPnpmLocalBindings(modules: string) {
 			// A file where pnpm keeps its folder leaves no lockfile either, and
 			// one the build cannot read is no evidence: an edge that needs it
 			// gets no binding, while registry pins proceed.
+			const code = (cause as NodeJS.ErrnoException).code ?? "";
 			if (
-				!["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes(
-					(cause as NodeJS.ErrnoException).code ?? "",
-				)
+				!["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes(code)
 			)
 				throw cause;
+			if (code === "EACCES" || code === "EPERM")
+				// An unreadable lockfile still competes by its time, so it can
+				// hide an older one without supplying evidence itself.
+				try {
+					return {
+						lock: null,
+						mtimeMs: (await stat(path)).mtimeMs,
+					};
+				} catch {
+					return undefined;
+				}
 			return undefined;
 		}
 	};
@@ -1199,6 +1224,8 @@ export async function readPnpmLocalBindings(modules: string) {
 		remoteOrigin,
 		registryInstall,
 		versionOf,
+		/** The override rules pnpm applied, as its lockfile records them. */
+		overrides: lock?.overrides,
 		/** pnpm's lockfile key for an installed folder, in either linker. */
 		keyOf: (directory: string, location: string) =>
 			locator(directory, location),
@@ -1238,6 +1265,8 @@ export async function readPnpmInstallationBindings(
 				readers
 					.map((reader) => reader.versionOf(key))
 					.find((version) => version !== undefined),
+			/** The nearest installation's recorded override rules. */
+			overrides: first.overrides,
 			/**
 			 * The version recorded for a key by the lockfile that located the
 			 * folder: installations sharing a store can reuse a key for
@@ -1662,6 +1691,15 @@ export function parseRuntimeRequirement(
 			return { name, requirement: reference, local: true };
 		if (reference.startsWith(".")) return { name, local: true };
 		const separator = reference.lastIndexOf("@");
+		// pnpm 10.34.9 reads an alias's "^", "~" or empty suffix as "*".
+		if (
+			separator > 0 &&
+			["^", "~"].includes(reference.slice(separator + 1))
+		)
+			return {
+				name: reference.slice(0, separator),
+				local: true,
+			};
 		if (
 			separator > 0 &&
 			semver.validRange(reference.slice(separator + 1))

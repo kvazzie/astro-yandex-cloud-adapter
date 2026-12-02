@@ -277,6 +277,17 @@ export async function traceRuntimeDependencies(
         (info) => info.isFile(),
         () => false,
       );
+    const target = join(root, request.slice(packageName.length));
+    // require tries the request as a file, such as node_modules/plugin.js,
+    // before any folder of that name.
+    if (cjs)
+      for (const path of [
+        target,
+        `${target}.js`,
+        `${target}.json`,
+        `${target}.node`,
+      ])
+        if (await isFile(path)) return true;
     const isFolder =
       [...planned.keys()].some((path) => path.startsWith(root + sep)) ||
       (await stat(root).then(
@@ -285,12 +296,7 @@ export async function traceRuntimeDependencies(
       ));
     if (!isFolder) return false;
     if (!cjs) return true;
-    const target = join(root, request.slice(packageName.length));
     for (const path of [
-      target,
-      `${target}.js`,
-      `${target}.json`,
-      `${target}.node`,
       join(target, "index.js"),
       join(target, "index.json"),
       join(target, "index.node"),
@@ -307,42 +313,59 @@ export async function traceRuntimeDependencies(
   ): Promise<boolean> => {
     const packageName = barePackageName(request);
     if (packageName === undefined) return false;
-    for (let directory = dirname(from); ; directory = dirname(directory)) {
-      if (basename(directory) !== "node_modules") {
-        const text = await manifestText(
-          join(directory, "node_modules", packageName, "package.json"),
-        );
+    // Whether these exports select a target that is not a "./" path.
+    const invalidIn = (exports: unknown) => {
+      if (exports === undefined || exports === null) return false;
+      const map =
+        typeof exports === "string" ||
+        Array.isArray(exports) ||
+        (typeof exports === "object" &&
+          !Object.keys(exports).some((key) => key.startsWith(".")))
+          ? { ".": exports }
+          : exports;
+      const target = selectImport(
+        map,
+        `.${request.slice(packageName.length)}`,
+        new Set([
+          "node",
+          "node-addons",
+          "module-sync",
+          cjs ? "require" : "import",
+          "default",
+        ]),
+      );
+      return typeof target === "string" && !target.startsWith("./");
+    };
+    const parse = (text: string) =>
+      JSON.parse(text.replace(/^\uFEFF/, "")) as {
+        name?: unknown;
+        exports?: unknown;
+      };
+    try {
+      // Node resolves a package's own name through its exports first, as
+      // when an imports map names its declaring package.
+      for (let directory = dirname(from); ; directory = dirname(directory)) {
+        if (basename(directory) === "node_modules") break;
+        const text = await manifestText(join(directory, "package.json"));
         if (text !== undefined) {
-          try {
-            const { exports } = JSON.parse(text.replace(/^\uFEFF/, "")) as {
-              exports?: unknown;
-            };
-            if (exports === undefined || exports === null) return false;
-            const map =
-              typeof exports === "string" ||
-              Array.isArray(exports) ||
-              (typeof exports === "object" &&
-                !Object.keys(exports).some((key) => key.startsWith(".")))
-                ? { ".": exports }
-                : exports;
-            const target = selectImport(
-              map,
-              `.${request.slice(packageName.length)}`,
-              new Set([
-                "node",
-                "node-addons",
-                "module-sync",
-                cjs ? "require" : "import",
-                "default",
-              ]),
-            );
-            return typeof target === "string" && !target.startsWith("./");
-          } catch {
-            return false;
-          }
+          const { name, exports } = parse(text);
+          if (name === packageName && exports !== undefined && exports !== null)
+            return invalidIn(exports);
+          break;
         }
+        if (dirname(directory) === directory) break;
       }
-      if (dirname(directory) === directory) return false;
+      for (let directory = dirname(from); ; directory = dirname(directory)) {
+        if (basename(directory) !== "node_modules") {
+          const text = await manifestText(
+            join(directory, "node_modules", packageName, "package.json"),
+          );
+          if (text !== undefined) return invalidIn(parse(text).exports);
+        }
+        if (dirname(directory) === directory) return false;
+      }
+    } catch {
+      return false;
     }
   };
   // A manifest as the artifact will hold it: planned text, bytes or a copy.
@@ -770,17 +793,6 @@ export async function traceRuntimeDependencies(
   });
   // On Windows nft keeps a path on another drive than its base absolute.
   const absolute = (path: string) => (isAbsolute(path) ? path : join(root, path));
-  const traced = new Set<string>();
-  const parentsOf = new Map<string, readonly string[]>();
-  for (const path of fileList) {
-    const file = absolute(path);
-    const parents = [...(reasons.get(path)?.parents ?? [])].map(absolute);
-    // A server file loaded from outside the server output, such as by a local
-    // package, still needs its edge for archive validation.
-    if (inServer(file) && parents.every(inServer)) continue;
-    traced.add(file);
-    parentsOf.set(file, parents);
-  }
   // Imports count only from files loaded as modules, not from assets read as text.
   const modules = new Set<string>();
   const pending = await Promise.all(entries.map(canonical));
@@ -791,6 +803,26 @@ export async function traceRuntimeDependencies(
     pending.push(
       ...(await Promise.all([...(moduleEdges.get(path) ?? [])].map(canonical))),
     );
+  }
+  const traced = new Set<string>();
+  const parentsOf = new Map<string, readonly string[]>();
+  for (const path of fileList) {
+    const file = absolute(path);
+    const parents = [...(reasons.get(path)?.parents ?? [])].map(absolute);
+    // A server file loaded from outside the server output, such as by a local
+    // package, still needs its edge for archive validation.
+    if (inServer(file) && parents.every(inServer)) continue;
+    // nft also analyzes a JavaScript file read as text; what only that
+    // analysis reaches is never loaded, while the text file itself is read.
+    if (
+      !modules.has(await canonical(file)) &&
+      !(await Promise.all(parents.map(canonical))).some((parent) =>
+        modules.has(parent),
+      )
+    )
+      continue;
+    traced.add(file);
+    parentsOf.set(file, parents);
   }
   // Node selects the format of an imported extensionless file from its package
   // scope, as for .js files, but nft emits that package.json only for .js files.

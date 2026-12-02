@@ -64,6 +64,7 @@ import {
 import {
 	ApplicationOverrides,
 	applicationDependencyRequirement,
+	PnpmOverrides,
 } from "./.overrides.ts";
 
 interface DependencySource {
@@ -225,6 +226,11 @@ export async function resolvePinnedRuntimeDependencies(
 		string,
 		ReturnType<typeof readPnpmInstallationBindings>
 	>();
+	const pnpmOverrides = async (directories: readonly string[]) =>
+		new PnpmOverrides(
+			(await pnpmLocalBindings(directories)).overrides,
+			dirname(directories[0]!),
+		);
 	const pnpmLocalBindings = (directories: readonly string[]) => {
 		const id = directories.join("\0");
 		let lookup = pnpmBindings.get(id);
@@ -1017,6 +1023,8 @@ export async function resolvePinnedRuntimeDependencies(
 		Promise<{
 			metadata: RegistryVersionMetadata;
 			children: Child[];
+			/** Bundled children's peers that the emitted ancestors must supply. */
+			externalPeers: ReturnType<typeof externalBundledPeers>;
 		}>
 	>();
 	const bundlePeers = new Map<
@@ -1197,6 +1205,9 @@ export async function resolvePinnedRuntimeDependencies(
 					);
 
 				const children: Child[] = [];
+				const externalPeers: ReturnType<
+					typeof externalBundledPeers
+				> = [];
 				const ranges = new Map<
 					string,
 					{ range: string; optional: boolean; peer: boolean }
@@ -1230,9 +1241,36 @@ export async function resolvePinnedRuntimeDependencies(
 				for (const [name, { range, optional, peer }] of [
 					...ranges,
 				].sort(([a], [b]) => compareNames(a, b))) {
-					const override = (
-						source.overrides ?? overrides
-					).forDependency(name, range);
+					// pnpm applies its recorded overrides while reading the installed
+					// manifest, which keeps the declared range; npm's overrides say
+					// nothing about a pnpm installation.
+					const installation = source.directory
+						? installedAt(source.location ?? source.directory)
+						: undefined;
+					let override: ReturnType<
+						ApplicationOverrides["forDependency"]
+					>;
+					if (installation?.manager === "pnpm") {
+						const spec = (
+							await pnpmOverrides(installation.directories)
+						).forDependency(
+							{
+								name: source.registryName ?? packageName,
+								version: source.version,
+							},
+							name,
+							range,
+						);
+						// A "-" override removes the dependency.
+						if (spec === undefined) continue;
+						override = {
+							spec,
+							context: source.overrides ?? overrides,
+						};
+					} else
+						override = (
+							source.overrides ?? overrides
+						).forDependency(name, range);
 					let locked =
 						!source.directory && source.lockLocation
 							? findActiveLockedChild(source.lockLocation, name)
@@ -1280,10 +1318,17 @@ export async function resolvePinnedRuntimeDependencies(
 									if (!optional) throw cause;
 									return undefined;
 								});
+					// Only a copy inside the bundling package came from its archive; a
+					// listed member the archive omitted resolves like any dependency.
 					const inBundle = Boolean(
 						installed &&
 						!peer &&
-						(bundleMember ||
+						((bundleMember &&
+							source.directory &&
+							bundleRelativePath(
+								source.directory,
+								installed.directory,
+							) !== undefined) ||
 							(source.inBundle &&
 								source.bundleRoot &&
 								bundleRelativePath(
@@ -1650,8 +1695,13 @@ export async function resolvePinnedRuntimeDependencies(
 						const provider = children.find(
 							(edge) => edge.name === name && !edge.optional,
 						);
+						// Without an own provider, Node looks the peer up from where the
+						// owner is emitted; that is checked once every node is placed.
+						if (!provider) {
+							externalPeers.push({ child, name, range });
+							continue;
+						}
 						if (
-							!provider ||
 							!satisfiesRequirement(name, range, {
 								name: provider.source.registryName ?? name,
 								version: provider.source.version,
@@ -1662,7 +1712,7 @@ export async function resolvePinnedRuntimeDependencies(
 							);
 					}
 				}
-				return { metadata, children };
+				return { metadata, children, externalPeers };
 			})();
 			resolvedSources.set(key, result);
 		}
@@ -2025,6 +2075,37 @@ export async function resolvePinnedRuntimeDependencies(
 			dependency.optionalDependencies = optionalDependencies;
 		if (Object.keys(peerDependencies).length)
 			dependency.peerDependencies = peerDependencies;
+	}
+	// A bundled child's external peer binds the nearest emitted package of that
+	// name, searched upward from its owner as Node does.
+	for (const [location, { source, dependency }] of nodes) {
+		const { externalPeers } = await resolveSource(
+			dependency.name,
+			source,
+		);
+		for (const { child, name, range } of externalPeers) {
+			let provider: DependencySource | undefined;
+			for (
+				let scope = location;
+				;
+				scope = parentLocation(scope)
+			) {
+				provider = nodes.get(
+					packageLocation(scope, name),
+				)?.source;
+				if (provider || !scope) break;
+			}
+			if (
+				!provider ||
+				!satisfiesRequirement(name, range, {
+					name: provider.registryName ?? name,
+					version: provider.version,
+				})
+			)
+				throw new Error(
+					`The install dependency strategy cannot pin ${dependency.name}: bundled ${child} needs external peer ${name}@${range}. Declare that peer on the bundle owner or install the owner before building.`,
+				);
+		}
 	}
 	// Required reachability is per location: an optional discovery cannot demote a required edge.
 	const required = new Set<string>();

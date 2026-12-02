@@ -1,4 +1,5 @@
 import type { PackageJson } from "pkg-types";
+import { isAbsolute, join } from "node:path";
 import npa from "npm-package-arg";
 import semver from "semver";
 import { parseRegistryRequirement } from "./Registry.ts";
@@ -159,5 +160,128 @@ export class ApplicationOverrides {
 			// npm uses the override root for matched edges, including * rules.
 			useOverrideBase: true,
 		};
+	}
+}
+
+/** pnpm 10's isIntersectingRange: no selector range matches every request. */
+function intersecting(
+	selector: string | undefined,
+	requested: string,
+) {
+	return (
+		!selector ||
+		requested === selector ||
+		(semver.validRange(requested) !== null &&
+			semver.validRange(selector) !== null &&
+			semver.intersects(requested, selector))
+	);
+}
+
+type PnpmSelector = { name: string; range?: string };
+
+/** pnpm's parseWantedDependency for an override selector side. */
+function pnpmSelector(
+	selector: string,
+): PnpmSelector | undefined {
+	const split = selector.indexOf("@", 1);
+	const name =
+		split === -1 ? selector : selector.slice(0, split);
+	if (!/^(?:@[^/@\s]+\/)?[^/@\s]+$/.test(name)) return undefined;
+	return split === -1
+		? { name }
+		: { name, range: selector.slice(split + 1) };
+}
+
+/**
+ * The override rules pnpm 10 applied while reading each installed manifest,
+ * as its lockfile records them. pnpm keeps the declared range in the
+ * installed manifest, so its edges are checked against these rules instead
+ * of npm's overrides.
+ */
+export class PnpmOverrides {
+	private readonly rules: {
+		parent?: PnpmSelector;
+		target: PnpmSelector;
+		value: string;
+	}[];
+	private readonly root: string;
+	constructor(recorded: unknown, root: string) {
+		this.root = root;
+		this.rules =
+			recorded &&
+			typeof recorded === "object" &&
+			!Array.isArray(recorded)
+				? Object.entries(recorded).flatMap(
+						([selector, value]) => {
+							if (typeof value !== "string") return [];
+							// pnpm's DELIMITER_REGEX: ">" after a name or range character.
+							const delimiter = selector.search(/[^ |@]>/);
+							const parent =
+								delimiter === -1
+									? undefined
+									: pnpmSelector(
+											selector.slice(0, delimiter + 1),
+										);
+							const target = pnpmSelector(
+								delimiter === -1
+									? selector
+									: selector.slice(delimiter + 2),
+							);
+							if (!target || (delimiter !== -1 && !parent))
+								return [];
+							return [{ parent, target, value }];
+						},
+					)
+				: [];
+	}
+	/**
+	 * The request pnpm resolved for a dependency of the named package, or
+	 * undefined when an override removed it.
+	 */
+	forDependency(
+		parent: { name?: string; version?: string },
+		name: string,
+		requested: string,
+	): string | undefined {
+		const matching = (rules: typeof this.rules) =>
+			rules
+				.filter(
+					({ target }) =>
+						target.name === name &&
+						intersecting(target.range, requested),
+				)
+				// pnpm's pickMostSpecificVersionOverride.
+				.sort((a, b) =>
+					intersecting(
+						b.target.range ?? "",
+						a.target.range ?? "",
+					)
+						? -1
+						: 1,
+				)[0];
+		const rule =
+			matching(
+				this.rules.filter(
+					(rule) =>
+						rule.parent !== undefined &&
+						rule.parent.name === parent.name &&
+						(!rule.parent.range ||
+							(parent.version !== undefined &&
+								semver.satisfies(
+									parent.version,
+									rule.parent.range,
+								))),
+				),
+			) ??
+			matching(
+				this.rules.filter((rule) => rule.parent === undefined),
+			);
+		if (!rule) return requested;
+		if (rule.value === "-") return undefined;
+		// pnpm resolves a relative local target from the workspace root.
+		const local = /^(file|link):(.*)$/.exec(rule.value);
+		return local && !isAbsolute(local[2]!)
+			? `${local[1]}:${join(this.root, local[2]!)}`
+			: rule.value;
 	}
 }

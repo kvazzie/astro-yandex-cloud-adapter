@@ -327,7 +327,8 @@ async function fetchRegistryMetadata(
 	} else {
 		// The selected version's full row must still rank as the candidate row
 		// did; a deprecation or engines change in between makes the reads
-		// incoherent, so the selection runs again.
+		// incoherent, so the selection runs again. npm view repeats the tags in
+		// that row, so an explicitly requested tag must still name the version.
 		for (let attempt = 1; ; attempt++) {
 			const selected = await selectRegistryVersion(
 				packageName,
@@ -343,12 +344,18 @@ async function fetchRegistryMetadata(
 				.flat()
 				.find((entry) => entry.version === version);
 			const ranked = selected?.row;
+			const moved =
+				metadata !== undefined &&
+				isRegistryTag(requirement) &&
+				(metadata["dist-tags"]?.[requirement] ?? version) !==
+					version;
 			if (
 				!metadata ||
-				!ranked ||
-				(Boolean(ranked.deprecated) ===
-					Boolean(metadata.deprecated) &&
-					enginesAllow(ranked) === enginesAllow(metadata))
+				(!moved &&
+					(!ranked ||
+						(Boolean(ranked.deprecated) ===
+							Boolean(metadata.deprecated) &&
+							enginesAllow(ranked) === enginesAllow(metadata))))
 			)
 				break;
 			if (attempt === 3)
