@@ -37,7 +37,8 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 	const readString = (field: Buffer) =>
 		field.toString("utf8").replace(/\0.*$/s, "");
 	let nextPath: string | undefined;
-	// npm applies a PAX size record to the following entry, as it does a path.
+	// npm applies a PAX size record to the following entry, as it does a path;
+	// node-tar keeps it, merged with later metadata, until a non-metadata entry.
 	let nextSize: number | undefined;
 	// A global PAX header's size applies to every later entry; its path does
 	// not, as node-tar 6.2.1 skips it.
@@ -93,7 +94,6 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 					: /^[0-7]+$/.test(sizeField)
 						? Number.parseInt(sizeField, 8)
 						: NaN));
-		nextSize = undefined;
 		const start = offset + 512;
 		if (!Number.isSafeInteger(size) || start + size > tar.length)
 			throw new Error("Invalid npm tarball entry size.");
@@ -102,35 +102,27 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 		const type = header[156];
 		if (type === 120 || type === 88 || type === 103) {
 			const global = type === 103;
-			// POSIX extended path metadata, for the next entry or, globally, all
-			for (let i = 0; i < contents.length;) {
-				const space = contents.indexOf(32, i);
-				const length =
-					space > i
-						? Number(contents.toString("ascii", i, space))
-						: NaN;
-				if (
-					!Number.isSafeInteger(length) ||
-					length <= space - i + 1 ||
-					i + length > contents.length
-				)
-					throw new Error("Invalid npm tarball path metadata.");
-				const field = contents.toString(
-					"utf8",
-					space + 1,
-					i + length - 1,
-				);
-				if (field.startsWith("path=") && !global)
-					nextPath = field.slice(5);
-				if (field.startsWith("size=")) {
-					const value = field.slice(5);
-					const parsed = /^\d+$/.test(value)
-						? Number(value)
+			// POSIX extended metadata, for the next entry or, globally, all.
+			// node-tar 6.2.1 reads it line by line and skips any line whose
+			// length prefix does not match, such as trailing NUL padding.
+			for (const line of contents
+				.toString("utf8")
+				.replace(/\n$/, "")
+				.split("\n")) {
+				const length = Number.parseInt(line, 10);
+				if (length !== Buffer.byteLength(line) + 1) continue;
+				const [key, ...value] = line
+					.slice(`${length} `.length)
+					.split("=");
+				if (key === "path" && !global)
+					nextPath = value.join("=");
+				if (key === "size") {
+					const parsed = /^[0-9]+$/.test(value.join("="))
+						? Number(value.join("="))
 						: NaN;
 					if (global) globalSize = parsed;
 					else nextSize = parsed;
 				}
-				i += length;
 			}
 			continue;
 		}
@@ -139,6 +131,7 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 			nextPath = readString(contents);
 			continue;
 		}
+		nextSize = undefined;
 		// Only a POSIX ustar header has a filename prefix; an old GNU header
 		// keeps timestamps there.
 		const prefix =
@@ -181,12 +174,43 @@ function strippedName(name: string): string {
 
 /** The files npm extracts, by their path inside the package. */
 function packedFiles(bytes: Buffer): Map<string, Buffer> {
+	return extractedFiles(packedEntries(bytes)).files;
+}
+
+/**
+ * The files pacote extracts from tar entries, by their path inside the
+ * package, and whether any entry names a path outside it. pacote renames a
+ * .gitignore to .npmignore unless a .npmignore entry with the same full name
+ * came before it, then strips the first component; a later entry for the
+ * same extracted path replaces an earlier one.
+ */
+function extractedFiles(entries: [string, Buffer][]): {
+	files: Map<string, Buffer>;
+	escapes: boolean;
+} {
 	const files = new Map<string, Buffer>();
-	for (const [name, contents] of packedEntries(bytes)) {
-		const inner = extractedPath(strippedName(name));
-		if (inner !== undefined) files.set(inner, contents);
+	const ignores = new Set<string>();
+	let escapes = false;
+	for (const [raw, contents] of entries) {
+		// node-tar hands pacote Windows names with "/" separators.
+		const name =
+			process.platform === "win32"
+				? raw.replaceAll("\\", "/")
+				: raw;
+		const base = posix.basename(name);
+		let entry = name;
+		if (base === ".npmignore") ignores.add(name);
+		else if (base === ".gitignore") {
+			entry = name.replace(/\.gitignore$/, ".npmignore");
+			if (ignores.has(entry)) continue;
+		}
+		const stripped = strippedName(entry);
+		if (stripped.split(segmentSeparator).includes(".."))
+			escapes = true;
+		const target = extractedPath(stripped);
+		if (target !== undefined) files.set(target, contents);
 	}
-	return files;
+	return { files, escapes };
 }
 
 /**
@@ -221,32 +245,10 @@ export async function installedFromArchive(
 	} catch {
 		return false;
 	}
-	// pacote renames a .gitignore to .npmignore unless a .npmignore entry with
-	// the same full name came before it, then strips the first component; a
-	// later entry for the same extracted path replaces an earlier one.
-	const extracted = new Map<string, Buffer>();
-	const ignores = new Set<string>();
-	for (const [raw, contents] of entries) {
-		// node-tar hands pacote Windows names with "/" separators.
-		const name =
-			process.platform === "win32"
-				? raw.replaceAll("\\", "/")
-				: raw;
-		const base = posix.basename(name);
-		let entry = name;
-		if (base === ".npmignore") ignores.add(name);
-		else if (base === ".gitignore") {
-			entry = name.replace(/\.gitignore$/, ".npmignore");
-			if (ignores.has(entry)) continue;
-		}
-		const stripped = strippedName(entry);
-		// npm extracts nothing outside the package; such an archive is not
-		// this copy's.
-		if (stripped.split(segmentSeparator).includes(".."))
-			return false;
-		const target = extractedPath(stripped);
-		if (target !== undefined) extracted.set(target, contents);
-	}
+	const { files: extracted, escapes } = extractedFiles(entries);
+	// npm extracts nothing outside the package; such an archive is not this
+	// copy's.
+	if (escapes) return false;
 	if (!extracted.has("package.json")) return false;
 	const root = await realpath(directory).catch(() => undefined);
 	if (root === undefined) return false;
@@ -347,8 +349,6 @@ export function externalBundledPeers(
 		for (const [name, range] of Object.entries(
 			metadata.peerDependencies ?? {},
 		)) {
-			if (metadata.peerDependenciesMeta?.[name]?.optional)
-				continue;
 			let scope = child;
 			let provider: RegistryVersionMetadata | undefined;
 			while (true) {
@@ -369,7 +369,12 @@ export function externalBundledPeers(
 				throw new Error(
 					`Bundled ${child} requires ${name}@${range}, but its archive supplies ${(provider as { name?: string }).name ?? name}@${version}.`,
 				);
-			if (!version) required.push({ child, name, range });
+			// An optional peer may be absent, but a bundled provider must match.
+			if (
+				!version &&
+				!metadata.peerDependenciesMeta?.[name]?.optional
+			)
+				required.push({ child, name, range });
 		}
 	return required;
 }

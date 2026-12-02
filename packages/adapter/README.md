@@ -182,12 +182,9 @@ cases:
 - an inline `createRequire(import.meta.url)("pkg")` call;
 - `import()` or `require()` with a computed specifier, such as
   `import(process.env.PLUGIN)`;
-- files reached only through `require.resolve` or `import.meta.resolve`;
+- files reached only through `require.resolve` or `import.meta.resolve` with a
+  computed argument;
 - a loader chosen at runtime, such as `flag ? moduleA : moduleB`.
-- a package reached through an `imports` pattern such as
-  `"#lib/*": "pkg/*"`, or through an `imports` fallback array.
-- a local package export target with percent-encoded characters, such as
-  `./my%20entry.mjs`, whose actual file tracing does not check.
 
 With `dependencyStrategy: "install"`, list such packages in
 `includeDependencies` so they are pinned in the lockfile:
