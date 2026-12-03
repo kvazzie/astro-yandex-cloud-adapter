@@ -1,5 +1,5 @@
 import type { Stats } from "node:fs";
-import { readFile, readdir, readlink, realpath, stat } from "node:fs/promises";
+import { readdir, readlink, realpath, stat } from "node:fs/promises";
 import { parse as parseModule } from "acorn";
 import { createRequire, isBuiltin } from "node:module";
 import {
@@ -17,15 +17,16 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { nodeFileTrace, resolve } from "@vercel/nft";
 
 import type { PlannedFile } from "../.types.ts";
+import { readFileText, readRegularBytes } from "./Source.ts";
 
 /** Runtime files and packages that the emitted server can load. */
 export interface RuntimeTrace {
   /** Packages that emitted server files load directly. */
   readonly packages: ReadonlySet<string>;
   /**
-   * The folder whose node_modules supplied a direct package that require did
-   * not load from the nearest folder of its name, by package name, or null
-   * when the server loads two installed copies.
+   * The folder whose node_modules supplied the installed copy of a direct
+   * package that the server loads, by package name, or null when it loads two
+   * copies. A package whose copy the trace did not find has no entry.
    */
   readonly bindings: ReadonlyMap<string, string | null>;
   /**
@@ -152,7 +153,7 @@ export async function traceRuntimeDependencies(
       const text =
         file?.contents ??
         (file?.binaryContents === undefined
-          ? await readFile(file?.from ?? path, "utf8").catch(() => undefined)
+          ? await readFileText(file?.from ?? path).catch(() => undefined)
           : Buffer.from(file.binaryContents).toString("utf8"));
       if (text !== undefined) {
         try {
@@ -296,6 +297,7 @@ export async function traceRuntimeDependencies(
             // to farther ones, as Node does, whose exports this hook selects.
             const found = await requireFrom(
               join(root, request.slice(packageName.length)),
+              folderOnly(request),
             );
             if (found) return found;
             if (await hasFolder(root)) passed.push(await canonical(root));
@@ -321,6 +323,8 @@ export async function traceRuntimeDependencies(
   // names without an extension, such as a file called index, and look farther.
   const requireFrom = async (
     target: string,
+    // The request names the folder alone, not a file beside it.
+    onlyFolder: boolean,
   ): Promise<
     | { path: string; manifest?: string; main?: true }
     | { blocked: true }
@@ -341,8 +345,7 @@ export async function traceRuntimeDependencies(
       return undefined;
     };
     const folder = resolvePath(target);
-    // A trailing separator names the folder alone.
-    const file = /[\\/]$/.test(target)
+    const file = onlyFolder
       ? undefined
       : await first([
           folder,
@@ -496,7 +499,7 @@ export async function traceRuntimeDependencies(
     return (
       file?.contents ??
       (file?.binaryContents === undefined
-        ? await readFile(file?.from ?? path, "utf8").catch(() => undefined)
+        ? await readFileText(file?.from ?? path).catch(() => undefined)
         : Buffer.from(file.binaryContents).toString("utf8"))
     );
   };
@@ -648,38 +651,26 @@ export async function traceRuntimeDependencies(
   const imports: {
     name: string;
     parent: string;
-    loaded?: { copy: string; binding?: string };
+    loaded?: { copy: string; binding: string };
   }[] = [];
   // The installed copy a bare request loads a file from, and the folder whose
-  // node_modules holds it, if that is not the first with a manifest that a
-  // lookup from the module itself finds.
+  // node_modules holds it.
   const loadedCopy = async (
     name: string,
-    parent: string,
     base: string,
     target: string,
-  ): Promise<{ copy: string; binding?: string } | undefined> => {
+  ): Promise<{ copy: string; binding: string } | undefined> => {
     const real = await canonical(target);
-    const folders = (from: string) => {
-      const found: string[] = [];
-      for (let directory = dirname(from); ; directory = dirname(directory)) {
-        if (basename(directory) !== "node_modules") found.push(directory);
-        if (dirname(directory) === directory) return found;
+    for (let directory = dirname(base); ; directory = dirname(directory)) {
+      if (basename(directory) !== "node_modules") {
+        const copy = await realpath(join(directory, "node_modules", name)).catch(
+          () => undefined,
+        );
+        if (copy !== undefined && real.startsWith(copy + sep))
+          return { copy, binding: directory };
       }
-    };
-    for (const directory of folders(base)) {
-      const copy = await realpath(join(directory, "node_modules", name)).catch(
-        () => undefined,
-      );
-      if (copy === undefined || !real.startsWith(copy + sep)) continue;
-      for (const nearest of folders(parent)) {
-        const manifest = join(nearest, "node_modules", name, "package.json");
-        if (nearest === directory) return { copy };
-        if ((await manifestText(manifest)) !== undefined) break;
-      }
-      return { copy, binding: directory };
+      if (dirname(directory) === directory) return undefined;
     }
-    return undefined;
   };
   // Module loads go through resolve; assets read through new URL() do not.
   const moduleEdges = new Map<string, Set<string>>();
@@ -760,6 +751,10 @@ export async function traceRuntimeDependencies(
     // Node loads a builtin that the imports map selects, such as fs from
     // ["fs", "./fallback.mjs"]; nft would select again from the mapping and
     // trace the fallback. nft resolves a builtin to node:<name> and skips it.
+    // require turns the same selection into a file URL and fails, without
+    // trying the array's next entry.
+    if (selection && isBuiltin(selection.target) && cjsResolve)
+      throw new Error(`Cannot require ${specifier} as a builtin`);
     if (selection && isBuiltin(selection.target))
       return selection.target.startsWith("node:")
         ? selection.target
@@ -829,15 +824,15 @@ export async function traceRuntimeDependencies(
     // never reaches, or trace every conditional target at once.
     const passed: string[] = [];
     // A require of a path tries the file, then the folder's main and index,
-    // from the resolver's base. "." and ".." name a folder, as "/" does.
+    // from the resolver's base.
     const required =
       cjsResolve &&
       !selection &&
       (isAbsolute(scoped.request) || /^\.{1,2}(?:\/|$)/.test(scoped.request));
     const selected = required
       ? await requireFrom(
-          resolvePath(dirname(scoped.parent), scoped.request) +
-            (/(?:^|\/)\.{0,2}$/.test(scoped.request) ? sep : ""),
+          resolvePath(dirname(scoped.parent), scoped.request),
+          folderOnly(scoped.request),
         )
       : await exportsFallback(scoped.request, scoped.parent, cjsResolve, passed);
     // A folder's index loads without the manifest beside it; only a main
@@ -889,7 +884,7 @@ export async function traceRuntimeDependencies(
       imports.push({
         name,
         parent,
-        loaded: await loadedCopy(name, parent, base, [resolved].flat()[0]!),
+        loaded: await loadedCopy(name, base, [resolved].flat()[0]!),
       });
     // An imports map naming a package needs that package's binding, even
     // when its installed folder links into the server output.
@@ -903,12 +898,7 @@ export async function traceRuntimeDependencies(
       imports.push({
         name: mapped,
         parent,
-        loaded: await loadedCopy(
-          mapped,
-          parent,
-          scoped.parent,
-          [resolved].flat()[0]!,
-        ),
+        loaded: await loadedCopy(mapped, scoped.parent, [resolved].flat()[0]!),
       });
     // Publish the parent's edge set before any await, so sibling resolutions
     // of the same parent add to it instead of replacing it.
@@ -986,7 +976,7 @@ export async function traceRuntimeDependencies(
                 name: binding,
                 parent,
                 // Node looks a mapped package up from the declaring manifest.
-                loaded: await loadedCopy(binding, parent, scoped.parent, target),
+                loaded: await loadedCopy(binding, scoped.parent, target),
               });
             loads.push({
               parent,
@@ -1027,7 +1017,7 @@ export async function traceRuntimeDependencies(
       if (file?.binaryContents !== undefined)
         return Buffer.from(file.binaryContents);
       try {
-        return await readFile(file?.from ?? path);
+        return await readRegularBytes(file?.from ?? path);
       } catch (cause) {
         if (missing(cause)) return null;
         throw cause;
@@ -1177,8 +1167,14 @@ export async function traceRuntimeDependencies(
         : [],
     );
     if (new Set(loaded.map(({ copy }) => copy)).size > 1) bindings.set(name, null);
-    else if (loaded.length && loaded.every(({ binding }) => binding))
-      bindings.set(name, loaded[0]!.binding!);
+    // Links in several folders can reach the one copy; the outermost names it.
+    else if (loaded.length)
+      bindings.set(
+        name,
+        loaded
+          .map(({ binding }) => binding)
+          .reduce((outer, next) => (next.length < outer.length ? next : outer)),
+      );
   }
   return { packages, bindings, files: traced, parents: parentsOf, requests };
 }
@@ -1401,6 +1397,116 @@ function walk(node: unknown, visit: (node: SyntaxNode) => void): void {
   for (const child of Object.values(node)) walk(child, visit);
 }
 
+interface Scope {
+  names: Map<unknown, Set<SyntaxNode>>;
+  /** The scope that a var declared here belongs to. */
+  function: Scope;
+  parent?: Scope;
+}
+
+/**
+ * The scope each identifier stands in, and the declarations that a name has in
+ * the nearest scope that declares it, or undefined for a global.
+ */
+function lexicalScopes(program: SyntaxNode): {
+  scopeOf: ReadonlyMap<SyntaxNode, Scope>;
+  declarations: (
+    name: unknown,
+    scope: Scope | undefined,
+  ) => ReadonlySet<SyntaxNode> | undefined;
+} {
+  const scopeOf = new Map<SyntaxNode, Scope>();
+  const open = (parent: Scope | undefined, own: boolean): Scope => {
+    const scope = { names: new Map(), parent } as unknown as Scope;
+    scope.function = own || !parent ? scope : parent.function;
+    return scope;
+  };
+  // Declares every name of a binding pattern.
+  const declare = (scope: Scope, pattern: unknown, declaration: SyntaxNode) => {
+    const node = pattern as SyntaxNode | null | undefined;
+    if (!node) return;
+    if (node.type === "Identifier") {
+      const known = scope.names.get(node.name) ?? new Set<SyntaxNode>();
+      scope.names.set(node.name, known.add(declaration));
+    } else if (node.type === "ObjectPattern")
+      for (const property of node.properties as SyntaxNode[])
+        declare(scope, property.value ?? property.argument, declaration);
+    else if (node.type === "ArrayPattern")
+      for (const element of node.elements as unknown[])
+        declare(scope, element, declaration);
+    else declare(scope, node.left ?? node.argument, declaration);
+  };
+  const visit = (value: unknown, outer: Scope): void => {
+    if (!value || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+      for (const child of value) visit(child, outer);
+      return;
+    }
+    const node = value as SyntaxNode;
+    let scope = outer;
+    switch (node.type) {
+      case "Identifier":
+        scopeOf.set(node, scope);
+        return;
+      case "FunctionDeclaration":
+      case "FunctionExpression":
+      case "ArrowFunctionExpression":
+        if (node.type === "FunctionDeclaration") declare(outer, node.id, node);
+        scope = open(outer, true);
+        if (node.type === "FunctionExpression") declare(scope, node.id, node);
+        for (const parameter of node.params as SyntaxNode[])
+          declare(scope, parameter, parameter);
+        break;
+      case "ClassDeclaration":
+        declare(outer, node.id, node);
+        break;
+      case "ClassExpression":
+        scope = open(outer, false);
+        declare(scope, node.id, node);
+        break;
+      case "StaticBlock":
+        scope = open(outer, true);
+        break;
+      case "BlockStatement":
+      case "ForStatement":
+      case "ForInStatement":
+      case "ForOfStatement":
+      case "SwitchStatement":
+        scope = open(outer, false);
+        break;
+      case "CatchClause":
+        scope = open(outer, false);
+        declare(scope, node.param, node);
+        break;
+      case "ImportSpecifier":
+      case "ImportDefaultSpecifier":
+      case "ImportNamespaceSpecifier":
+        declare(scope, node.local, node);
+        break;
+      case "VariableDeclaration":
+        for (const declarator of node.declarations as SyntaxNode[])
+          declare(
+            node.kind === "var" ? scope.function : scope,
+            declarator.id,
+            declarator,
+          );
+        break;
+    }
+    for (const child of Object.values(node)) visit(child, scope);
+  };
+  visit(program, open(undefined, true));
+  return {
+    scopeOf,
+    declarations: (name, scope) => {
+      for (let current = scope; current; current = current.parent) {
+        const found = current.names.get(name);
+        if (found) return found;
+      }
+      return undefined;
+    },
+  };
+}
+
 /** The value of a string literal or a template without substitutions. */
 function staticText(node: SyntaxNode): string | undefined {
   if (node.type === "Literal")
@@ -1506,20 +1612,29 @@ function createRequireBases(
     }
     return undefined;
   };
-  const bindings = new Map<unknown, Set<string>>();
+  const { scopeOf, declarations } = lexicalScopes(program);
+  const isCreator = (callee: SyntaxNode) => {
+    if (callee.type === "MemberExpression")
+      return property(callee) === "createRequire";
+    if (!creators.has(callee.name)) return false;
+    const found = declarations(callee.name, scopeOf.get(callee));
+    return (
+      !found ||
+      [...found].some(
+        ({ type }) => type === "ImportSpecifier" || type === "VariableDeclarator",
+      )
+    );
+  };
+  // Each createRequire result's base, by the declaration that names it.
+  const bindings = new Map<SyntaxNode, string>();
   walk(program, (node) => {
     const id = node.id as SyntaxNode | undefined;
     const init = node.init as SyntaxNode | undefined;
     if (
       node.type !== "VariableDeclarator" ||
       id?.type !== "Identifier" ||
-      init?.type !== "CallExpression"
-    )
-      return;
-    const callee = init.callee as SyntaxNode;
-    if (
-      !creators.has(callee.name) &&
-      !(callee.type === "MemberExpression" && property(callee) === "createRequire")
+      init?.type !== "CallExpression" ||
+      !isCreator(init.callee as SyntaxNode)
     )
       return;
     let base = evaluate((init.arguments as SyntaxNode[])[0]) ?? parent;
@@ -1531,8 +1646,7 @@ function createRequireBases(
     if (!isAbsolute(base)) base = parent;
     // Node looks up from a folder given with a trailing separator itself.
     if (/[\\/]$/.test(base)) base = join(base, "noop.js");
-    const bases = bindings.get(id.name) ?? new Set<string>();
-    bindings.set(id.name, bases.add(base));
+    bindings.set(node, base);
   });
   walk(program, (node) => {
     if (node.type !== "CallExpression") return;
@@ -1540,10 +1654,13 @@ function createRequireBases(
     const request = (node.arguments as SyntaxNode[])[0];
     const specifier = request && staticText(request);
     if (callee.type !== "Identifier" || specifier === undefined) return;
-    const bases =
-      bindings.get(callee.name) ??
-      (callee.name === "require" ? new Set([parent]) : undefined);
-    if (bases)
+    const found = declarations(callee.name, scopeOf.get(callee));
+    const bases = found
+      ? [...found].flatMap((declaration) => bindings.get(declaration) ?? [])
+      : callee.name === "require"
+        ? [parent]
+        : [];
+    if (bases.length)
       requests.set(
         specifier,
         new Set([...(requests.get(specifier) ?? []), ...bases]),
@@ -1706,6 +1823,11 @@ function missing(cause: unknown): boolean {
   return ["ENOENT", "ENOTDIR"].includes(
     (cause as NodeJS.ErrnoException).code ?? "",
   );
+}
+
+/** Node reads a request ending in "/", "/." or "/.." as a folder. */
+function folderOnly(request: string): boolean {
+  return /(?:\/\.{0,2}|^\.{1,2})$/.test(request);
 }
 
 // nft only asks whether a planned path is a file.

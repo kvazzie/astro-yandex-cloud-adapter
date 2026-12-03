@@ -516,12 +516,17 @@ async function configuredBefore(
 		: date;
 }
 
-/** npm's before setting from the environment, whose key npm reads in any case. */
+/**
+ * npm's before setting from the environment: npm reads the key in any case,
+ * takes the last one and skips an empty value.
+ */
 function environmentBefore(): string | undefined {
-	const key = Object.keys(process.env).find(
-		(name) => name.toLowerCase() === "npm_config_before",
-	);
-	return key === undefined ? undefined : process.env[key];
+	return Object.entries(process.env)
+		.filter(
+			([name, value]) =>
+				name.toLowerCase() === "npm_config_before" && value,
+		)
+		.at(-1)?.[1];
 }
 
 /**
@@ -716,13 +721,14 @@ async function selectBefore(
 	// semver collapses ">=0.0.0 || x" to "*", which leaves the prerelease out.
 	const withPrerelease = (target: string) =>
 		`${range === "*" ? ">=0.0.0-0" : range} || ${target}`;
-	const extra =
-		configured !== undefined &&
-		semver.prerelease(configured) &&
+	const beside = (target: string | undefined) =>
+		target !== undefined &&
+		semver.prerelease(target) &&
 		(range === "*" ||
-			semver.satisfies(configured, range, { loose: true }))
-			? configured
+			semver.satisfies(target, range, { loose: true }))
+			? target
 			: undefined;
+	const extra = beside(configured);
 	let rows = await read(
 		extra ? withPrerelease(extra) : candidates,
 	).catch((cause: unknown) => {
@@ -732,9 +738,24 @@ async function selectBefore(
 	});
 	// The candidate rows carry the tags of the state they were read from; a
 	// preferred version of another state could match neither.
-	const snapshot = rows.find((row) => row["dist-tags"])?.[
-		"dist-tags"
-	];
+	const tagsOf = (entries: readonly PublishedVersion[]) =>
+		entries.find((row) => row["dist-tags"])?.["dist-tags"];
+	const changed = () =>
+		new RegistryChanged(
+			`The npm registry changed while the "install" dependency strategy resolved ${packageName}@${requirement}. Run the build again.`,
+		);
+	let snapshot = tagsOf(rows);
+	// Without the head read, the candidates' own tags can name a prerelease
+	// that they leave out; a second read lists it if the tag still names it.
+	const recovered =
+		configured === undefined && name !== undefined
+			? beside(snapshot?.[name])
+			: undefined;
+	if (recovered !== undefined) {
+		rows = await read(withPrerelease(recovered));
+		snapshot = tagsOf(rows);
+		if (snapshot?.[name!] !== recovered) throw changed();
+	}
 	const naming = (entries: Record<string, string> | undefined) =>
 		Object.keys(entries ?? {}).filter(
 			(tag) =>
@@ -745,12 +766,10 @@ async function selectBefore(
 		tags &&
 		snapshot &&
 		[...new Set([...naming(tags), ...naming(snapshot)])].some(
-			(tag) => tags[tag] !== snapshot[tag],
+			(tag) => tags[tag] !== snapshot?.[tag],
 		)
 	)
-		throw new RegistryChanged(
-			`The npm registry changed while the "install" dependency strategy resolved ${packageName}@${requirement}. Run the build again.`,
-		);
+		throw changed();
 	// Times read after the candidates still date every candidate.
 	if (!time && rows[0]?.version)
 		time = await requestMetadata<Record<string, string>>(
