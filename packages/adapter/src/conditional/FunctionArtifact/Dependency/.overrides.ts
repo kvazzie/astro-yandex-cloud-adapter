@@ -62,7 +62,8 @@ export class ApplicationOverrides {
 				: value && typeof value === "object"
 					? (value as Record<string, unknown>)
 					: {};
-		const split = key.lastIndexOf("@");
+		// npm-package-arg ends the name at the first "@" after a scope's own.
+		const split = key.indexOf("@", 1);
 		this.name = key
 			? split > 0
 				? key.slice(0, split)

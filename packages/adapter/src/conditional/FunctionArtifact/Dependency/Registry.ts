@@ -10,7 +10,7 @@ import {
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { glob } from "tinyglobby";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 
 import pickManifest from "npm-pick-manifest";
 import semver from "semver";
@@ -216,6 +216,8 @@ export async function readRegistryTarball(
 			[
 				"pack",
 				"--ignore-scripts",
+				// A dry-run setting would report an archive without writing it.
+				"--dry-run=false",
 				"--json",
 				"--pack-destination",
 				directory,
@@ -483,9 +485,9 @@ class RegistryChanged extends Error {}
 async function configuredBefore(
 	appRoot?: URL,
 ): Promise<Date | undefined> {
-	const read = (cwd?: URL) =>
-		runNpm(["config", "get", "before"], cwd).then(({ stdout }) =>
-			stdout.trim(),
+	const read = (cwd?: URL, flags: string[] = []) =>
+		runNpm(["config", "get", "before", ...flags], cwd).then(
+			({ stdout }) => stdout.trim(),
 		);
 	let value: string | undefined;
 	try {
@@ -515,10 +517,33 @@ async function configuredBefore(
 		return listed?.toString() === printed ? listed : date;
 	} catch {
 		try {
+			const project = await projectNpmrc(appRoot);
 			value =
-				environmentBefore() ??
-				(await projectBefore(appRoot)) ??
-				(await read(pathToFileURL(`${tmpdir()}/`)));
+				environmentSetting("before") ??
+				npmrcValue(project, "before") ??
+				(await read(
+					pathToFileURL(`${tmpdir()}/`),
+					// The project can name the user and global config files, which
+					// npm resolves from the folder it runs in.
+					(["userconfig", "globalconfig"] as const).flatMap(
+						(key) => {
+							const path =
+								environmentSetting(key) === undefined
+									? npmrcValue(project, key)
+									: undefined;
+							return path
+								? [
+										`--${key}=${resolve(
+											appRoot
+												? fileURLToPath(appRoot)
+												: process.cwd(),
+											path.replace(/^~(?=[\\/])/, homedir()),
+										)}`,
+									]
+								: [];
+						},
+					),
+				));
 		} catch {
 			throw new Error(
 				'The "install" dependency strategy cannot read npm\'s before setting. Check the npm configuration and try again.',
@@ -535,25 +560,25 @@ async function configuredBefore(
 }
 
 /**
- * npm's before setting from the environment: npm reads the key in any case,
- * takes the last one and skips an empty value.
+ * An npm setting from the environment: npm reads the key in any case, takes
+ * the last one and skips an empty value.
  */
-function environmentBefore(): string | undefined {
+function environmentSetting(key: string): string | undefined {
 	return Object.entries(process.env)
 		.filter(
 			([name, value]) =>
-				name.toLowerCase() === "npm_config_before" && value,
+				name.toLowerCase() === `npm_config_${key}` && value,
 		)
 		.at(-1)?.[1];
 }
 
 /**
- * npm's before setting from the project's .npmrc: npm 10.9.0 reads it only
+ * The project's .npmrc: npm 10.9.0 reads it only
  * at the local prefix, the nearest folder with a package.json or
  * node_modules, or at the workspace root that lists that folder, and ignores
  * a workspace member's own .npmrc.
  */
-async function projectBefore(
+async function projectNpmrc(
 	appRoot?: URL,
 ): Promise<string | undefined> {
 	const exists = (path: string) =>
@@ -613,13 +638,9 @@ async function projectBefore(
 		if (dirname(directory) === directory) break;
 	}
 	if (prefix === undefined) return undefined;
-	const text = await readFile(
-		join(prefix, ".npmrc"),
-		"utf8",
-	).catch(() => undefined);
-	return text === undefined
-		? undefined
-		: npmrcValue(text, "before");
+	return readFile(join(prefix, ".npmrc"), "utf8").catch(
+		() => undefined,
+	);
 }
 
 /**
@@ -628,9 +649,10 @@ async function projectBefore(
  * replacement, which leaves an unset name as written.
  */
 function npmrcValue(
-	text: string,
+	text: string | undefined,
 	key: string,
 ): string | undefined {
+	if (text === undefined) return undefined;
 	const unquote = (raw: string): string => {
 		const value = raw.trim();
 		if (/^(["'])[^]*\1$/.test(value)) {
@@ -761,8 +783,13 @@ async function selectBefore(
 	let rows = await read(
 		extra ? withPrerelease(extra) : candidates,
 	).catch((cause: unknown) => {
-		// A package with only a prerelease has no stable candidate to list.
-		if (extra === undefined) throw cause;
+		// A package with only a prerelease has no stable candidate to list. Any
+		// other failure could hide candidates that npm would prefer.
+		if (
+			extra === undefined ||
+			!(cause instanceof RegistryNotFound)
+		)
+			throw cause;
 		return read(extra);
 	});
 	// The candidate rows carry the tags of the state they were read from; a

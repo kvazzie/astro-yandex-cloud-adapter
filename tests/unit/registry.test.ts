@@ -38,7 +38,8 @@ vi.mock("node:child_process", async () => {
 				options?: { cwd?: unknown },
 			) =>
 				args.includes("config") &&
-				String(options?.cwd) === outside
+				String(options?.cwd) === outside &&
+				!args.some((arg) => arg.startsWith("--userconfig="))
 					? Promise.resolve({ stdout: "null\n", stderr: "" })
 					: (command(file, args, options) as Promise<unknown>),
 		},
@@ -50,6 +51,7 @@ import { resolvePinnedRuntimeDependencies } from "../../packages/adapter/src/con
 import {
 	NoEligibleVersion,
 	npmRegistry,
+	readRegistryTarball,
 	RegistryNotFound,
 } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
 
@@ -367,6 +369,34 @@ describe("install registry metadata", () => {
 		} finally {
 			await rm(directory, { recursive: true, force: true });
 		}
+	});
+
+	it("writes the inspected archive under a dry-run setting", async () => {
+		command.mockImplementation(
+			async (_file: string, args: string[]) => {
+				const folder =
+					args[args.indexOf("--pack-destination") + 1]!;
+				// npm 10.9.0 (probe) reports the name without a file when
+				// dry-run=true is configured and no flag overrides it.
+				if (args.includes("--dry-run=false"))
+					await writeFile(
+						join(folder, "child-1.0.0.tgz"),
+						"bytes",
+					);
+				return {
+					stdout: JSON.stringify([
+						{ filename: "child-1.0.0.tgz" },
+					]),
+					stderr: "",
+				};
+			},
+		);
+		await expect(
+			readRegistryTarball(
+				"child@1.0.0",
+				pathToFileURL(`${project}/`),
+			),
+		).resolves.toEqual(Buffer.from("bytes"));
 	});
 
 	it("pins missing optional package ranges from registry metadata", async () => {
@@ -2102,6 +2132,33 @@ describe("install registry metadata", () => {
 			});
 		});
 
+		it("does not take a prerelease tag target alone when the candidates time out", async () => {
+			// 1.1.0 is usable, and npm would prefer it to the deprecated tag
+			// target, but only the candidate read lists it.
+			const row = {
+				version: "1.0.0-beta.1",
+				"dist-tags": { latest: "1.0.0-beta.1" },
+				deprecated: "use 1.1.0",
+				time,
+			};
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args[0] === "config")
+						return Promise.resolve({
+							stdout: `${args[2] === "before" ? cutoff.toString() : "latest"}\n`,
+							stderr: "",
+						});
+					const version = viewed(args[args.indexOf("--") + 1]!);
+					return version === "*" || version === "1.0.0-beta.1"
+						? reply(row)
+						: Promise.reject(new Error("ETIMEDOUT"));
+				},
+			);
+			await expect(
+				npmRegistry.resolve("child", ">=1.0.0-0 <2"),
+			).rejects.toThrow();
+		});
+
 		it("selects a prerelease tag target beside a stable release published after the cutoff", async () => {
 			const tags = { latest: "2.0.0-rc.1" };
 			const dated = {
@@ -2879,6 +2936,95 @@ describe("install registry metadata", () => {
 							pathToFileURL(`${app}/`),
 						),
 					).resolves.toMatchObject({ version: "1.0.0" });
+				} finally {
+					await rm(root, { recursive: true, force: true });
+				}
+			},
+		);
+
+		it.each([
+			{
+				named: "./config/rc",
+				environment: false,
+				applied: true,
+			},
+			// npm takes the environment's userconfig over the project's.
+			{
+				named: "./config/rc",
+				environment: true,
+				applied: false,
+			},
+		])(
+			"reads the cutoff from the user config that a workspace root names (environment: $environment)",
+			async ({ named, environment, applied }) => {
+				const root = await realpath(
+					await mkdtemp(
+						join(tmpdir(), "yandex-npm-before-userconfig-"),
+					),
+				);
+				try {
+					for (const name of Object.keys(process.env))
+						if (name.toLowerCase() === "npm_config_userconfig")
+							vi.stubEnv(name, undefined);
+					if (environment)
+						vi.stubEnv("npm_config_userconfig", "/dev/null");
+					const app = join(root, "app");
+					await mkdir(app);
+					await writeFile(
+						join(root, "package.json"),
+						JSON.stringify({
+							name: "root",
+							workspaces: ["app"],
+						}),
+					);
+					await writeFile(join(app, "package.json"), "{}");
+					await writeFile(
+						join(root, ".npmrc"),
+						`workspace=app\nuserconfig=${named}\n`,
+					);
+					const tags = { latest: "1.1.0" };
+					const rows = ["1.0.0", "1.1.0"].map((version) => ({
+						version,
+						"dist-tags": tags,
+						time,
+						dist: {
+							tarball: "https://registry.example.test/child.tgz",
+						},
+					}));
+					command.mockImplementation(
+						(_file: string, args: string[]) => {
+							if (args[0] === "config")
+								// npm 10.9.0 (probe) resolves the file from the folder
+								// it runs in.
+								return args.includes(
+									`--userconfig=${join(app, "config/rc")}`,
+								)
+									? Promise.resolve({
+											stdout: `${cutoff.toString()}\n`,
+											stderr: "",
+										})
+									: Promise.reject(new Error("ENOWORKSPACES"));
+							const request = viewed(
+								args[args.indexOf("--") + 1]!,
+							);
+							return reply(
+								request === "*"
+									? rows[1]
+									: (rows.find(
+											(row) => row.version === request,
+										) ?? rows),
+							);
+						},
+					);
+					await expect(
+						npmRegistry.resolve(
+							"child",
+							"^1.0.0",
+							pathToFileURL(`${app}/`),
+						),
+					).resolves.toMatchObject({
+						version: applied ? "1.0.0" : "1.1.0",
+					});
 				} finally {
 					await rm(root, { recursive: true, force: true });
 				}
