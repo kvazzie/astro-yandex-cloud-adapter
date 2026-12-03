@@ -485,15 +485,15 @@ class RegistryChanged extends Error {}
 async function configuredBefore(
 	appRoot?: URL,
 ): Promise<Date | undefined> {
-	const read = (cwd?: URL, flags: string[] = []) =>
-		runNpm(["config", "get", "before", ...flags], cwd).then(
-			({ stdout }) => stdout.trim(),
-		);
-	let value: string | undefined;
-	try {
+	const read = async (
+		cwd?: URL,
+		flags: string[] = [],
+	): Promise<Date | undefined> => {
 		// npm config prints a configured date as Date#toString does, and an
 		// unset one as null; any other output names no date npm would apply.
-		const printed = await read(appRoot);
+		const printed = (
+			await runNpm(["config", "get", "before", ...flags], cwd)
+		).stdout.trim();
 		const date = new Date(printed);
 		// npm prints a setting it cannot parse as "Invalid Date".
 		if (
@@ -503,8 +503,8 @@ async function configuredBefore(
 			return undefined;
 		// That form drops the milliseconds, which npm's JSON listing keeps.
 		const listed = await runNpm(
-			["config", "list", "--json"],
-			appRoot,
+			["config", "list", "--json", ...flags],
+			cwd,
 		)
 			.then(
 				({ stdout }) =>
@@ -515,48 +515,45 @@ async function configuredBefore(
 			)
 			.catch(() => undefined);
 		return listed?.toString() === printed ? listed : date;
+	};
+	try {
+		return await read(appRoot);
 	} catch {
-		try {
-			const project = await projectNpmrc(appRoot);
-			value =
-				environmentSetting("before") ??
-				npmrcValue(project, "before") ??
-				(await read(
-					pathToFileURL(`${tmpdir()}/`),
-					// The project can name the user and global config files, which
-					// npm resolves from the folder it runs in.
-					(["userconfig", "globalconfig"] as const).flatMap(
-						(key) => {
-							const path =
-								environmentSetting(key) === undefined
-									? npmrcValue(project, key)
-									: undefined;
-							return path
-								? [
-										`--${key}=${resolve(
-											appRoot
-												? fileURLToPath(appRoot)
-												: process.cwd(),
-											path.replace(/^~(?=[\\/])/, homedir()),
-										)}`,
-									]
-								: [];
-						},
-					),
-				));
-		} catch {
-			throw new Error(
-				'The "install" dependency strategy cannot read npm\'s before setting. Check the npm configuration and try again.',
-			);
+		const project = await projectNpmrc(appRoot);
+		const setting = (key: string) =>
+			environmentSetting(key) ?? npmrcValue(project, key);
+		const value = setting("before");
+		if (value !== undefined) {
+			// npm parses the raw setting as a date; one that is no date applies
+			// none.
+			const date = new Date(value);
+			return value === "" ||
+				value === "null" ||
+				Number.isNaN(date.getTime())
+				? undefined
+				: date;
 		}
+		// The environment or the project can name the user and global config
+		// files, which npm resolves from the folder it runs in.
+		const app = appRoot ? fileURLToPath(appRoot) : process.cwd();
+		const flags = ["userconfig", "globalconfig"].flatMap(
+			(key) => {
+				const path = setting(key);
+				return path
+					? [
+							`--${key}=${resolve(app, path.replace(/^~(?=[\\/])/, homedir()))}`,
+						]
+					: [];
+			},
+		);
+		return read(pathToFileURL(`${tmpdir()}/`), flags).catch(
+			() => {
+				throw new Error(
+					'The "install" dependency strategy cannot read npm\'s before setting. Check the npm configuration and try again.',
+				);
+			},
+		);
 	}
-	// npm parses the raw setting as a date; one that is no date applies none.
-	const date = new Date(value);
-	return value === "" ||
-		value === "null" ||
-		Number.isNaN(date.getTime())
-		? undefined
-		: date;
 }
 
 /**

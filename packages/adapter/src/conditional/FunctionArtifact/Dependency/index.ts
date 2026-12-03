@@ -315,7 +315,10 @@ export async function resolvePinnedRuntimeDependencies(
 		if (!source.directory) return true;
 		const location = source.location ?? source.directory;
 		const installation = installedAt(location);
-		if (installation?.manager !== "pnpm") return true;
+		if (!installation) return true;
+		// Another manager installed this copy, with its own peers.
+		if (installation.manager !== "pnpm")
+			return withoutPeers(key) === key;
 		const recorded = (
 			await pnpmLocalBindings(installation.directories)
 		).keyOf(source.directory, location);
@@ -1367,7 +1370,12 @@ export async function resolvePinnedRuntimeDependencies(
 				> = [];
 				const ranges = new Map<
 					string,
-					{ range: string; optional: boolean; peer: boolean }
+					{
+						range: string;
+						optional: boolean;
+						peer: boolean;
+						added?: true;
+					}
 				>();
 				for (const [name, range] of Object.entries(
 					metadata.peerDependencies ?? {},
@@ -1410,8 +1418,9 @@ export async function resolvePinnedRuntimeDependencies(
 								range: "*",
 								optional,
 								peer: false,
+								added: true,
 							});
-				for (const [name, { range, optional, peer }] of [
+				for (const [name, { range, optional, peer, added }] of [
 					...ranges,
 				].sort(([a], [b]) => compareNames(a, b))) {
 					let override: ReturnType<
@@ -1796,13 +1805,13 @@ export async function resolvePinnedRuntimeDependencies(
 						})
 							? pin
 							: undefined;
-					// The lookup past a skipped variant can reach another version that
-					// a farther folder holds, which is not this owner's.
+					// The lookup past a skipped variant, or for a skipped owner, can
+					// reach another version that a farther folder holds, which is not
+					// this owner's. An added edge names no range to check it by.
 					if (
 						child &&
 						pinned &&
-						optional &&
-						!peer &&
+						(source.pnpm || (!peer && (optional || added))) &&
 						!requirement.local &&
 						(child.version !== pinned.version ||
 							(child.registryName ?? name) !== pinned.name ||
@@ -1810,10 +1819,12 @@ export async function resolvePinnedRuntimeDependencies(
 					)
 						child = undefined;
 					if (!child) {
-						if (peer && optional) continue;
+						if (peer && optional && !pinned) continue;
 						if (
 							requirement.local ||
-							(source.directory && !optional)
+							(source.directory &&
+								!optional &&
+								!(added && pinned))
 						)
 							throw unresolved(name, packageName, range, peer);
 						// A patched package's contents are not the registry's.
@@ -2181,8 +2192,13 @@ export async function resolvePinnedRuntimeDependencies(
 			for (const [peer, expected] of peers) {
 				const actual = await contextIdentity(ancestor, peer);
 				if (
-					contexts.has(packageLocation(ancestor, peer)) &&
-					actual !== expected
+					(contexts.has(packageLocation(ancestor, peer)) &&
+						actual !== expected) ||
+					// Standing here would put this peer where another package
+					// needs none.
+					(ancestor !== parent &&
+						expected !== undefined &&
+						keptAbsent.has(packageLocation(ancestor, peer)))
 				)
 					peersMatch = false;
 			}

@@ -83,10 +83,14 @@ afterAll(() => rm(project, { recursive: true, force: true }));
 beforeEach(() => {
 	vi.spyOn(process, "cwd").mockReturnValue(project);
 	Object.defineProperty(process, "platform", { value: "linux" });
-	// An inherited npm cutoff would reach the selection before the mocked
-	// npm config does; each cutoff test sets its own.
+	// An inherited npm cutoff or config file would reach the selection before
+	// the mocked npm config does; each cutoff test sets its own.
 	for (const name of Object.keys(process.env))
-		if (name.toLowerCase() === "npm_config_before")
+		if (
+			/^npm_config_(?:before|userconfig|globalconfig)$/i.test(
+				name,
+			)
+		)
 			vi.stubEnv(name, undefined);
 });
 
@@ -2944,30 +2948,38 @@ describe("install registry metadata", () => {
 
 		it.each([
 			{
-				named: "./config/rc",
-				environment: false,
+				project: "./config/rc",
+				environment: undefined,
 				applied: true,
 			},
-			// npm takes the environment's userconfig over the project's.
+			// npm takes the environment's userconfig over the project's, and
+			// resolves either from the folder it runs in.
 			{
-				named: "./config/rc",
-				environment: true,
+				project: "./config/rc",
+				environment: "./other",
 				applied: false,
 			},
+			{
+				project: "./other",
+				environment: "./config/rc",
+				applied: true,
+			},
+			{
+				project: undefined,
+				environment: "./config/rc",
+				applied: true,
+			},
 		])(
-			"reads the cutoff from the user config that a workspace root names (environment: $environment)",
-			async ({ named, environment, applied }) => {
+			"reads the cutoff from the user config that a workspace names ($project, environment: $environment)",
+			async ({ project: named, environment, applied }) => {
 				const root = await realpath(
 					await mkdtemp(
 						join(tmpdir(), "yandex-npm-before-userconfig-"),
 					),
 				);
 				try {
-					for (const name of Object.keys(process.env))
-						if (name.toLowerCase() === "npm_config_userconfig")
-							vi.stubEnv(name, undefined);
 					if (environment)
-						vi.stubEnv("npm_config_userconfig", "/dev/null");
+						vi.stubEnv("npm_config_userconfig", environment);
 					const app = join(root, "app");
 					await mkdir(app);
 					await writeFile(
@@ -2980,36 +2992,57 @@ describe("install registry metadata", () => {
 					await writeFile(join(app, "package.json"), "{}");
 					await writeFile(
 						join(root, ".npmrc"),
-						`workspace=app\nuserconfig=${named}\n`,
+						`workspace=app\n${named ? `userconfig=${named}\n` : ""}`,
 					);
-					const tags = { latest: "1.1.0" };
-					const rows = ["1.0.0", "1.1.0"].map((version) => ({
+					const tags = { latest: "1.2.0" };
+					// 1.1.0 is within the cutoff's last second.
+					const dated = {
+						"1.0.0": "2020-01-01T00:00:00.000Z",
+						"1.1.0": "2020-06-01T00:00:00.250Z",
+						"1.2.0": "2021-01-01T00:00:00.000Z",
+					};
+					const rows = Object.keys(dated).map((version) => ({
 						version,
 						"dist-tags": tags,
-						time,
+						time: dated,
 						dist: {
 							tarball: "https://registry.example.test/child.tgz",
 						},
 					}));
 					command.mockImplementation(
-						(_file: string, args: string[]) => {
-							if (args[0] === "config")
-								// npm 10.9.0 (probe) resolves the file from the folder
-								// it runs in.
-								return args.includes(
-									`--userconfig=${join(app, "config/rc")}`,
+						(
+							_file: string,
+							args: string[],
+							options?: { cwd?: unknown },
+						) => {
+							if (args[0] === "config") {
+								if (
+									String(options?.cwd) ===
+									pathToFileURL(`${app}/`).href
 								)
-									? Promise.resolve({
-											stdout: `${cutoff.toString()}\n`,
-											stderr: "",
-										})
-									: Promise.reject(new Error("ENOWORKSPACES"));
+									return Promise.reject(
+										new Error("ENOWORKSPACES"),
+									);
+								const set = args.includes(
+									`--userconfig=${join(app, "config/rc")}`,
+								);
+								if (args[1] === "list")
+									return reply({
+										before: set
+											? "2020-06-01T00:00:00.500Z"
+											: null,
+									});
+								return Promise.resolve({
+									stdout: `${set ? cutoff.toString() : "null"}\n`,
+									stderr: "",
+								});
+							}
 							const request = viewed(
 								args[args.indexOf("--") + 1]!,
 							);
 							return reply(
 								request === "*"
-									? rows[1]
+									? rows[2]
 									: (rows.find(
 											(row) => row.version === request,
 										) ?? rows),
@@ -3023,7 +3056,7 @@ describe("install registry metadata", () => {
 							pathToFileURL(`${app}/`),
 						),
 					).resolves.toMatchObject({
-						version: applied ? "1.0.0" : "1.1.0",
+						version: applied ? "1.1.0" : "1.2.0",
 					});
 				} finally {
 					await rm(root, { recursive: true, force: true });

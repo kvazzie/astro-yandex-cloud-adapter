@@ -857,20 +857,35 @@ export async function readPnpmLocalBindings(modules: string) {
 	// the other is left from a different version's layout.
 	const storePath = join(virtualStore, "lock.yaml");
 	const projectPath = join(modules, ".pnpm", "lock.yaml");
-	let storeLock = await readLock(storePath);
+	let storeLock: Awaited<ReturnType<typeof readLock>>;
 	let projectLock: typeof storeLock;
-	if (projectPath !== storePath) {
-		const written = (path: string) =>
-			stat(path).then(
-				({ mtimeMs }) => mtimeMs,
-				() => undefined,
+	if (projectPath === storePath)
+		storeLock = await readLock(storePath);
+	else {
+		// Which files stand at both paths; a replaced file can keep its time.
+		const standing = async () =>
+			JSON.stringify(
+				await Promise.all(
+					[storePath, projectPath].map((path) =>
+						stat(path).then(
+							({ dev, ino, size, mtimeMs, ctimeMs }) => [
+								dev,
+								ino,
+								size,
+								mtimeMs,
+								ctimeMs,
+							],
+							() => undefined,
+						),
+					),
+				),
 			);
 		for (let attempt = 1; ; attempt++) {
 			// The reads compare only while pnpm replaces neither file meanwhile.
-			const before = await written(storePath);
+			const before = await standing();
 			storeLock = await readLock(storePath);
 			projectLock = await readLock(projectPath);
-			if ((await written(storePath)) === before) break;
+			if ((await standing()) === before) break;
 			if (attempt < 3) continue;
 			// pnpm keeps writing, so neither record describes the install.
 			storeLock = { lock: null, mtimeMs: Infinity };
@@ -1154,9 +1169,10 @@ export async function readPnpmLocalBindings(modules: string) {
 		project: string,
 		importer: unknown,
 	) => {
+		// YAML reads an importer without entries as null.
 		const published = (
-			importer as { publishDirectory?: unknown }
-		).publishDirectory;
+			importer as { publishDirectory?: unknown } | null
+		)?.publishDirectory;
 		return resolve(
 			lockRoot,
 			project,

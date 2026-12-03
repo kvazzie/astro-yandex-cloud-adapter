@@ -5,6 +5,7 @@ import {
 	symlink,
 	writeFile,
 	realpath,
+	rename,
 	utimes,
 	readFile,
 } from "node:fs/promises";
@@ -22104,6 +22105,323 @@ try {
 		},
 	);
 
+	it("keeps a plugin and its peer private beside an optional peer that another package lacks", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-absent-peer-plugin-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": { name: "app" },
+				"node_modules/alpha": {
+					name: "alpha",
+					version: "1.0.0",
+					dependencies: { leaf: "1.0.0", plugin: "1.0.0" },
+				},
+				"node_modules/alpha/node_modules/leaf": {
+					name: "leaf",
+					version: "1.0.0",
+				},
+				"node_modules/alpha/node_modules/plugin": {
+					name: "plugin",
+					version: "1.0.0",
+					peerDependencies: { leaf: "^1.0.0" },
+				},
+				"node_modules/beta": {
+					name: "beta",
+					version: "1.0.0",
+					dependencies: { consumer: "1.0.0" },
+				},
+				"node_modules/beta/node_modules/consumer": {
+					name: "consumer",
+					version: "1.0.0",
+					peerDependencies: { leaf: "^1.0.0" },
+					peerDependenciesMeta: { leaf: { optional: true } },
+				},
+			});
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/`),
+				new Set(["alpha", "beta"]),
+				registryStub(),
+			);
+			expect(
+				graph
+					.filter(({ name }) =>
+						["leaf", "plugin"].includes(name),
+					)
+					.map(({ location }) => location)
+					.sort(),
+			).toEqual([
+				"node_modules/alpha/node_modules/leaf",
+				"node_modules/alpha/node_modules/plugin",
+			]);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each([
+		// native's own snapshot adds helper, beside the app's other version.
+		{ declared: false },
+		{ declared: true },
+	])(
+		"takes a skipped owner's dependency from pnpm's lockfile (declared: $declared)",
+		async ({ declared }) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-pnpm-skipped-owner-"),
+				),
+			);
+			try {
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						dependencies: { carrier: "1.0.0", helper: "1.9.0" },
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						optionalDependencies: { native: "^1.0.0" },
+					},
+					"node_modules/helper": {
+						name: "helper",
+						version: "1.9.0",
+					},
+				});
+				await mkdir(join(root, "node_modules/.pnpm"));
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						nodeLinker: "hoisted",
+						hoistedLocations: {
+							"carrier@1.0.0": ["node_modules/carrier"],
+							"helper@1.9.0": ["node_modules/helper"],
+						},
+					}),
+				);
+				await writeFile(
+					join(root, "node_modules/.pnpm/lock.yaml"),
+					JSON.stringify({
+						lockfileVersion: "9.0",
+						packages: {
+							"carrier@1.0.0": { resolution: {} },
+							"native@1.0.0": { resolution: {} },
+							"helper@1.2.0": { resolution: {} },
+							"helper@1.9.0": { resolution: {} },
+						},
+						snapshots: {
+							"carrier@1.0.0": {
+								optionalDependencies: { native: "1.0.0" },
+							},
+							"native@1.0.0": {
+								dependencies: { helper: "1.2.0" },
+								optional: true,
+							},
+							"helper@1.2.0": { optional: true },
+							"helper@1.9.0": {},
+						},
+					}),
+				);
+				const graph = await resolvePinnedRuntimeDependencies(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier", "helper"]),
+					{
+						resolve: (name, version) =>
+							Promise.resolve({
+								name,
+								version,
+								...(name === "native" && declared
+									? { dependencies: { helper: "^1.0.0" } }
+									: {}),
+							}),
+					},
+				);
+				expect(
+					graph.find(({ name }) => name === "native"),
+				).toMatchObject({ dependencies: { helper: "1.2.0" } });
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("keeps the peers of pnpm's skipped variant beside npm's copy of the same version", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-pnpm-npm-ancestor-")),
+		);
+		try {
+			// npm installed native with peer 1 in the outer folder; the app's
+			// pnpm locked it with peer 2 and skipped it.
+			await writeManifests(root, {
+				"": { name: "outer" },
+				"node_modules/native": {
+					name: "native",
+					version: "1.0.0",
+					peerDependencies: { peer: "*" },
+				},
+				"node_modules/peer": { name: "peer", version: "1.0.0" },
+				app: { name: "app", dependencies: { carrier: "1.0.0" } },
+				"app/node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: { native: "^1.0.0" },
+				},
+			});
+			await writeFile(
+				join(root, "node_modules/.package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"node_modules/native": { version: "1.0.0" },
+						"node_modules/peer": { version: "1.0.0" },
+					},
+				}),
+			);
+			await mkdir(join(root, "app/node_modules/.pnpm"));
+			await writeFile(
+				join(root, "app/node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: {
+						"carrier@1.0.0": ["node_modules/carrier"],
+					},
+				}),
+			);
+			await writeFile(
+				join(root, "app/node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					lockfileVersion: "9.0",
+					packages: {
+						"carrier@1.0.0": { resolution: {} },
+						"native@1.0.0": { resolution: {} },
+						"peer@2.0.0": { resolution: {} },
+					},
+					snapshots: {
+						"carrier@1.0.0": {
+							optionalDependencies: {
+								native: "1.0.0(peer@2.0.0)",
+							},
+						},
+						"native@1.0.0(peer@2.0.0)": {
+							dependencies: { peer: "2.0.0" },
+							optional: true,
+						},
+						"peer@2.0.0": { optional: true },
+					},
+				}),
+			);
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/app/`),
+				new Set(["carrier"]),
+				{
+					resolve: (name, version) =>
+						Promise.resolve({
+							name,
+							version,
+							...(name === "native"
+								? { peerDependencies: { peer: "*" } }
+								: {}),
+						}),
+				},
+			);
+			expect(
+				graph.find(({ name }) => name === "peer"),
+			).toMatchObject({ version: "2.0.0" });
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each([
+		{ location: "node_modules/entry", accepted: true },
+		// The artifact places entry where the loader's path misses it.
+		{
+			location: "node_modules/target/node_modules/entry",
+			accepted: false,
+		},
+	])(
+		"follows the main of a folder at $location to a third package",
+		async ({ location, accepted }) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-third-package-main-"),
+				),
+			);
+			try {
+				const folder = (name: string) =>
+					join(root, "node_modules", name);
+				await writeManifests(root, {
+					"node_modules/loader": {
+						name: "loader",
+						version: "1.0.0",
+						main: "index.cjs",
+					},
+					"node_modules/entry": {
+						name: "entry",
+						version: "1.0.0",
+						main: "../target/index.cjs",
+					},
+					"node_modules/target": {
+						name: "target",
+						version: "1.0.0",
+						main: "index.cjs",
+					},
+				});
+				await writeFile(
+					join(folder("loader"), "index.cjs"),
+					"require('../entry');",
+				);
+				await writeFile(join(folder("target"), "index.cjs"), "");
+				const output = join(root, "server");
+				await mkdir(output);
+				const trace = await traceRuntimeDependencies(
+					[
+						{
+							path: "index.cjs",
+							contents: "require('loader');",
+						},
+					],
+					pathToFileURL(`${output}/`),
+				);
+				expect(trace.files).toContain(
+					join(folder("target"), "index.cjs"),
+				);
+				const planning = planLocalArchives(
+					[
+						{
+							name: "loader",
+							version: "1.0.0",
+							location: "node_modules/loader",
+							localDirectory: folder("loader"),
+						},
+						{
+							name: "entry",
+							version: "1.0.0",
+							location,
+							installedDirectory: folder("entry"),
+						},
+						{
+							name: "target",
+							version: "1.0.0",
+							location: "node_modules/target",
+							installedDirectory: folder("target"),
+						},
+					],
+					trace,
+				);
+				if (accepted)
+					await expect(planning).resolves.toBeDefined();
+				else
+					await expect(planning).rejects.toThrow(
+						/cannot reach it/,
+					);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("plans a dependency that pnpm's packageExtensions add", async () => {
 		const root = await realpath(
 			await mkdtemp(
@@ -22340,6 +22658,8 @@ try {
 				JSON.stringify({
 					lockfileVersion: "9.0",
 					importers: {
+						// YAML reads an importer without entries as null.
+						"packages/empty": null,
 						"packages/carrier": {
 							optionalDependencies: {
 								native: {
@@ -22376,9 +22696,15 @@ try {
 		}
 	});
 
-	it.each([1, 3])(
-		"reads pnpm's lockfiles again when the store's is replaced meanwhile (%s times)",
-		async (replacements) => {
+	it.each([
+		{ path: "store", replacements: 1 },
+		{ path: "store", replacements: 3 },
+		// An atomic replacement can keep the replaced file's time.
+		{ path: "project", replacements: 1 },
+		{ path: "project", replacements: 3 },
+	])(
+		"reads pnpm's lockfiles again when the $path one is replaced meanwhile ($replacements times)",
+		async ({ path, replacements }) => {
 			const root = await realpath(
 				await mkdtemp(join(tmpdir(), "yandex-pnpm-lock-race-")),
 			);
@@ -22429,18 +22755,21 @@ try {
 					...args: unknown[]
 				) {
 					const text = await readFile.apply(this, args);
-					// pnpm writes a newer store lockfile after the store's read.
+					// pnpm replaces a lockfile once the project's has been read.
 					if (
-						String(text).includes('"native":"2.0.0"') &&
+						(String(text).includes('"native":"2.0.0"') ||
+							(path === "project" &&
+								String(text).includes('"native":"3.0.0"'))) &&
 						replaced < replacements
 					) {
 						replaced++;
-						await writeFile(storeLock, record("3.0.0"));
-						await utimes(
-							storeLock,
-							at(20 + replaced),
-							at(20 + replaced),
-						);
+						const target =
+							path === "store" ? storeLock : projectLock;
+						const time =
+							path === "store" ? at(20 + replaced) : at(10);
+						await writeFile(`${target}.new`, record("3.0.0"));
+						await utimes(`${target}.new`, time, time);
+						await rename(`${target}.new`, target);
 					}
 					return text;
 				};
