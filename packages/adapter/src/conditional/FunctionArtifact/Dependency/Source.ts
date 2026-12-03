@@ -18,7 +18,6 @@ import {
 	relative,
 	isAbsolute,
 	resolve,
-	sep,
 } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -1090,14 +1089,27 @@ export async function readPnpmLocalBindings(modules: string) {
 	// pnpm resolves a workspace: range to a workspace project by name; it
 	// links that project's folder, or, injected, installs it as file:<folder>,
 	// while the owner's manifest keeps the workspace: range.
+	// pnpm 10.33.2 installs a project with publishConfig.directory from that
+	// folder, which its importer records as publishDirectory (probe).
 	const workspaceProject = (
 		folder: string,
 		child: InstalledSource,
 		{ workspace, range }: PnpmWorkspaceRequest,
 	) =>
-		lock?.importers?.[
-			relative(lockRoot, folder).split(sep).join("/") || "."
-		] !== undefined &&
+		Object.entries(lock?.importers ?? {}).some(
+			([project, importer]) => {
+				const published = (
+					importer as { publishDirectory?: unknown }
+				).publishDirectory;
+				return (
+					resolve(
+						lockRoot,
+						project,
+						typeof published === "string" ? published : "",
+					) === resolve(folder)
+				);
+			},
+		) &&
 		child.manifest.name === workspace &&
 		(range === undefined ||
 			(typeof child.manifest.version === "string" &&
@@ -1745,7 +1757,8 @@ export function parseRuntimeRequirement(
 	if (/^(file|link):/.test(value)) return { name, local: true };
 	if (value.startsWith("workspace:")) {
 		const reference = value.slice("workspace:".length);
-		if (["*", "^", "~"].includes(reference))
+		// pnpm 10.34.9 reads an empty reference as "*", unconstrained.
+		if (["*", "^", "~", ""].includes(reference))
 			return { name, local: true };
 		if (semver.validRange(reference))
 			return { name, requirement: reference, local: true };

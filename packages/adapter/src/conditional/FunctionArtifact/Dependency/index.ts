@@ -59,7 +59,8 @@ import {
 	normalizePackageBin,
 	normalizeBundleDependencies,
 	satisfiesRequirement,
-	RegistryNotFound,
+	NoEligibleVersion,
+	enginesAllow,
 	type Registry,
 	type RegistryVersionMetadata,
 } from "./Registry.ts";
@@ -1698,11 +1699,12 @@ export async function resolvePinnedRuntimeDependencies(
 								);
 							} catch (cause) {
 								// npm installs the owner without an optional dependency that
-								// the registry does not serve; any other failure still stops.
+								// the registry does not serve, or that its cutoff rules out;
+								// any other failure still stops.
 								if (
 									optional &&
 									!peer &&
-									cause instanceof RegistryNotFound
+									cause instanceof NoEligibleVersion
 								)
 									continue;
 								throw cause;
@@ -2233,11 +2235,13 @@ export async function resolvePinnedRuntimeDependencies(
 				}) ||
 				// A required peer's provider must be installed wherever the owner
 				// is: one that only an optional edge reaches may be skipped, as on
-				// a platform its os, cpu or libc excludes.
+				// a platform its os, cpu or libc excludes, or under engines that
+				// reject the function runtime.
 				(!optional &&
 					!required.has(providerLocation!) &&
 					(required.has(location) ||
-						!coversPlatforms(dependency, provider.dependency)))
+						!coversPlatforms(dependency, provider.dependency) ||
+						!enginesAllow(provider.dependency)))
 			)
 				throw new Error(
 					`The install dependency strategy cannot pin ${dependency.name}: bundled ${child} needs external peer ${name}@${range}. Declare that peer on the bundle owner or install the owner before building.`,

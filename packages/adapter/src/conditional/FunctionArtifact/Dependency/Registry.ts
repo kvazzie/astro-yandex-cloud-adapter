@@ -1,7 +1,14 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { basename, dirname, join, posix } from "node:path";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import {
+	basename,
+	dirname,
+	join,
+	posix,
+	resolve,
+} from "node:path";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { glob } from "tinyglobby";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 
@@ -330,6 +337,7 @@ async function fetchRegistryMetadata(
 	const exact = semver.valid(requirement, { loose: true });
 	let version = exact ?? undefined;
 	let metadata: PublishedVersion | undefined;
+	let before: Date | undefined;
 	if (exact) {
 		const published = await requestMetadata<
 			PublishedVersion | PublishedVersion[]
@@ -345,7 +353,7 @@ async function fetchRegistryMetadata(
 			: undefined;
 		const time = metadata?.time?.[exact];
 		if (before && time && Date.parse(time) > before.getTime())
-			throw new Error(
+			throw new NoEligibleVersion(
 				`The "install" dependency strategy cannot install ${packageName}@${requirement}: it was published after npm's configured before date.`,
 			);
 	} else {
@@ -353,7 +361,7 @@ async function fetchRegistryMetadata(
 		// did; a deprecation or engines change in between makes the reads
 		// incoherent, so the selection runs again. npm view repeats the tags in
 		// that row, so an explicitly requested tag must still name the version.
-		const before = await configuredBefore(appRoot);
+		before = await configuredBefore(appRoot);
 		for (let attempt = 1; ; attempt++) {
 			const selected = before
 				? await selectBefore(
@@ -400,6 +408,11 @@ async function fetchRegistryMetadata(
 				);
 		}
 	}
+	// npm's cutoff, not the registry, rules out every matching version.
+	if (!version && before)
+		throw new NoEligibleVersion(
+			`The "install" dependency strategy cannot install ${packageName}@${requirement}: no matching version was published before npm's configured before date.`,
+		);
 	if (!version || !metadata)
 		throw new Error(
 			`The "install" dependency strategy cannot resolve ${packageName}@${requirement} to an exact registry version.`,
@@ -488,36 +501,88 @@ function environmentBefore(): string | undefined {
 	return key === undefined ? undefined : process.env[key];
 }
 
-/** npm's before setting from the nearest .npmrc above the application. */
+/**
+ * npm's before setting from the project's .npmrc: npm 10.9.0 reads it only
+ * at the local prefix, the nearest folder with a package.json or
+ * node_modules, or at the workspace root that lists that folder, and ignores
+ * a workspace member's own .npmrc.
+ */
 async function projectBefore(
 	appRoot?: URL,
 ): Promise<string | undefined> {
+	const exists = (path: string) =>
+		stat(path).then(
+			() => true,
+			() => false,
+		);
+	let prefix: string | undefined;
 	for (
-		let directory = appRoot
-			? fileURLToPath(appRoot)
-			: process.cwd();
+		let directory = resolve(
+			appRoot ? fileURLToPath(appRoot) : process.cwd(),
+		);
 		;
 		directory = dirname(directory)
 	) {
-		const text = await readFile(
-			join(directory, ".npmrc"),
-			"utf8",
-		).catch(() => undefined);
-		const line = text
-			?.split(/\r?\n/)
-			.map(
-				(entry) => /^\s*before\s*=\s*(.*?)\s*$/.exec(entry)?.[1],
+		const manifest = join(directory, "package.json");
+		if (prefix === undefined) {
+			if (
+				(await exists(manifest)) ||
+				(await exists(join(directory, "node_modules")))
 			)
-			.findLast((entry) => entry !== undefined);
-		if (line !== undefined)
-			return line
-				.replace(/^(["'])(.*)\1$/, "$2")
-				.replace(
-					/\$\{([^}]+)\}/g,
-					(_, name: string) => process.env[name] ?? "",
+				prefix = directory;
+		} else {
+			const workspaces = await readFile(manifest, "utf8").then(
+				(text) =>
+					(JSON.parse(text) as { workspaces?: unknown })
+						.workspaces,
+				() => undefined,
+			);
+			const patterns = Array.isArray(workspaces)
+				? workspaces
+				: (workspaces as { packages?: unknown } | undefined)
+						?.packages;
+			if (Array.isArray(patterns)) {
+				const members = await glob(
+					patterns
+						.filter(
+							(entry): entry is string =>
+								typeof entry === "string",
+						)
+						.map(
+							(entry) =>
+								`${entry.replace(/\/+$/, "")}/package.json`,
+						),
+					{ cwd: directory, absolute: true },
 				);
-		if (dirname(directory) === directory) return undefined;
+				if (
+					members.some(
+						(member) => dirname(resolve(member)) === prefix,
+					)
+				) {
+					prefix = directory;
+					break;
+				}
+			}
+		}
+		if (dirname(directory) === directory) break;
 	}
+	if (prefix === undefined) return undefined;
+	const text = await readFile(
+		join(prefix, ".npmrc"),
+		"utf8",
+	).catch(() => undefined);
+	const line = text
+		?.split(/\r?\n/)
+		.map(
+			(entry) => /^\s*before\s*=\s*(.*?)\s*$/.exec(entry)?.[1],
+		)
+		.findLast((entry) => entry !== undefined);
+	return line
+		?.replace(/^(["'])(.*)\1$/, "$2")
+		.replace(
+			/\$\{([^}]+)\}/g,
+			(_, name: string) => process.env[name] ?? "",
+		);
 }
 
 /**
@@ -525,8 +590,7 @@ async function projectBefore(
  * versions published by then take part, including the configured tag's, so
  * publishes and tag moves after the cutoff do not change the pick. npm view
  * applies no cutoff, so one read supplies the tags and the publication times
- * before the candidates are read; a candidate the times do not list was
- * published after that read, and so after the cutoff.
+ * before the candidates are read.
  */
 async function selectBefore(
 	packageName: string,
@@ -555,10 +619,12 @@ async function selectBefore(
 	);
 	let time = head?.time;
 	const tags = head?.["dist-tags"];
+	// npm-pick-manifest takes a version the times do not list as published
+	// in time.
 	const publishedBy = (version: string) => {
 		const published = time?.[version];
 		return (
-			published !== undefined &&
+			published === undefined ||
 			Date.parse(published) <= before.getTime()
 		);
 	};
@@ -674,7 +740,9 @@ function usable(row: PublishedVersion): boolean {
 }
 
 /** Whether the function runtime satisfies a version's engines.node. */
-function enginesAllow(row: PublishedVersion): boolean {
+export function enginesAllow(row: {
+	engines?: Record<string, string>;
+}): boolean {
 	return (
 		row.engines?.node === undefined ||
 		semver.satisfies(FUNCTION_NODE_VERSION, row.engines.node, {
@@ -1122,8 +1190,11 @@ async function configuredTag(
 	);
 }
 
+/** npm would install no version: its cutoff rules out every matching one. */
+export class NoEligibleVersion extends Error {}
+
 /** npm view's E404: the registry serves no such package or version. */
-export class RegistryNotFound extends Error {}
+export class RegistryNotFound extends NoEligibleVersion {}
 
 async function requestMetadata<T>(
 	packageName: string,

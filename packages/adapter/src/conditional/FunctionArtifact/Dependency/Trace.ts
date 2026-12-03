@@ -1,5 +1,6 @@
 import type { Stats } from "node:fs";
 import { readFile, readdir, readlink, realpath, stat } from "node:fs/promises";
+import { parse as parseModule } from "acorn";
 import { createRequire, isBuiltin } from "node:module";
 import {
   basename,
@@ -282,26 +283,20 @@ export async function traceRuntimeDependencies(
             };
             if (exports !== undefined && exports !== null)
               return selectIn(root, exports);
-            // require fails at a folder whose main names no loadable file and
-            // that has no index, as Node 22.12's tryPackage does; nft would
-            // look farther. Without main, require moves on as nft does.
-            if (
-              cjs &&
-              request === packageName &&
-              typeof main === "string" &&
-              main !== "" &&
-              !(await legacyMainLoads(root, main))
-            )
-              return { blocked: true };
-            // A nearer folder that require cannot load from passes the search on
-            // to farther ones, as Node does, whose exports this hook selects.
-            if (
-              !cjs ||
-              (request === packageName
-                ? await legacyMainLoads(root, "")
-                : await loadableWithoutManifest(root, request, packageName, cjs))
+            if (!cjs) return undefined;
+            if (request === packageName) {
+              // require loads main, or the folder's index, from the nearer
+              // folder; a main that names no file there fails, as Node 22.12's
+              // tryPackage does, where nft would look farther.
+              const named = typeof main === "string" && main !== "";
+              if (await legacyMainLoads(root, named ? main : "")) return undefined;
+              if (named) return { blocked: true };
+            } else if (
+              await loadableWithoutManifest(root, request, packageName, cjs)
             )
               return undefined;
+            // A nearer folder that require cannot load from passes the search on
+            // to farther ones, as Node does, whose exports this hook selects.
           }
           // A nearer folder without a manifest is the package Node loads when
           // it holds the requested file or an index: an ES module stops at the
@@ -374,6 +369,21 @@ export async function traceRuntimeDependencies(
       ));
     if (!isFolder) return false;
     if (!cjs) return true;
+    // require reads a requested subfolder's own main before its index, and
+    // stops there whether main loads or fails.
+    if (target !== root) {
+      const text = await manifestText(join(target, "package.json"));
+      if (text !== undefined) {
+        try {
+          const { main } = JSON.parse(text.replace(/^\uFEFF/, "")) as {
+            main?: unknown;
+          };
+          if (typeof main === "string" && main !== "") return true;
+        } catch {
+          return true;
+        }
+      }
+    }
     for (const path of [
       join(target, "index.js"),
       join(target, "index.json"),
@@ -469,17 +479,32 @@ export async function traceRuntimeDependencies(
   // Whether a loader's source spells a specifier out as a string literal,
   // escapes decoded, such as a Windows path's doubled backslashes.
   const literals = new Map<string, Promise<Set<string>>>();
-  const literalIn = async (parent: string, specifier: string) => {
+  const literalsOf = (parent: string) => {
     let found = literals.get(parent);
     if (!found)
       literals.set(
         parent,
         (found = manifestText(parent).then(
-          (text) => new Set(text === undefined ? [] : stringLiterals(text)),
+          (text) => new Set(text === undefined ? [] : codeStrings(text)),
         )),
       );
-    const spelled = await found;
+    return found;
+  };
+  const literalIn = async (parent: string, specifier: string) => {
+    const spelled = await literalsOf(parent);
     return spelled.has(specifier) || spelled.has(pathToFileURL(specifier).href);
+  };
+  // The module-relative request a loader's code spells out for a file it
+  // reads, as a path or a URL, which nft evaluates to an absolute path.
+  const relativeRead = async (parent: string, asset: string) => {
+    for (const value of await literalsOf(parent)) {
+      if (!/^\.\.?\//.test(value)) continue;
+      if (resolvePath(dirname(parent), value) === asset) return value;
+      const path = relativeRequestPath(value);
+      if (path !== undefined && resolvePath(dirname(parent), path) === asset)
+        return path;
+    }
+    return undefined;
   };
   // A manifest as the artifact will hold it: planned text, bytes or a copy.
   const manifestText = async (path: string): Promise<string | undefined> => {
@@ -843,7 +868,14 @@ export async function traceRuntimeDependencies(
               ...(isAbsolute(specifier) && (await literalIn(parent, specifier))
                 ? { fixed: true as const }
                 : {}),
-              ...(/^\.\.?\//.test(lookup) ? { relative: lookup } : {}),
+              ...(/^\.\.?\//.test(specifier)
+                ? {
+                    relative:
+                      lookup === specifier
+                        ? specifier
+                        : (relativeRequestPath(specifier) ?? specifier),
+                  }
+                : {}),
             },
           });
         // nft resolves a package that an imports map selects without calling this
@@ -995,9 +1027,14 @@ export async function traceRuntimeDependencies(
         target: asset,
         // A read of a literal build path stays fixed; nft evaluates a
         // __dirname or import.meta.url read to an absolute path too.
-        request: (await literalIn(parent, asset))
-          ? { path: asset, fixed: true }
-          : { path: asset },
+        request: await (async () => {
+          if (await literalIn(parent, asset))
+            return { path: asset, fixed: true as const };
+          const relative = await relativeRead(parent, asset);
+          return relative === undefined
+            ? { path: asset }
+            : { path: asset, relative };
+        })(),
       });
   const requests = new Map<string, Map<string, ModuleRequest[]>>();
   for (const { parent, target, request } of loads) {
@@ -1172,6 +1209,67 @@ function selectImport(
   // A matched key whose targets are blocked or match no condition is not
   // defined; Node does not look elsewhere.
   return key === undefined ? undefined : (pick(map[key]) ?? null);
+}
+
+/**
+ * A relative URL request's path as Node resolves it: without its query or
+ * fragment, percent-encoding decoded.
+ */
+function relativeRequestPath(request: string): string | undefined {
+  try {
+    return decodeURIComponent(request.replace(/[?#].*$/, ""));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The string values a module's code spells out, comments left out: its
+ * string literals and its template literals without substitutions. A source
+ * acorn cannot parse falls back to a scan of its quoted text.
+ */
+function codeStrings(text: string): string[] {
+  for (const sourceType of ["module", "script"] as const) {
+    let program: unknown;
+    try {
+      program = parseModule(text, {
+        ecmaVersion: "latest",
+        sourceType,
+        allowHashBang: true,
+        allowReturnOutsideFunction: true,
+        allowAwaitOutsideFunction: true,
+      });
+    } catch {
+      continue;
+    }
+    const values: string[] = [];
+    const visit = (node: unknown): void => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        for (const child of node) visit(child);
+        return;
+      }
+      const value = node as {
+        type?: unknown;
+        value?: unknown;
+        expressions?: unknown[];
+        quasis?: { value: { cooked?: string | null } }[];
+      };
+      if (value.type === "Literal" && typeof value.value === "string")
+        values.push(value.value);
+      if (
+        value.type === "TemplateLiteral" &&
+        value.expressions?.length === 0 &&
+        typeof value.quasis?.[0]?.value.cooked === "string"
+      )
+        values.push(value.quasis[0].value.cooked);
+      for (const [key, child] of Object.entries(node))
+        if (key !== "loc" && key !== "range") visit(child);
+    };
+    visit(program);
+    return values;
+  }
+  return [...stringLiterals(text)];
 }
 
 /**
