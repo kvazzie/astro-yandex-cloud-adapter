@@ -72,7 +72,8 @@ async function packed(directory: string): Promise<Buffer> {
 					...args,
 				]
 			: args,
-		{ cwd: directory },
+		// A stalled npm must not outlive the test.
+		{ cwd: directory, timeout: 30_000, killSignal: "SIGKILL" },
 	);
 	const [entry] = JSON.parse(stdout) as { filename: string }[];
 	return readFile(join(directory, entry!.filename));
@@ -189,7 +190,10 @@ function registryStub(): {
 
 describe("runtime dependency regressions", () => {
 	it.each([
-		{ spec: "vendor.tar" },
+		{
+			spec: "vendor.tar",
+			resolved: "file:node_modules/carrier/vendor.tar",
+		},
 		{
 			spec: "github:owner/leaf#v1.0.0",
 			resolved:
@@ -7392,6 +7396,7 @@ describe("runtime dependency regressions", () => {
 					projectLock,
 					JSON.stringify({ lockfileVersion: "9.0" }),
 				);
+				let rewrites = 0;
 				if (mode === "unreadable")
 					await chmod(projectLock, 0o000);
 				else {
@@ -7406,8 +7411,10 @@ describe("runtime dependency regressions", () => {
 						const text = await readFile.apply(this, args);
 						if (
 							String(text).includes('"lockfileVersion":"9.0"}')
-						)
+						) {
 							await utimes(projectLock, new Date(), new Date());
+							rewrites++;
+						}
 						return text;
 					};
 				}
@@ -7427,6 +7434,8 @@ describe("runtime dependency regressions", () => {
 						() => join(root, "leaf.tgz"),
 					),
 				).toBeUndefined();
+				if (mode !== "unreadable")
+					expect(rewrites).toBeGreaterThan(0);
 			} finally {
 				prototype.readFile = readFile;
 				await chmod(projectLock, 0o644).catch(() => {});
@@ -8612,6 +8621,80 @@ describe("runtime dependency regressions", () => {
 						optional: true,
 					},
 				]);
+		},
+	);
+
+	it.each([
+		// npm replaces a peer edge with an ordinary one of the same name.
+		{ field: "dependencies", rejected: false },
+		{ field: "optionalDependencies", rejected: false },
+		{ field: "devDependencies", rejected: true },
+	])(
+		"checks a bundled peer that the child also lists in $field",
+		({ field, rejected }) => {
+			const archive = tarball([
+				[
+					"package/package.json",
+					'{"name":"owner","version":"1.0.0"}',
+				],
+				[
+					"package/node_modules/plugin/package.json",
+					JSON.stringify({
+						name: "plugin",
+						version: "1.0.0",
+						[field]: { react: "19.0.0" },
+						peerDependencies: { react: "^18.0.0" },
+					}),
+				],
+				[
+					"package/node_modules/react/package.json",
+					'{"name":"react","version":"19.0.0"}',
+				],
+			]);
+			if (rejected)
+				expect(() => externalBundledPeers(archive)).toThrow(
+					/react@\^18/,
+				);
+			else expect(externalBundledPeers(archive)).toEqual([]);
+		},
+	);
+
+	// npm 10.9.0 (probe) skips a path over 1,024 components once the first is
+	// stripped, counting each ".".
+	it.each([
+		{ dots: 1023, name: "later" },
+		{ dots: 1024, name: "leaf" },
+	])(
+		"reads an entry below $dots current-folder components as npm extracts it",
+		({ dots, name }) => {
+			const path = `package/${"./".repeat(dots)}package.json`;
+			const metadata = tarball(
+				[["././@LongLink", `${path}\0`]],
+				false,
+			).subarray(0, -1024);
+			metadata.write("L", 156);
+			metadata.fill(" ", 148, 156);
+			let sum = 0;
+			for (const byte of metadata.subarray(0, 512)) sum += byte;
+			metadata.write(
+				`${sum.toString(8).padStart(6, "0")}\0 `,
+				148,
+			);
+			expect(
+				readPackedManifest(
+					Buffer.concat([
+						tarball(
+							[["package/package.json", '{"name":"leaf"}']],
+							false,
+						).subarray(0, -1024),
+						metadata,
+						tarball(
+							[["package/short", '{"name":"later"}']],
+							false,
+						),
+					]),
+				),
+			).toMatchObject({ name });
 		},
 	);
 
@@ -21441,4 +21524,399 @@ try {
 			await rm(root, { recursive: true, force: true });
 		}
 	});
+
+	it.each([
+		{ nested: true, recorded: false, accepted: true },
+		{ nested: false, recorded: true, accepted: true },
+		// Nothing shows that the farther copy came from the owner's archive.
+		{ nested: false, recorded: false, accepted: false },
+	])(
+		"needs evidence for a required local child in a farther folder (nested: $nested, recorded: $recorded)",
+		async ({ nested, recorded, accepted }) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-inherited-local-child-"),
+				),
+			);
+			try {
+				// The archive that carrier names is gone.
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						dependencies: { carrier: "1.0.0", leaf: "1.0.0" },
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						dependencies: { leaf: "file:../vendor/leaf.tgz" },
+					},
+					[nested
+						? "node_modules/carrier/node_modules/leaf"
+						: "node_modules/leaf"]: {
+						name: "leaf",
+						version: "1.0.0",
+					},
+				});
+				if (recorded)
+					await writeFile(
+						join(root, "package-lock.json"),
+						JSON.stringify({
+							lockfileVersion: 3,
+							packages: {
+								"": { name: "app" },
+								"node_modules/carrier": { version: "1.0.0" },
+								"node_modules/leaf": {
+									version: "1.0.0",
+									resolved: "file:node_modules/vendor/leaf.tgz",
+								},
+							},
+						}),
+					);
+				const planning = resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				);
+				if (accepted)
+					expect(
+						(await planning).find(({ name }) => name === "leaf"),
+					).toHaveProperty("localDirectory");
+				else
+					await expect(planning).rejects.toThrow(
+						/cannot resolve the runtime package "leaf"/,
+					);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each([
+		{ request: "../helper", location: "node_modules/helper" },
+		{
+			request: "../helper/parts",
+			location: "node_modules/helper",
+		},
+		// The artifact places helper elsewhere, so the path misses it.
+		{
+			request: "../helper",
+			location: "node_modules/other/node_modules/helper",
+		},
+	])(
+		"checks $request through the main of the package at $location",
+		async ({ request, location }) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-sibling-main-")),
+			);
+			try {
+				const widget = join(root, "node_modules/widget");
+				const helper = join(root, "node_modules/helper");
+				await writeManifests(root, {
+					"node_modules/widget": {
+						name: "widget",
+						version: "1.0.0",
+						main: "index.cjs",
+					},
+					"node_modules/helper": {
+						name: "helper",
+						version: "1.0.0",
+						main: "start.cjs",
+					},
+					"node_modules/helper/parts": { main: "lib/part.cjs" },
+				});
+				await writeFile(
+					join(widget, "index.cjs"),
+					`require(${JSON.stringify(request)});`,
+				);
+				await writeFile(join(helper, "start.cjs"), "");
+				await mkdir(join(helper, "parts/lib"));
+				await writeFile(join(helper, "parts/lib/part.cjs"), "");
+				const output = join(root, "server");
+				await mkdir(output);
+				const trace = await traceRuntimeDependencies(
+					[
+						{
+							path: "index.cjs",
+							contents: "require('widget');",
+						},
+					],
+					pathToFileURL(`${output}/`),
+				);
+				expect(trace.files).toContain(
+					join(
+						helper,
+						request.endsWith("parts")
+							? "parts/lib/part.cjs"
+							: "start.cjs",
+					),
+				);
+				const planning = planLocalArchives(
+					[
+						{
+							name: "widget",
+							version: "1.0.0",
+							location: "node_modules/widget",
+							localDirectory: widget,
+						},
+						{
+							name: "helper",
+							version: "1.0.0",
+							location,
+							installedDirectory: helper,
+						},
+					],
+					trace,
+				);
+				if (location === "node_modules/helper")
+					await expect(planning).resolves.toBeDefined();
+				else
+					await expect(planning).rejects.toThrow(
+						/where that load cannot reach it/,
+					);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each([
+		// Node 22.12 (probe) rejects each of these before it loads a file.
+		{
+			code: "import('dep').catch(() => {});",
+			exports: { ".": "./entry.mjs", default: "./fallback.mjs" },
+			loaded: false,
+		},
+		{
+			code: "import('./local/index.mjs');",
+			inner: "import('.').catch(() => {});",
+			loaded: false,
+		},
+		{
+			code: "import('./local/index.mjs');",
+			inner: "import('..').catch(() => {});",
+			loaded: false,
+		},
+		// These maps are valid.
+		{
+			code: "import('dep').catch(() => {});",
+			exports: {
+				".": "./entry.mjs",
+				"./other": "./fallback.mjs",
+			},
+			loaded: true,
+		},
+		{
+			code: "import('dep').catch(() => {});",
+			exports: {
+				import: "./entry.mjs",
+				default: "./fallback.mjs",
+			},
+			loaded: true,
+		},
+	])(
+		"follows Node's import for $code with $exports $inner",
+		async ({ code, loaded, ...row }) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-import-rejects-")),
+			);
+			try {
+				const dep = join(root, "node_modules/dep");
+				await writeManifests(root, {
+					"node_modules/dep": {
+						name: "dep",
+						version: "1.0.0",
+						...("exports" in row
+							? { exports: row.exports }
+							: {}),
+					},
+				});
+				await writeFile(join(dep, "entry.mjs"), "");
+				await writeFile(join(dep, "fallback.mjs"), "");
+				const output = join(root, "server");
+				await mkdir(output);
+				const outside = join(root, "node_modules/outer");
+				await mkdir(join(outside, "local"), { recursive: true });
+				// Files that a folder import would reach.
+				await writeFile(join(outside, "index.js"), "");
+				await writeFile(join(outside, "local/index.js"), "");
+				if ("inner" in row)
+					await writeFile(
+						join(outside, "local/index.mjs"),
+						row.inner!,
+					);
+				const trace = await traceRuntimeDependencies(
+					[
+						{
+							path: "index.mjs",
+							contents:
+								"inner" in row
+									? "import 'outer/local/index.mjs';"
+									: code,
+						},
+					],
+					pathToFileURL(`${output}/`),
+				);
+				expect(
+					[...trace.files].filter((file) =>
+						/(?:entry|fallback)\.mjs$|index\.js$/.test(file),
+					),
+				).toEqual(loaded ? [join(dep, "entry.mjs")] : []);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("traces a planned file in place of a linked folder", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-planned-over-link-")),
+		);
+		try {
+			await writeManifests(root, {
+				"node_modules/dep": { name: "dep", version: "1.0.0" },
+			});
+			await writeFile(
+				join(root, "node_modules/dep/index.js"),
+				"require('../../server/config.json');",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			await mkdir(join(root, "folder"));
+			// Preparation replaces the link with the planned file.
+			await symlink(
+				join(root, "folder"),
+				join(output, "config.json"),
+				"dir",
+			);
+			const trace = await traceRuntimeDependencies(
+				[
+					{ path: "index.cjs", contents: "require('dep');" },
+					{ path: "config.json", contents: "{}" },
+				],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.files).toContain(join(output, "config.json"));
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each([
+		{ base: "FIXED", request: "./helper.cjs", accepted: false },
+		{
+			base: "FIXED_URL",
+			request: "./helper.cjs",
+			accepted: false,
+		},
+		{ base: "FIXED", request: "leaf", accepted: false },
+		// resolve drops the module's folder for the absolute path after it.
+		{
+			base: "require('node:path').resolve(__dirname, FIXED)",
+			request: "./helper.cjs",
+			accepted: false,
+		},
+		{
+			base: "new URL(FIXED_URL, require('node:url').pathToFileURL(__filename))",
+			request: "./helper.cjs",
+			accepted: false,
+		},
+		{
+			base: "require('node:path').resolve(__dirname, 'nested/anchor.cjs')",
+			request: "./helper.cjs",
+			accepted: true,
+		},
+		{
+			base: "require('node:path').join(__dirname, 'nested/anchor.cjs')",
+			request: "./helper.cjs",
+			accepted: true,
+		},
+		{
+			base: "require('node:path').join(__dirname, 'nested/anchor.cjs')",
+			request: "leaf",
+			accepted: true,
+		},
+	])(
+		"checks a local package's createRequire($base)($request)",
+		async ({ base, request, accepted }) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-create-require-fixed-"),
+				),
+			);
+			try {
+				const widget = join(root, "node_modules/widget");
+				const leaf = join(root, "node_modules/leaf");
+				await writeManifests(root, {
+					"node_modules/widget": {
+						name: "widget",
+						version: "1.0.0",
+						main: "index.cjs",
+					},
+					"node_modules/leaf": {
+						name: "leaf",
+						version: "1.0.0",
+					},
+				});
+				await writeFile(join(leaf, "index.js"), "");
+				await mkdir(join(widget, "nested"));
+				await writeFile(join(widget, "nested/helper.cjs"), "");
+				const anchor = join(widget, "nested/anchor.cjs");
+				const spelled = base
+					.replace(
+						"FIXED_URL",
+						JSON.stringify(pathToFileURL(anchor).href),
+					)
+					.replace("FIXED", JSON.stringify(anchor));
+				await writeFile(
+					join(widget, "index.cjs"),
+					[
+						"const { createRequire } = require('node:module');",
+						`const load = createRequire(${spelled});`,
+						`load(${JSON.stringify(request)});`,
+					].join("\n"),
+				);
+				const output = join(root, "server");
+				await mkdir(output);
+				const trace = await traceRuntimeDependencies(
+					[
+						{
+							path: "index.cjs",
+							contents: "require('widget');",
+						},
+					],
+					pathToFileURL(`${output}/`),
+				);
+				expect(trace.files).toContain(
+					request === "leaf"
+						? join(leaf, "index.js")
+						: join(widget, "nested/helper.cjs"),
+				);
+				const planning = planLocalArchives(
+					[
+						{
+							name: "widget",
+							version: "1.0.0",
+							location: "node_modules/widget",
+							localDirectory: widget,
+						},
+						{
+							name: "leaf",
+							version: "1.0.0",
+							location: "node_modules/leaf",
+							installedDirectory: leaf,
+						},
+					],
+					trace,
+				);
+				if (accepted)
+					await expect(planning).resolves.toBeDefined();
+				else
+					await expect(planning).rejects.toThrow(
+						/absolute build path/,
+					);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 });
