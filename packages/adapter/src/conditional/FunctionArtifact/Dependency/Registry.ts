@@ -363,12 +363,15 @@ async function fetchRegistryMetadata(
 		// that row, so an explicitly requested tag must still name the version.
 		before = await configuredBefore(appRoot);
 		for (let attempt = 1; ; attempt++) {
-			const selected = before
-				? await selectBefore(
-						packageName,
-						requirement,
-						before,
-						appRoot,
+			const cutoff = before;
+			const selected = cutoff
+				? await selectCoherently(() =>
+						selectBefore(
+							packageName,
+							requirement,
+							cutoff,
+							appRoot,
+						),
 					)
 				: await selectRegistryVersion(
 						packageName,
@@ -379,8 +382,15 @@ async function fetchRegistryMetadata(
 			if (!version) break;
 			const published = await requestMetadata<
 				PublishedVersion | PublishedVersion[]
-			>(packageName, version, appRoot);
-			metadata = [published]
+			>(packageName, version, appRoot).catch(
+				(cause: unknown) => {
+					// A release unpublished since it was picked leaves the others.
+					if (cause instanceof RegistryNotFound)
+						return undefined;
+					throw cause;
+				},
+			);
+			metadata = [published ?? []]
 				.flat()
 				.find((entry) => entry.version === version);
 			const ranked = selected?.row;
@@ -401,8 +411,9 @@ async function fetchRegistryMetadata(
 				publishedAt !== undefined &&
 				Date.parse(publishedAt) > before.getTime();
 			if (
-				!metadata ||
-				(!moved &&
+				(published !== undefined && !metadata) ||
+				(metadata &&
+					!moved &&
 					!late &&
 					(!ranked ||
 						(Boolean(ranked.deprecated) ===
@@ -579,18 +590,55 @@ async function projectBefore(
 		join(prefix, ".npmrc"),
 		"utf8",
 	).catch(() => undefined);
-	const line = text
-		?.split(/\r?\n/)
-		.map(
-			(entry) => /^\s*before\s*=\s*(.*?)\s*$/.exec(entry)?.[1],
-		)
-		.findLast((entry) => entry !== undefined);
-	return line
-		?.replace(/^(["'])(.*)\1$/, "$2")
-		.replace(
-			/\$\{([^}]+)\}/g,
-			(_, name: string) => process.env[name] ?? "",
-		);
+	return text === undefined
+		? undefined
+		: npmrcValue(text, "before");
+}
+
+/**
+ * A top-level setting of an .npmrc as npm 10.9.0 reads it: ini 5.0.0's rules
+ * for sections, quotes and inline comments, then @npmcli/config's ${NAME}
+ * replacement, which leaves an unset name as written.
+ */
+function npmrcValue(
+	text: string,
+	key: string,
+): string | undefined {
+	const unquote = (raw: string): string => {
+		const value = raw.trim();
+		if (/^(["'])[^]*\1$/.test(value)) {
+			const inner = value.startsWith("'")
+				? value.slice(1, -1)
+				: value;
+			try {
+				return String(JSON.parse(inner));
+			} catch {
+				return inner;
+			}
+		}
+		// An unescaped ";" or "#" starts a comment.
+		return /^(?:\\[^]|[^\\;#])*\\?/
+			.exec(value)![0]
+			.replace(/\\([\\;#])/g, "$1")
+			.trim();
+	};
+	let found: string | undefined;
+	for (const line of text.split(/[\r\n]+/)) {
+		if (/^\s*(?:[;#]|$)/.test(line)) continue;
+		// Every later key belongs to the section.
+		if (/^\[[^\]]*\]\s*$/.test(line)) break;
+		const [, name, value] = /^([^=]+)=(.*)$/.exec(line) ?? [];
+		if (name !== undefined && unquote(name) === key)
+			found = unquote(value!);
+	}
+	return found?.replace(
+		/(?<!\\)(\\*)\$\{([^${}]+)\}/g,
+		(written, escapes: string, name: string) =>
+			escapes.length % 2
+				? written.slice((escapes.length + 1) / 2)
+				: escapes.slice(escapes.length / 2) +
+					(process.env[name] ?? `\${${name}}`),
+	);
 }
 
 /**
@@ -678,6 +726,27 @@ async function selectBefore(
 		if (extra === undefined) throw cause;
 		return read(extra);
 	});
+	// The candidate rows carry the tags of the state they were read from; a
+	// preferred version of another state could match neither.
+	const snapshot = rows.find((row) => row["dist-tags"])?.[
+		"dist-tags"
+	];
+	const naming = (entries: Record<string, string> | undefined) =>
+		Object.keys(entries ?? {}).filter(
+			(tag) =>
+				(name === undefined || tag === name) &&
+				(name !== undefined || entries![tag] === head?.version),
+		);
+	if (
+		tags &&
+		snapshot &&
+		[...new Set([...naming(tags), ...naming(snapshot)])].some(
+			(tag) => tags[tag] !== snapshot[tag],
+		)
+	)
+		throw new RegistryChanged(
+			`The npm registry changed while the "install" dependency strategy resolved ${packageName}@${requirement}. Run the build again.`,
+		);
 	// Times read after the candidates still date every candidate.
 	if (!time && rows[0]?.version)
 		time = await requestMetadata<Record<string, string>>(
@@ -694,11 +763,7 @@ async function selectBefore(
 	// configured tag's target.
 	const target =
 		configured ??
-		(name === undefined
-			? undefined
-			: rows.find((row) => row["dist-tags"])?.["dist-tags"]?.[
-					name
-				]);
+		(name === undefined ? undefined : snapshot?.[name]);
 	const version = npmSelection(
 		packageName,
 		range,
@@ -735,15 +800,19 @@ async function selectRegistryVersion(
 	// The configured tag's name is read once and only when a selection uses it.
 	let name: Promise<string | undefined> | undefined;
 	const tagName = () => (name ??= configuredTagName(appRoot));
+	return selectCoherently(() =>
+		selectOnce(packageName, requirement, tagName, appRoot),
+	);
+}
+
+/** Selects again after reads that saw different registry states. */
+async function selectCoherently(
+	select: () => Promise<Selected | undefined>,
+): Promise<Selected | undefined> {
 	// Fresh reads usually see one registry state again after a tag moved.
 	for (let attempt = 1; ; attempt++) {
 		try {
-			return await selectOnce(
-				packageName,
-				requirement,
-				tagName,
-				appRoot,
-			);
+			return await select();
 		} catch (cause) {
 			if (!(cause instanceof RegistryChanged) || attempt === 3)
 				throw cause;
@@ -1219,6 +1288,8 @@ async function requestMetadata<T>(
 	appRoot?: URL,
 	fields: readonly string[] = [],
 ): Promise<T> {
+	const message = `The "install" dependency strategy cannot resolve the runtime package "${packageName}@${requirement}" from the configured npm registry. Check npm configuration and network access and try again.`;
+	let empty = false;
 	try {
 		const { stdout } = await runNpm(
 			[
@@ -1230,6 +1301,8 @@ async function requestMetadata<T>(
 			],
 			appRoot,
 		);
+		// npm 10.9.0 succeeds without output for a missing latest tag.
+		empty = stdout.trim() === "";
 		return JSON.parse(stdout) as T;
 	} catch (cause) {
 		// npm's diagnostics may include private configuration; keep credentials
@@ -1248,8 +1321,7 @@ async function requestMetadata<T>(
 		} catch {
 			code = undefined;
 		}
-		const message = `The "install" dependency strategy cannot resolve the runtime package "${packageName}@${requirement}" from the configured npm registry. Check npm configuration and network access and try again.`;
-		throw code === "E404"
+		throw empty || code === "E404"
 			? new RegistryNotFound(message)
 			: new Error(message);
 	}

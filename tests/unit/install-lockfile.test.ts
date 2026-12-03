@@ -105,22 +105,23 @@ describe.each(formatters)(
 // child's own entry records the version the archive holds.
 describe("staged lockfile for a bundled child", () => {
 	it("keeps the owner's range and the bundled child's exact version", () => {
+		const graph: ResolvedRuntimeDependency[] = [
+			{
+				name: "owner",
+				location: "node_modules/owner",
+				version: "1.0.0",
+				dependencies: { child: "^1.0.0" },
+				bundleDependencies: ["child"],
+			},
+			{
+				name: "child",
+				location: "node_modules/owner/node_modules/child",
+				version: "1.2.0",
+				inBundle: true,
+			},
+		];
 		const lockfile = JSON.parse(
-			stagedFormatter.formatNpmLockfile([
-				{
-					name: "owner",
-					location: "node_modules/owner",
-					version: "1.0.0",
-					dependencies: { child: "^1.0.0" },
-					bundleDependencies: ["child"],
-				},
-				{
-					name: "child",
-					location: "node_modules/owner/node_modules/child",
-					version: "1.2.0",
-					inBundle: true,
-				},
-			]),
+			stagedFormatter.formatNpmLockfile(graph),
 		) as {
 			packages?: Record<
 				string,
@@ -138,5 +139,17 @@ describe("staged lockfile for a bundled child", () => {
 				"node_modules/owner/node_modules/child"
 			],
 		).toMatchObject({ version: "1.2.0", inBundle: true });
+		// Only the owner is the artifact's own dependency.
+		expect(lockfile.packages?.[""]?.dependencies).toEqual({
+			owner: "1.0.0",
+		});
+		expect(
+			JSON.parse(
+				stagedFormatter.formatFunctionPackageJson(graph),
+			),
+		).toMatchObject({ dependencies: { owner: "1.0.0" } });
+		expect(
+			stagedFormatter.formatFunctionPackageJson(graph),
+		).not.toContain("child");
 	});
 });
