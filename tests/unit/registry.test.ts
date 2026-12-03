@@ -46,6 +46,7 @@ vi.mock("node:child_process", async () => {
 
 import { resolvePinnedRuntimeDependencies } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency";
 import {
+	NoEligibleVersion,
 	npmRegistry,
 	RegistryNotFound,
 } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
@@ -2151,6 +2152,72 @@ describe("install registry metadata", () => {
 			).rejects.not.toBeInstanceOf(RegistryNotFound);
 		});
 
+		it("reports a range whose versions all follow the cutoff as no eligible version", async () => {
+			const tags = { latest: "1.1.0" };
+			const dated = { "1.1.0": "2021-01-01T00:00:00.000Z" };
+			const row = {
+				version: "1.1.0",
+				"dist-tags": tags,
+				time: dated,
+			};
+			command.mockImplementation(
+				(_file: string, args: string[]) =>
+					args[0] === "config"
+						? Promise.resolve({
+								stdout: `${args[2] === "before" ? cutoff.toString() : "latest"}\n`,
+								stderr: "",
+							})
+						: reply(
+								viewed(args[args.indexOf("--") + 1]!) === "*"
+									? row
+									: [row],
+							),
+			);
+			await expect(
+				npmRegistry.resolve("child", "^1.0.0", undefined, true),
+			).rejects.toBeInstanceOf(NoEligibleVersion);
+		});
+
+		it("keeps a candidate whose publication time the registry does not list", async () => {
+			const tags = { latest: "1.1.0" };
+			// npm-pick-manifest takes a version without a time as published in time.
+			const dated = { "1.1.0": "2021-01-01T00:00:00.000Z" };
+			const rows = ["1.0.0", "1.1.0"].map((version) => ({
+				version,
+				"dist-tags": tags,
+			}));
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args[0] === "config")
+						return Promise.resolve({
+							stdout: `${args[2] === "before" ? cutoff.toString() : "latest"}\n`,
+							stderr: "",
+						});
+					const version = viewed(args[args.indexOf("--") + 1]!);
+					const exact = rows.find(
+						(row) => row.version === version,
+					);
+					return reply(
+						version === "*"
+							? { ...rows[1], time: dated }
+							: exact
+								? {
+										...exact,
+										time: dated,
+										dist: {
+											tarball:
+												"https://registry.example.test/child.tgz",
+										},
+									}
+								: rows,
+					);
+				},
+			);
+			await expect(
+				npmRegistry.resolve("child", "^1.0.0"),
+			).resolves.toMatchObject({ version: "1.0.0" });
+		});
+
 		it("reads publication times once, not with every candidate row", async () => {
 			const tags = { latest: "1.1.0" };
 			const rows = ["1.0.0", "1.1.0"].map((version) => ({
@@ -2252,7 +2319,7 @@ describe("install registry metadata", () => {
 			).toHaveLength(2);
 		});
 
-		it.each(["project .npmrc", "environment"] as const)(
+		it.each(["workspace root .npmrc", "environment"] as const)(
 			"applies a cutoff from the %s when npm config rejects the workspace",
 			async (layer) => {
 				const root = await realpath(
@@ -2270,6 +2337,23 @@ describe("install registry metadata", () => {
 						);
 					const app = join(root, "app");
 					await mkdir(app);
+					// npm 10.9.0 reads the workspace root's .npmrc and ignores a
+					// member's own, here with a later date.
+					await writeFile(
+						join(root, "package.json"),
+						JSON.stringify({
+							name: "root",
+							workspaces: ["app"],
+						}),
+					);
+					await writeFile(
+						join(app, "package.json"),
+						JSON.stringify({ name: "app", version: "1.0.0" }),
+					);
+					await writeFile(
+						join(app, ".npmrc"),
+						"before=2022-01-01\n",
+					);
 					const tags = { latest: "1.1.0" };
 					const rows = ["1.0.0", "1.1.0"].map((version) => ({
 						version,

@@ -100,3 +100,43 @@ describe.each(formatters)(
 		});
 	},
 );
+
+// npm records a bundle owner's declared range for its bundled child, and the
+// child's own entry records the version the archive holds.
+describe("staged lockfile for a bundled child", () => {
+	it("keeps the owner's range and the bundled child's exact version", () => {
+		const lockfile = JSON.parse(
+			stagedFormatter.formatNpmLockfile([
+				{
+					name: "owner",
+					location: "node_modules/owner",
+					version: "1.0.0",
+					dependencies: { child: "^1.0.0" },
+					bundleDependencies: ["child"],
+				},
+				{
+					name: "child",
+					location: "node_modules/owner/node_modules/child",
+					version: "1.2.0",
+					inBundle: true,
+				},
+			]),
+		) as {
+			packages?: Record<
+				string,
+				{
+					version?: string;
+					dependencies?: Record<string, string>;
+				}
+			>;
+		};
+		expect(
+			lockfile.packages?.["node_modules/owner"]?.dependencies,
+		).toEqual({ child: "^1.0.0" });
+		expect(
+			lockfile.packages?.[
+				"node_modules/owner/node_modules/child"
+			],
+		).toMatchObject({ version: "1.2.0", inBundle: true });
+	});
+});

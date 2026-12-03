@@ -175,8 +175,9 @@ Vercel and Netlify adapters. It finds fixed `import`, `import()`, `require()`,
 `new URL(…, import.meta.url)`. This is a deliberate trade-off, recorded in
 [ADR 0011](https://github.com/kvazzie/astro-yandex-cloud-adapter/blob/main/docs/adr/0011-discover-runtime-dependencies-with-vercel-nft.md):
 loads that static tracing cannot follow are not discovered and are not rejected at
-build time. The deployed function then fails with `Cannot find module`. Known
-cases:
+build time. When such a load runs and its Dependency is missing from the
+artifact, it fails with `Cannot find module`; another import can still include
+the Dependency, and a loader can catch the error. Known cases:
 
 - `process.getBuiltinModule("module").createRequire(…)` loads;
 - an inline `createRequire(import.meta.url)("pkg")` call;
