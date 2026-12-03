@@ -562,7 +562,7 @@ async function readModulesYaml(
  * false for a path that is no regular file, such as a pipe with no writer.
  */
 async function readRegularFile(
-	path: string,
+	path: string | URL,
 ): Promise<string | false> {
 	const read = await readRegularFileWithTime(path);
 	return read === false ? false : read.text;
@@ -570,11 +570,28 @@ async function readRegularFile(
 
 /** Reads a regular file; any other path, such as a pipe, is an error. */
 export async function readFileText(
-	path: string,
+	path: string | URL,
 ): Promise<string> {
 	const text = await readRegularFile(path);
 	if (text === false) throw new Error("Not a regular file.");
 	return text;
+}
+
+/** A regular file's bytes, or null for any other path, such as a pipe. */
+export async function readRegularBytes(
+	path: string | URL,
+): Promise<Buffer | null> {
+	const handle = await open(
+		path,
+		constants.O_RDONLY | (constants.O_NONBLOCK ?? 0),
+	);
+	try {
+		return (await handle.stat()).isFile()
+			? await handle.readFile()
+			: null;
+	} finally {
+		await handle.close();
+	}
 }
 
 /**
@@ -584,7 +601,7 @@ export async function readFileText(
  * may be newer than the time taken before reading.
  */
 async function readRegularFileWithTime(
-	path: string,
+	path: string | URL,
 ): Promise<
 	{ text: string; mtimeMs: number; changed: boolean } | false
 > {

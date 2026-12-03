@@ -125,10 +125,13 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 				const [key, ...value] = line
 					.slice(`${length} `.length)
 					.split("=");
-				// node-tar 6.2.1 stores `value || null`, so an empty path or a
-				// zero size clears the record and the header's own field applies.
+				// node-tar 6.2.1 reads an all-digit value as a number and stores
+				// `value || null`, so an empty or zero path or size clears the
+				// record and the header's own field applies.
 				if (key === "path" && !global)
-					nextPath = value.join("=") || undefined;
+					nextPath = /^0*$/.test(value.join("="))
+						? undefined
+						: value.join("=");
 				if (key === "size") {
 					// An empty size, like a zero one, clears the record (probe).
 					const parsed =

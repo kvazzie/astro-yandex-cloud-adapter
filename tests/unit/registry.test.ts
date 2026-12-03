@@ -2275,6 +2275,61 @@ describe("install registry metadata", () => {
 			).resolves.toMatchObject({ version: "1.0.0" });
 		});
 
+		it.each([
+			{ moves: false, version: "2.0.0-rc.1" },
+			// next names the stable release by the second candidate read.
+			{ moves: true, version: "1.0.0" },
+		])(
+			"reads a prerelease tag target that only the candidates' tags name (moves: $moves)",
+			async ({ moves, version }) => {
+				let target = "2.0.0-rc.1";
+				const dated = {
+					"1.0.0": "2020-01-01T00:00:00.000Z",
+					"2.0.0-rc.1": "2020-02-01T00:00:00.000Z",
+				};
+				const row = (selected: string) => ({
+					version: selected,
+					"dist-tags": { latest: "1.0.0", next: target },
+				});
+				command.mockImplementation(
+					(_file: string, args: string[]) => {
+						if (args[0] === "config")
+							return Promise.resolve({
+								stdout: `${args[2] === "before" ? cutoff.toString() : "next"}\n`,
+								stderr: "",
+							});
+						const request = viewed(
+							args[args.indexOf("--") + 1]!,
+						);
+						// npm view child@* times out; the other reads succeed.
+						if (request === "*")
+							return Promise.reject(new Error("ETIMEDOUT"));
+						if (request in dated)
+							return reply(
+								args.includes("time")
+									? dated
+									: {
+											...row(request),
+											time: dated,
+											dist: {
+												tarball:
+													"https://registry.example.test/child.tgz",
+											},
+										},
+							);
+						// npm view omits a prerelease that the range does not name.
+						if (!request.includes("||"))
+							return reply([row("1.0.0")]);
+						if (moves) target = "1.0.0";
+						return reply([row("1.0.0"), row("2.0.0-rc.1")]);
+					},
+				);
+				await expect(
+					npmRegistry.resolve("child", "*"),
+				).resolves.toMatchObject({ version });
+			},
+		);
+
 		it("reads again when the pick's own row dates it after the cutoff", async () => {
 			// 1.2.0 was published after the first time read, which lists no time
 			// for it; its own row, and the next time read, date it.
@@ -2617,6 +2672,9 @@ describe("install registry metadata", () => {
 			"before=${CUTOFF}",
 			"before=2020-06-01\n[section]\nbefore=2022-01-01",
 			"environment",
+			"environment's other spelling",
+			// npm 10.9.0 skips an empty environment value.
+			"before=2020-06-01\n; beside an empty environment value",
 		] as const)(
 			"applies a cutoff from the %s when npm config rejects the workspace",
 			async (layer) => {
@@ -2627,7 +2685,11 @@ describe("install registry metadata", () => {
 				);
 				try {
 					vi.stubEnv("CUTOFF", "2020-06-01");
-					if (layer === "environment")
+					if (layer.endsWith("empty environment value"))
+						vi.stubEnv("NPM_CONFIG_BEFORE", "");
+					if (layer === "environment's other spelling")
+						vi.stubEnv("NPM_CONFIG_BEFORE", "");
+					if (layer.startsWith("environment"))
 						vi.stubEnv("npm_config_before", "2020-06-01");
 					else
 						await writeFile(

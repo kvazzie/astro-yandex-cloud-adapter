@@ -85,8 +85,9 @@ interface DependencySource {
 
 /**
  * Pins installed contexts, retaining absent optional packages for other
- * platforms. `bindings` names the folder whose node_modules supplied a direct
- * dependency that the trace did not load from the nearest one.
+ * platforms. `bindings` names the folder whose node_modules supplied the copy
+ * of a direct dependency that the trace loaded; the application's own lookup
+ * finds one it does not name.
  */
 export async function resolvePinnedRuntimeDependencies(
 	root: URL,
@@ -1737,6 +1738,33 @@ export async function resolvePinnedRuntimeDependencies(
 							throw unresolved(name, packageName, range);
 						child = undefined;
 					}
+					// pnpm's lockfile pins the variants it skipped on this host.
+					const pin =
+						pnpmDirectories && !inBundle
+							? (
+									await pnpmLocalBindings(pnpmDirectories)
+								).registryPin(pnpmOwner, name)
+							: undefined;
+					const pinned =
+						pin &&
+						compatible({
+							version: pin.version,
+							registryName: pin.name,
+						})
+							? pin
+							: undefined;
+					// The lookup past a skipped variant can reach another version that
+					// a farther folder holds, which is not this owner's.
+					if (
+						child &&
+						pinned &&
+						optional &&
+						!peer &&
+						!requirement.local &&
+						(child.version !== pinned.version ||
+							(child.registryName ?? name) !== pinned.name)
+					)
+						child = undefined;
 					if (!child) {
 						if (peer && optional) continue;
 						if (
@@ -1744,20 +1772,6 @@ export async function resolvePinnedRuntimeDependencies(
 							(source.directory && !optional)
 						)
 							throw unresolved(name, packageName, range, peer);
-						// pnpm's lockfile pins the variants it skipped on this host.
-						const pin =
-							pnpmDirectories &&
-							(
-								await pnpmLocalBindings(pnpmDirectories)
-							).registryPin(pnpmOwner, name);
-						const pinned =
-							pin &&
-							compatible({
-								version: pin.version,
-								registryName: pin.name,
-							})
-								? pin
-								: undefined;
 						// A patched package's contents are not the registry's.
 						if (pinned?.patched)
 							throw localRuntimeSourceRequired(name);
@@ -2749,6 +2763,8 @@ function coversPlatforms(
 	owner: ResolvedRuntimeDependency,
 	provider: ResolvedRuntimeDependency,
 ): boolean {
+	// npm rejects any libc list, even ["any"], where it detects no libc.
+	if (provider.libc && !owner.libc) return false;
 	return (["os", "cpu", "libc"] as const).every((field) => {
 		const ownerList = [owner[field] ?? []].flat();
 		const providerList = [provider[field] ?? []].flat();
