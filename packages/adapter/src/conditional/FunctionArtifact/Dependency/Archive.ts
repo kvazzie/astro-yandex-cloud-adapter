@@ -635,13 +635,38 @@ async function verifyTracedFilesArePacked(
 							request.relative,
 						),
 					);
-		return (
-			reached === expected ||
-			(expected.startsWith(reached) &&
+		const names = (candidate: string) =>
+			candidate === expected ||
+			(expected.startsWith(candidate) &&
 				/^(?:\.[^/]+|\/index\.[^/]+)$/.test(
-					expected.slice(reached.length),
-				))
+					expected.slice(candidate.length),
+				));
+		if (names(reached)) return true;
+		// require loads a folder through its own package.json main first, as
+		// this package's archive packs it.
+		const folder = posix.relative(from, reached);
+		if (
+			!expected.startsWith(`${reached}/`) ||
+			folder === ".." ||
+			folder.startsWith("../")
+		)
+			return false;
+		const manifest = archived.get(
+			folder === "" ? "package.json" : `${folder}/package.json`,
 		);
+		if (!manifest) return false;
+		try {
+			const { main } = JSON.parse(
+				stripJsonBom(manifest.toString("utf8")),
+			) as { main?: unknown };
+			return (
+				typeof main === "string" &&
+				main !== "" &&
+				names(posix.normalize(posix.join(reached, main)))
+			);
+		} catch {
+			return false;
+		}
 	};
 	const leavingPathLoad = (file: string) =>
 		new Error(

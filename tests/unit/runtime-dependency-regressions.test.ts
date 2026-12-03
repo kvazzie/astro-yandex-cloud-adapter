@@ -29,6 +29,7 @@ import {
 } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Archive.ts";
 import { formatNpmLockfile } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Metadata.ts";
 import {
+	NoEligibleVersion,
 	RegistryNotFound,
 	type RegistryVersionMetadata,
 } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
@@ -116,7 +117,9 @@ async function withoutWaitingOn<T>(
 	read: () => Promise<T>,
 ): Promise<T> {
 	let released = false;
-	const watchdog = setTimeout(() => {
+	// A nonblocking writer opens only while a reader waits, so the watchdog
+	// keeps trying until the read settles.
+	const release = () => {
 		released = true;
 		void import("node:fs/promises")
 			.then(({ open }) =>
@@ -127,11 +130,17 @@ async function withoutWaitingOn<T>(
 			)
 			.then((writer) => writer.close())
 			.catch(() => undefined);
+	};
+	let retry: ReturnType<typeof setInterval> | undefined;
+	const watchdog = setTimeout(() => {
+		release();
+		retry = setInterval(release, 50);
 	}, 1_000);
 	try {
 		return await read();
 	} finally {
 		clearTimeout(watchdog);
+		clearInterval(retry);
 		expect(released).toBe(false);
 	}
 }
@@ -8408,9 +8417,17 @@ describe("runtime dependency regressions", () => {
 			hostOs: ["!win32"],
 			accepted: false,
 		},
+		// npm can skip an optional provider whose engines reject the runtime.
+		{
+			peer: "required",
+			host: "1.0.0",
+			hostOs: undefined,
+			hostEngines: { node: ">=99" },
+			accepted: false,
+		},
 	])(
 		"checks a bundled child's $peer peer against an optional provider (host@$host, os $hostOs)",
-		async ({ peer, host, hostOs, accepted }) => {
+		async ({ peer, host, hostOs, accepted, ...row }) => {
 			const root = await realpath(
 				await mkdtemp(
 					join(tmpdir(), "yandex-bundled-optional-peer-"),
@@ -8477,6 +8494,9 @@ describe("runtime dependency regressions", () => {
 											version: range,
 											resolved: `https://registry.example.test/${name}-${range}.tgz`,
 											...(hostOs ? { os: hostOs } : {}),
+											...("hostEngines" in row
+												? { engines: row.hostEngines }
+												: {}),
 										},
 							),
 					},
@@ -8669,9 +8689,11 @@ describe("runtime dependency regressions", () => {
 		it.each([
 			["global empty", [["g", "size", ""]], manifest.length],
 			[
+				// A stale size of 20 still frames the empty record (node-tar also
+				// applies it to that header), but would cut the manifest short.
 				"global, then empty global",
 				[
-					["g", "size", String(manifest.length)],
+					["g", "size", "20"],
 					["g", "size", ""],
 				],
 				manifest.length,
@@ -11737,6 +11759,7 @@ describe("runtime dependency regressions", () => {
 
 	it.each([
 		{ edge: "optional", failure: "E404", planned: true },
+		{ edge: "optional", failure: "cutoff", planned: true },
 		{ edge: "optional", failure: "ETIMEDOUT", planned: false },
 		{ edge: "required", failure: "E404", planned: false },
 	] as const)(
@@ -11774,7 +11797,9 @@ describe("runtime dependency regressions", () => {
 								? Promise.reject(
 										failure === "E404"
 											? new RegistryNotFound("child@1.0.0")
-											: new Error("ETIMEDOUT"),
+											: failure === "cutoff"
+												? new NoEligibleVersion("child@1.0.0")
+												: new Error("ETIMEDOUT"),
 									)
 								: registryStub().resolve(name, range),
 					},
@@ -12515,9 +12540,22 @@ describe("runtime dependency regressions", () => {
 		// pnpm reads an alias's "*" unconstrained, like "^" and "~", so a
 		// prerelease workspace package satisfies it.
 		{ spec: "workspace:leaf@*", version: "1.0.0-beta.1" },
+		// pnpm reads an empty reference as "*" too.
+		{ spec: "workspace:", version: "1.0.0-beta.1" },
+		// pnpm 10.33.2 installs a project with publishConfig.directory from
+		// that folder and records it as the importer's publishDirectory.
+		{ spec: "workspace:*", version: "1.0.0", publish: "dist" },
 	])(
 		"accepts an injected workspace child that its owner requests by workspace: range ($spec)",
-		async ({ spec, version }) => {
+		async ({
+			spec,
+			version,
+			publish,
+		}: {
+			spec: string;
+			version: string;
+			publish?: string;
+		}) => {
 			const root = await realpath(
 				await mkdtemp(join(tmpdir(), "yandex-pnpm-injected-")),
 			);
@@ -12532,7 +12570,7 @@ describe("runtime dependency regressions", () => {
 				);
 				const leaf = join(
 					store,
-					"leaf@file+packages+leaf/node_modules",
+					`leaf@file+packages+leaf${publish ? `+${publish}` : ""}/node_modules`,
 				);
 				const carrierManifest = {
 					name: "carrier",
@@ -12564,7 +12602,7 @@ describe("runtime dependency regressions", () => {
 					},
 				});
 				await symlink(
-					"../../leaf@file+packages+leaf/node_modules/leaf",
+					`../../leaf@file+packages+leaf${publish ? `+${publish}` : ""}/node_modules/leaf`,
 					join(carrier, "leaf"),
 					"dir",
 				);
@@ -12586,7 +12624,7 @@ describe("runtime dependency regressions", () => {
 								"node_modules/.pnpm/carrier@file+packages+carrier/node_modules/carrier",
 							],
 							"packages/leaf": [
-								"node_modules/.pnpm/leaf@file+packages+leaf/node_modules/leaf",
+								`node_modules/.pnpm/leaf@file+packages+leaf${publish ? `+${publish}` : ""}/node_modules/leaf`,
 							],
 						},
 						layoutVersion: 5,
@@ -12605,8 +12643,13 @@ describe("runtime dependency regressions", () => {
 						"    dependencies:",
 						"      leaf:",
 						"        specifier: " + spec,
-						"        version: file:packages/leaf",
-						"  packages/leaf: {}",
+						`        version: file:packages/leaf${publish ? `/${publish}` : ""}`,
+						...(publish
+							? [
+									"  packages/leaf:",
+									`    publishDirectory: ${publish}`,
+								]
+							: ["  packages/leaf: {}"]),
 						"  packages/site:",
 						"    dependencies:",
 						"      carrier:",
@@ -12615,13 +12658,13 @@ describe("runtime dependency regressions", () => {
 						"packages:",
 						"  carrier@file:packages/carrier:",
 						"    resolution: {directory: packages/carrier, type: directory}",
-						"  leaf@file:packages/leaf:",
-						"    resolution: {directory: packages/leaf, type: directory}",
+						`  leaf@file:packages/leaf${publish ? `/${publish}` : ""}:`,
+						`    resolution: {directory: packages/leaf${publish ? `/${publish}` : ""}, type: directory}`,
 						"snapshots:",
 						"  carrier@file:packages/carrier:",
 						"    dependencies:",
-						"      leaf: file:packages/leaf",
-						"  leaf@file:packages/leaf: {}",
+						`      leaf: file:packages/leaf${publish ? `/${publish}` : ""}`,
+						`  leaf@file:packages/leaf${publish ? `/${publish}` : ""}: {}`,
 						"",
 					].join("\n"),
 				);
@@ -13885,6 +13928,11 @@ describe("runtime dependency regressions", () => {
 			read: "require('path').join(__dirname, 'config.json')",
 			accepted: true,
 		},
+		// A comment that quotes the build path is no fixed read.
+		{
+			read: "COMMENT",
+			accepted: true,
+		},
 	])(
 		"checks how a local package reads a packed asset: $read",
 		async ({ read, accepted }) => {
@@ -13905,11 +13953,13 @@ describe("runtime dependency regressions", () => {
 				await writeFile(join(local, "config.json"), "{}");
 				await writeFile(
 					join(local, "index.cjs"),
-					`module.exports = require('fs').readFileSync(${
-						read === "ROOT"
-							? JSON.stringify(join(local, "config.json"))
-							: read
-					}, 'utf8');`,
+					read === "COMMENT"
+						? `// Was ${JSON.stringify(join(local, "config.json"))}.\nmodule.exports = require('fs').readFileSync(require('path').join(__dirname, 'config.json'), 'utf8');`
+						: `module.exports = require('fs').readFileSync(${
+								read === "ROOT"
+									? JSON.stringify(join(local, "config.json"))
+									: read
+							}, 'utf8');`,
 				);
 				const output = join(root, "server");
 				await mkdir(output);
@@ -13946,6 +13996,8 @@ describe("runtime dependency regressions", () => {
 	it.each([
 		{ request: "./helper.cjs", accepted: true },
 		{ request: "./helper", accepted: true },
+		// require loads a folder through its own package.json main.
+		{ request: "./helpers", accepted: true },
 		// Node resolves this from the linked source folder's real path; the
 		// installed package is named widget, so it then looks for widget-src.
 		{ request: "../widget-src/helper.cjs", accepted: false },
@@ -13972,6 +14024,20 @@ describe("runtime dependency regressions", () => {
 					join(source, "helper.cjs"),
 					"module.exports = 1;",
 				);
+				// require adds .js, not .cjs, to an extensionless request.
+				await writeFile(
+					join(source, "helper.js"),
+					"module.exports = 1;",
+				);
+				await mkdir(join(source, "helpers"));
+				await writeFile(
+					join(source, "helpers/package.json"),
+					JSON.stringify({ main: "./entry.cjs" }),
+				);
+				await writeFile(
+					join(source, "helpers/entry.cjs"),
+					"module.exports = 1;",
+				);
 				await mkdir(join(root, "node_modules"));
 				await symlink(
 					source,
@@ -13987,6 +14053,87 @@ describe("runtime dependency regressions", () => {
 							contents: "require('widget');",
 						},
 					],
+					pathToFileURL(`${output}/`),
+				);
+				if (request === "./helper")
+					expect(trace.files).toContain(
+						join(source, "helper.js"),
+					);
+				const planning = planLocalArchives(
+					[
+						{
+							name: "widget",
+							version: "1.0.0",
+							location: "node_modules/widget",
+							localDirectory: source,
+						},
+					],
+					trace,
+				);
+				if (accepted)
+					await expect(planning).resolves.toBeDefined();
+				else
+					await expect(planning).rejects.toThrow(
+						/leaves the package/,
+					);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each([
+		// ES module requests are URLs: Node decodes %20 and drops the query.
+		{
+			code: "import './helper%20file.mjs?v=1';",
+			accepted: true,
+		},
+		{
+			code: "import '../widget-src/helper%20file.mjs';",
+			accepted: false,
+		},
+		// A module-relative asset read, which nft evaluates to an absolute path.
+		{
+			code: "import { readFileSync } from 'node:fs'; export default readFileSync(new URL('./config.json', import.meta.url));",
+			accepted: true,
+		},
+		{
+			code: "import { readFileSync } from 'node:fs'; export default readFileSync(new URL('../widget-src/config.json', import.meta.url));",
+			accepted: false,
+		},
+	])(
+		"checks a linked ES module package's relative load from its installed folder: $code",
+		async ({ code, accepted }) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-linked-esm-relative-"),
+				),
+			);
+			try {
+				const source = join(root, "packages/widget-src");
+				await writeManifests(root, {
+					"packages/widget-src": {
+						name: "widget",
+						version: "1.0.0",
+						main: "index.mjs",
+					},
+				});
+				await writeFile(join(source, "index.mjs"), code);
+				await writeFile(
+					join(source, "helper file.mjs"),
+					"export {};",
+				);
+				await writeFile(join(source, "config.json"), "{}");
+				await mkdir(join(root, "node_modules"));
+				await symlink(
+					source,
+					join(root, "node_modules/widget"),
+					"dir",
+				);
+				const output = join(root, "server");
+				await mkdir(output);
+				const trace = await traceRuntimeDependencies(
+					[{ path: "index.mjs", contents: "import 'widget';" }],
 					pathToFileURL(`${output}/`),
 				);
 				const planning = planLocalArchives(
@@ -15352,6 +15499,80 @@ describe("runtime dependency regressions", () => {
 			await rm(root, { recursive: true, force: true });
 		}
 	});
+
+	// Node 22.12 loads a nearer main, or a nearer subfolder's own main, before
+	// it checks a farther package's exports.
+	it.each<{
+		request: string;
+		files: Record<string, string>;
+		near: string;
+	}>([
+		{
+			request: "dep",
+			files: {
+				"package.json": JSON.stringify({ main: "./near.cjs" }),
+				"near.cjs": "module.exports = 'near';",
+			},
+			near: "near.cjs",
+		},
+		{
+			request: "dep/feature",
+			files: {
+				"feature/package.json": JSON.stringify({
+					main: "./entry.cjs",
+				}),
+				"feature/entry.cjs": "module.exports = 'near';",
+			},
+			near: "feature/entry.cjs",
+		},
+	])(
+		"requires a nearer main before a farther package's exports ($request)",
+		async ({ request, files, near }) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-cjs-nearer-main-")),
+			);
+			try {
+				await writeManifests(root, {
+					"node_modules/dep": {
+						name: "dep",
+						version: "1.0.0",
+						exports: {
+							".": "./far.cjs",
+							"./feature": "./far.cjs",
+						},
+					},
+				});
+				await writeFile(
+					join(root, "node_modules/dep/far.cjs"),
+					"module.exports = 'far';",
+				);
+				const nearer = join(root, "app/node_modules/dep");
+				for (const [path, contents] of Object.entries(files)) {
+					await mkdir(dirname(join(nearer, path)), {
+						recursive: true,
+					});
+					await writeFile(join(nearer, path), contents);
+				}
+				const output = join(root, "app/server");
+				await mkdir(output, { recursive: true });
+				const trace = await traceRuntimeDependencies(
+					[
+						{
+							path: "index.cjs",
+							contents: `require(${JSON.stringify(request)});`,
+						},
+					],
+					pathToFileURL(`${output}/`),
+				);
+				expect(trace.files).toContain(join(nearer, near));
+				expect(trace.files).not.toContain(
+					join(root, "node_modules/dep/far.cjs"),
+				);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 
 	// Node 22.12 (probe): require skips a nearer folder whose manifest has no
 	// exports, no main and no index, but fails at one whose main is missing.

@@ -29,7 +29,13 @@ export interface PreparationOutput {
 	readonly routePlan: RoutePlan;
 	readonly functions: readonly FunctionArtifactDescriptor[];
 }
-/** File and directory mutations stay within `root`, the Function Artifact directory. */
+/**
+ * Mutations that carry `root`, the Function Artifact directory, stay within
+ * it. `removeDirectory` carries no `root`: it removes the build's server
+ * output directory, recursively, when the build has no Function Artifact, and
+ * the plan checks first that this directory does not overlap the client
+ * output.
+ */
 export type Mutation =
 	| {
 			readonly kind: "writeBinaryFile";
