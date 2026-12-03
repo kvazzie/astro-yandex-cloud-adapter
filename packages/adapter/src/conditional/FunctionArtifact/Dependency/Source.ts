@@ -154,9 +154,11 @@ async function readManifest(
 	path: string,
 ): Promise<PackageJson | undefined> {
 	try {
+		// Provenance scans read manifests the artifact never uses, so a pipe
+		// with no writer must fail here instead of blocking.
 		return await resolvePnpmCatalogs(
 			JSON.parse(
-				stripJsonBom(await readFile(path, "utf8")),
+				stripJsonBom(await readFileText(path)),
 			) as PackageJson,
 			path,
 		);
@@ -564,6 +566,15 @@ async function readRegularFile(
 ): Promise<string | false> {
 	const read = await readRegularFileWithTime(path);
 	return read === false ? false : read.text;
+}
+
+/** Reads a regular file; any other path, such as a pipe, is an error. */
+export async function readFileText(
+	path: string,
+): Promise<string> {
+	const text = await readRegularFile(path);
+	if (text === false) throw new Error("Not a regular file.");
+	return text;
 }
 
 /**
@@ -1404,12 +1415,19 @@ export async function readPnpmInstallationBindings(
 				readers.some(
 					(reader) => reader.lockedEdges(owner) !== undefined,
 				),
-			registryPin: (owner: PnpmOwner, slot: string) =>
-				readers
-					.find(
-						(reader) => reader.lockedEdges(owner) !== undefined,
-					)
-					?.registryPin(owner, slot),
+			/**
+			 * An owner's pin with the installation that recorded it, whose
+			 * lockfile alone describes the pinned package's own edges.
+			 */
+			registryPin: (owner: PnpmOwner, slot: string) => {
+				const index = readers.findIndex(
+					(reader) => reader.lockedEdges(owner) !== undefined,
+				);
+				const pin = readers[index]?.registryPin(owner, slot);
+				return (
+					pin && { ...pin, directories: [directories[index]!] }
+				);
+			},
 			/** The override rules of the installation that locked a package. */
 			overridesOf: (owner: PnpmOwner) => {
 				const index = Math.max(

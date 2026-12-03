@@ -49,10 +49,11 @@ export interface RuntimeTrace {
 /**
  * How a file was requested: by package name, looked up from the importing
  * file's folder or, for an imports-map target, from the declaring package's
- * folder; or by path.
+ * folder; or by path. `passed` lists the canonical folders of nearer copies
+ * that the lookup could not load the request from.
  */
 export type ModuleRequest =
-  | { name: string; from?: string }
+  | { name: string; from?: string; passed?: string[] }
   // fixed: the loader names the path literally, so it stays the build
   // machine's path wherever the artifact places the loader. relative: the
   // loader's own relative request, which Node resolves from wherever the
@@ -212,6 +213,8 @@ export async function traceRuntimeDependencies(
     request: string,
     from: string,
     cjs: boolean,
+    // Receives the nearer copies that a require passes on the way.
+    passed: string[],
   ): Promise<
     { path: string; manifest?: string } | { blocked: true } | undefined
   > => {
@@ -295,6 +298,7 @@ export async function traceRuntimeDependencies(
               join(root, request.slice(packageName.length)),
             );
             if (found) return found;
+            if (await hasFolder(root)) passed.push(await canonical(root));
           }
           // An ES module stops at a package folder without a manifest too.
           else if (await hasFolder(root)) return undefined;
@@ -318,7 +322,9 @@ export async function traceRuntimeDependencies(
   const requireFrom = async (
     target: string,
   ): Promise<
-    { path: string; manifest?: string } | { blocked: true } | undefined
+    | { path: string; manifest?: string; main?: true }
+    | { blocked: true }
+    | undefined
   > => {
     const extensions = [".js", ".json", ".node"];
     const indexes = extensions.map((extension) => `index${extension}`);
@@ -361,12 +367,13 @@ export async function traceRuntimeDependencies(
         : { path: index, ...(text === undefined ? {} : { manifest }) };
     }
     const entry = resolvePath(folder, main);
-    const path = await first([
+    const selected = await first([
       entry,
       ...extensions.map((extension) => entry + extension),
       ...indexes.map((name) => join(entry, name)),
-      ...indexes.map((name) => join(folder, name)),
     ]);
+    if (selected !== undefined) return { path: selected, manifest, main: true };
+    const path = await first(indexes.map((name) => join(folder, name)));
     return path === undefined ? { blocked: true } : { path, manifest };
   };
   // Whether the nearest package a bare request names selects, through its
@@ -820,22 +827,52 @@ export async function traceRuntimeDependencies(
     // Node 22.12 loads the one file its exports select under the runtime's
     // conditions; nft can reject a package over a missing fallback Node
     // never reaches, or trace every conditional target at once.
-    const selected = await exportsFallback(
-      scoped.request,
-      scoped.parent,
-      cjsResolve,
-    );
-    if (selected && "path" in selected && selected.manifest !== undefined)
+    const passed: string[] = [];
+    // A require of a path tries the file, then the folder's main and index,
+    // from the resolver's base. "." and ".." name a folder, as "/" does.
+    const required =
+      cjsResolve &&
+      !selection &&
+      (isAbsolute(scoped.request) || /^\.{1,2}(?:\/|$)/.test(scoped.request));
+    const selected = required
+      ? await requireFrom(
+          resolvePath(dirname(scoped.parent), scoped.request) +
+            (/(?:^|\/)\.{0,2}$/.test(scoped.request) ? sep : ""),
+        )
+      : await exportsFallback(scoped.request, scoped.parent, cjsResolve, passed);
+    // A folder's index loads without the manifest beside it; only a main
+    // that selects the file needs it.
+    if (
+      selected &&
+      "path" in selected &&
+      selected.manifest !== undefined &&
+      (!required || ("main" in selected && selected.main))
+    )
       scopes.push({ parent, manifest: selected.manifest });
     try {
       // These fail the import as Node does; the recovery below still names
       // the package the artifact needs.
       if (missing) throw new Error(`Cannot find module ${exact}`);
       if (selected && "blocked" in selected)
-        throw new Error(`Package subpath ${scoped.request} is not exported`);
+        throw new Error(`Cannot load ${scoped.request} from ${scoped.parent}`);
       resolved =
-        selected?.path ??
-        (await resolve(scoped.request, scoped.parent, job, cjsResolve));
+        selected && !required
+          ? selected.path
+          : // nft follows the links of the path that Node selects.
+            await resolve(
+              selected?.path ?? scoped.request,
+              scoped.parent,
+              job,
+              cjsResolve,
+            );
+      // nft also finds names Node never tries, such as a folder's
+      // extensionless index. Only a planned file can be missing on disk.
+      if (
+        required &&
+        !selected &&
+        ![resolved].flat().some((path) => planned.has(path))
+      )
+        throw new Error(`Cannot find module ${scoped.request}`);
     } catch (cause) {
       // An import nft cannot resolve still names a package the artifact needs.
       if (record && name) imports.push({ name, parent });
@@ -863,7 +900,16 @@ export async function traceRuntimeDependencies(
       // Only the emitted manifest's own imports map can reach itself.
       mapped !== selection?.selfName
     )
-      imports.push({ name: mapped, parent });
+      imports.push({
+        name: mapped,
+        parent,
+        loaded: await loadedCopy(
+          mapped,
+          parent,
+          scoped.parent,
+          [resolved].flat()[0]!,
+        ),
+      });
     // Publish the parent's edge set before any await, so sibling resolutions
     // of the same parent add to it instead of replacing it.
     let targets = moduleEdges.get(parent);
@@ -875,7 +921,11 @@ export async function traceRuntimeDependencies(
         loads.push({
           parent,
           target,
-          request: base === parent ? { name } : { name, from: dirname(base) },
+          request: {
+            name,
+            ...(base === parent ? {} : { from: dirname(base) }),
+            ...(passed.length ? { passed } : {}),
+          },
         });
       // A path load reaches the file through the requested path, including
       // links that nft resolves away.
@@ -931,13 +981,23 @@ export async function traceRuntimeDependencies(
           for (const binding of mapped
             ? [mapped]
             : await installedBindings(target, base)) {
-            if (inServer(parent)) imports.push({ name: binding, parent });
+            if (inServer(parent))
+              imports.push({
+                name: binding,
+                parent,
+                // Node looks a mapped package up from the declaring manifest.
+                loaded: await loadedCopy(binding, parent, scoped.parent, target),
+              });
             loads.push({
               parent,
               target,
               request:
                 mapped && selection
-                  ? { name: binding, from: selection.scope }
+                  ? {
+                      name: binding,
+                      from: selection.scope,
+                      ...(passed.length ? { passed } : {}),
+                    }
                   : { name: binding },
             });
           }
