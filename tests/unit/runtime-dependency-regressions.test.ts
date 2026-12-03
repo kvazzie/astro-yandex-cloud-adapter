@@ -8717,19 +8717,28 @@ describe("runtime dependency regressions", () => {
 		);
 
 		// node-tar 6.2.1 (probe) applies a global size after the entry's own,
-		// so the global one frames the body: npm extracts a 12-byte prefix of
-		// big.bin and a 12-byte package.json, which names no package.
+		// so the global one frames the body.
 		it("lets a global PAX size win over the entry's own, as node-tar does", () => {
+			// The manifest's own size of 12 would cut it short; node-tar frames
+			// it with the global size, the manifest's full length (probe).
 			const archive = Buffer.concat([
-				...meta("pax_global_header", "g", record("size", "12")),
-				...meta("PaxHeader/big", "x", record("size", "513")),
-				block("package/big.bin", 0, "0"),
-				padded(Buffer.alloc(513, 97)),
+				...meta(
+					"pax_global_header",
+					"g",
+					record("size", String(manifest.length)),
+				),
+				...meta(
+					"PaxHeader/package.json",
+					"x",
+					record("size", "12"),
+				),
 				block("package/package.json", manifest.length, "0"),
 				padded(manifest),
 				Buffer.alloc(1024),
 			]);
-			expect(readPackedManifest(archive)).toBeUndefined();
+			expect(readPackedManifest(archive)).toMatchObject({
+				name: "leaf",
+			});
 		});
 
 		it("names the next file from an old GNU long-name record", () => {
@@ -15573,6 +15582,464 @@ describe("runtime dependency regressions", () => {
 			}
 		},
 	);
+
+	// Node 22.12 (probe) looks a createRequire request up from its own base.
+	it.each([
+		{
+			base: "new URL('./nested/anchor.cjs', import.meta.url)",
+			found: "nested",
+		},
+		{
+			base: "fileURLToPath(new URL('./nested/', import.meta.url))",
+			found: "nested",
+		},
+		{
+			base: "join(import.meta.dirname, 'nested', 'x.js')",
+			found: "nested",
+		},
+		{ base: "import.meta.url", found: "root" },
+	])(
+		"resolves a createRequire request from its base: $base",
+		async ({ base, found }) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-create-require-base-"),
+				),
+			);
+			try {
+				const local = join(root, "node_modules/local");
+				await writeManifests(root, {
+					"node_modules/local": {
+						name: "local",
+						version: "1.0.0",
+						main: "index.mjs",
+					},
+					"node_modules/plugin": {
+						name: "plugin",
+						version: "1.0.0",
+					},
+					"node_modules/local/nested/node_modules/plugin": {
+						name: "plugin",
+						version: "2.0.0",
+					},
+				});
+				const plugins = {
+					root: join(root, "node_modules/plugin/index.js"),
+					nested: join(
+						local,
+						"nested/node_modules/plugin/index.js",
+					),
+				};
+				for (const path of Object.values(plugins))
+					await writeFile(path, "module.exports = 1;");
+				await writeFile(
+					join(local, "index.mjs"),
+					`import { createRequire } from 'node:module'; import { join } from 'node:path'; import { fileURLToPath } from 'node:url'; const load = createRequire(${base}); load('plugin'); load('./helper.cjs');`,
+				);
+				for (const folder of [local, join(local, "nested")])
+					await writeFile(join(folder, "helper.cjs"), "");
+				const output = join(root, "server");
+				await mkdir(output);
+				const trace = await traceRuntimeDependencies(
+					[{ path: "index.mjs", contents: "import 'local';" }],
+					pathToFileURL(`${output}/`),
+				);
+				const other = found === "root" ? "nested" : "root";
+				expect(trace.files).toContain(plugins[found as "root"]);
+				expect(trace.files).not.toContain(plugins[other]);
+				// The importing module stays the one that loads the file.
+				const entry = join(local, "index.mjs");
+				expect(
+					trace.parents.get(plugins[found as "root"]),
+				).toEqual([entry]);
+				const folder =
+					found === "root" ? local : join(local, "nested");
+				expect(
+					trace.requests
+						.get(join(folder, "helper.cjs"))
+						?.get(entry),
+				).toContainEqual({
+					path: join(folder, "helper.cjs"),
+					relative:
+						found === "root"
+							? "./helper.cjs"
+							: "nested/./helper.cjs",
+				});
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("traces a literal file: import and rejects its fixed build path", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-file-url-import-")),
+		);
+		try {
+			const local = join(root, "node_modules/local");
+			await writeManifests(root, {
+				"node_modules/local": {
+					name: "local",
+					version: "1.0.0",
+					main: "index.mjs",
+				},
+			});
+			await writeFile(
+				join(local, "entry file.mjs"),
+				"export {};",
+			);
+			await writeFile(
+				join(local, "index.mjs"),
+				`import ${JSON.stringify(`${pathToFileURL(join(local, "entry file.mjs")).href}?v=1`)};`,
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[{ path: "index.mjs", contents: "import 'local';" }],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.files).toContain(
+				join(local, "entry file.mjs"),
+			);
+			await expect(
+				planLocalArchives(
+					[
+						{
+							name: "local",
+							version: "1.0.0",
+							location: "node_modules/local",
+							localDirectory: local,
+						},
+					],
+					trace,
+				),
+			).rejects.toThrow(/absolute build path/);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each([
+		{ code: "require('dep');", version: "2.0.0" },
+		// Two loads that need different copies cannot share one root slot.
+		{
+			code: "require('dep'); require('dep/sub.js');",
+			version: undefined,
+		},
+	])(
+		"plans the farther package that require reaches: $code",
+		async ({ code, version }) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-farther-binding-")),
+			);
+			try {
+				// Node 22.12 passes app's dep for the root request, which has no
+				// entry, but still loads its subpath.
+				await writeManifests(root, {
+					app: { name: "app", dependencies: { dep: "^2.0.0" } },
+					"app/node_modules/dep": { name: "dep" },
+					"node_modules/dep": { name: "dep", version: "2.0.0" },
+				});
+				await writeFile(
+					join(root, "app/node_modules/dep/sub.js"),
+					"",
+				);
+				await writeFile(
+					join(root, "node_modules/dep/index.js"),
+					"",
+				);
+				const output = join(root, "app/dist");
+				await mkdir(output);
+				const trace = await traceRuntimeDependencies(
+					[{ path: "index.cjs", contents: code }],
+					pathToFileURL(`${output}/`),
+				);
+				expect(trace.packages).toEqual(new Set(["dep"]));
+				expect(trace.bindings).toEqual(
+					new Map(version ? [["dep", root]] : []),
+				);
+				const planning = resolvePinnedRuntimeDependencies(
+					pathToFileURL(`${root}/app/`),
+					new Set(trace.packages),
+					registryStub(),
+					false,
+					trace.bindings,
+				);
+				if (version)
+					expect(await planning).toMatchObject([
+						{
+							name: "dep",
+							version,
+							location: "node_modules/dep",
+						},
+					]);
+				else
+					await expect(planning).rejects.toThrow(
+						/exact version/,
+					);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	// pnpm 10.33.2 (probe) keeps a variant it skipped for this platform in its
+	// installed lockfile, with either linker.
+	it.each([
+		{ owner: "isolated", range: "^1.0.0", pinned: true },
+		{ owner: "hoisted", range: "^1.0.0", pinned: true },
+		{
+			owner: "workspace project",
+			range: "^1.0.0",
+			pinned: true,
+		},
+		// The owner's manifest no longer asks for the locked version.
+		{ owner: "isolated", range: "^1.3.0", pinned: false },
+	])(
+		"pins an absent optional variant from pnpm's lockfile ($owner owner, $range)",
+		async ({ owner, range, pinned }) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-pnpm-skipped-variant-"),
+				),
+			);
+			try {
+				const project = owner === "workspace project";
+				const folder = project
+					? "packages/carrier"
+					: owner === "hoisted"
+						? "node_modules/carrier"
+						: "node_modules/.pnpm/carrier@1.0.0/node_modules/carrier";
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						dependencies: { carrier: "1.0.0" },
+					},
+					[folder]: {
+						name: "carrier",
+						version: "1.0.0",
+						optionalDependencies: { native: range },
+					},
+				});
+				await mkdir(join(root, "node_modules/.pnpm"), {
+					recursive: true,
+				});
+				if (owner !== "hoisted")
+					await symlink(
+						join(root, folder),
+						join(root, "node_modules/carrier"),
+						"dir",
+					);
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						nodeLinker:
+							owner === "hoisted" ? "hoisted" : "isolated",
+						virtualStoreDir: ".pnpm",
+						skipped: ["native@1.2.0", "helper@1.1.0"],
+						...(owner === "hoisted"
+							? {
+									hoistedLocations: {
+										"carrier@1.0.0": ["node_modules/carrier"],
+									},
+								}
+							: {}),
+					}),
+				);
+				const edges = {
+					optionalDependencies: { native: "1.2.0" },
+				};
+				await writeFile(
+					join(root, "node_modules/.pnpm/lock.yaml"),
+					JSON.stringify({
+						lockfileVersion: "9.0",
+						importers: project
+							? {
+									"packages/carrier": {
+										optionalDependencies: {
+											native: {
+												specifier: range,
+												version: "1.2.0",
+											},
+										},
+									},
+								}
+							: {},
+						packages: {
+							"native@1.2.0": {
+								resolution: { integrity: "sha512-native" },
+							},
+							"helper@1.1.0": {
+								resolution: { integrity: "sha512-helper" },
+							},
+						},
+						snapshots: {
+							...(project ? {} : { "carrier@1.0.0": edges }),
+							"native@1.2.0": {
+								dependencies: { helper: "1.1.0" },
+								optional: true,
+							},
+							"helper@1.1.0": { optional: true },
+						},
+					}),
+				);
+				// The registry has newer releases than pnpm locked.
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					{
+						resolve: (name, requested) =>
+							Promise.resolve({
+								name,
+								version: /^\d/.test(requested)
+									? requested
+									: "1.9.0",
+								...(name === "native"
+									? { dependencies: { helper: "^1.0.0" } }
+									: {}),
+							}),
+					},
+				);
+				const found = (name: string) =>
+					graph.find((entry) => entry.name === name);
+				expect(found("native")).toMatchObject(
+					pinned
+						? { version: "1.2.0", integrity: "sha512-native" }
+						: { version: "1.9.0" },
+				);
+				// The skipped variant's own dependency is locked too.
+				expect(found("helper")).toMatchObject(
+					pinned
+						? { version: "1.1.0", integrity: "sha512-helper" }
+						: { version: "1.9.0" },
+				);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("applies the root pnpm overrides to a package a workspace member links", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-pnpm-member-overrides-"),
+			),
+		);
+		try {
+			// The member's node_modules holds links alone; the install marker, the
+			// store and the overrides belong to the workspace root.
+			const store = "node_modules/.pnpm";
+			const carrier = `${store}/carrier@1.0.0/node_modules`;
+			const leaf = `${store}/leaf@2.0.0/node_modules/leaf`;
+			await writeManifests(root, {
+				"": { name: "root", private: true },
+				"packages/site": {
+					name: "site",
+					dependencies: { carrier: "1.0.0" },
+				},
+				[`${carrier}/carrier`]: {
+					name: "carrier",
+					version: "1.0.0",
+					dependencies: { leaf: "^1.0.0" },
+				},
+				[leaf]: { name: "leaf", version: "2.0.0" },
+			});
+			await mkdir(join(root, "packages/site/node_modules"));
+			for (const [target, link] of [
+				[leaf, `${carrier}/leaf`],
+				[
+					`${carrier}/carrier`,
+					"packages/site/node_modules/carrier",
+				],
+			] as const)
+				await symlink(
+					join(root, target),
+					join(root, link),
+					"dir",
+				);
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "isolated",
+					virtualStoreDir: ".pnpm",
+				}),
+			);
+			await writeFile(
+				join(root, store, "lock.yaml"),
+				JSON.stringify({
+					lockfileVersion: "9.0",
+					overrides: { "carrier>leaf": "2.0.0" },
+					importers: {
+						"packages/site": {
+							dependencies: {
+								carrier: {
+									specifier: "1.0.0",
+									version: "1.0.0",
+								},
+							},
+						},
+					},
+					packages: {
+						"carrier@1.0.0": {
+							resolution: { integrity: "sha512-carrier" },
+						},
+						"leaf@2.0.0": {
+							resolution: { integrity: "sha512-leaf" },
+						},
+					},
+					snapshots: {
+						"carrier@1.0.0": { dependencies: { leaf: "2.0.0" } },
+						"leaf@2.0.0": {},
+					},
+				}),
+			);
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/packages/site/`),
+				new Set(["carrier"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "leaf"),
+			).toMatchObject({
+				version: "2.0.0",
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("requires index.js beside a file called index", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-cjs-extensionless-index-"),
+			),
+		);
+		try {
+			// Node 22.12 (probe) loads index.js and never tries a bare index.
+			await writeManifests(root, {
+				"node_modules/dep": { name: "dep", version: "1.0.0" },
+			});
+			const dep = join(root, "node_modules/dep");
+			await writeFile(
+				join(dep, "index"),
+				"module.exports = 'bare';",
+			);
+			await writeFile(
+				join(dep, "index.js"),
+				"module.exports = 'js';",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[{ path: "index.cjs", contents: "require('dep');" }],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.files).toContain(join(dep, "index.js"));
+			expect(trace.files).not.toContain(join(dep, "index"));
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 
 	// Node 22.12 (probe): require skips a nearer folder whose manifest has no
 	// exports, no main and no index, but fails at one whose main is missing.

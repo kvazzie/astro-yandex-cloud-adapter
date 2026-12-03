@@ -2081,7 +2081,8 @@ describe("install registry metadata", () => {
 
 		it("takes the configured tag from npm view when npm config cannot name it", async () => {
 			vi.stubEnv("npm_config_before", "2020-06-01");
-			const tags = { latest: "1.0.0", next: "1.1.0" };
+			// tag=next names 1.0.0, below the highest eligible 1.1.0.
+			const tags = { latest: "1.1.0", next: "1.0.0" };
 			const dated = {
 				"1.0.0": "2020-01-01T00:00:00.000Z",
 				"1.1.0": "2020-02-01T00:00:00.000Z",
@@ -2104,7 +2105,7 @@ describe("install registry metadata", () => {
 					);
 					return reply(
 						version === "*"
-							? rows[1]
+							? rows[0]
 							: exact
 								? {
 										...exact,
@@ -2119,7 +2120,107 @@ describe("install registry metadata", () => {
 			);
 			await expect(
 				npmRegistry.resolve("child", "^1.0.0"),
+			).resolves.toMatchObject({ version: "1.0.0" });
+		});
+
+		it("takes the configured tag from the candidates when the tag read fails", async () => {
+			const tags = { latest: "1.1.0", next: "1.0.0" };
+			const dated = {
+				"1.0.0": "2020-01-01T00:00:00.000Z",
+				"1.1.0": "2020-02-01T00:00:00.000Z",
+			};
+			const rows = ["1.0.0", "1.1.0"].map((version) => ({
+				version,
+				"dist-tags": tags,
+			}));
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args[0] === "config")
+						return Promise.resolve({
+							stdout: `${args[2] === "before" ? cutoff.toString() : "next"}\n`,
+							stderr: "",
+						});
+					const version = viewed(args[args.indexOf("--") + 1]!);
+					// npm view child@* times out; the other reads succeed.
+					if (version === "*")
+						return Promise.reject(new Error("ETIMEDOUT"));
+					const exact = rows.find(
+						(row) => row.version === version,
+					);
+					return reply(
+						exact
+							? args.includes("time")
+								? dated
+								: {
+										...exact,
+										time: dated,
+										dist: {
+											tarball:
+												"https://registry.example.test/child.tgz",
+										},
+									}
+							: rows,
+					);
+				},
+			);
+			await expect(
+				npmRegistry.resolve("child", "^1.0.0"),
+			).resolves.toMatchObject({ version: "1.0.0" });
+		});
+
+		it("reads again when the pick's own row dates it after the cutoff", async () => {
+			// 1.2.0 was published after the first time read, which lists no time
+			// for it; its own row, and the next time read, date it.
+			const tags = { latest: "1.1.0" };
+			const early = {
+				"1.0.0": "2020-01-01T00:00:00.000Z",
+				"1.1.0": "2020-02-01T00:00:00.000Z",
+			};
+			const all = {
+				...early,
+				"1.2.0": "2021-01-01T00:00:00.000Z",
+			};
+			let heads = 0;
+			const rows = ["1.0.0", "1.1.0", "1.2.0"].map(
+				(version) => ({
+					version,
+					"dist-tags": tags,
+				}),
+			);
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args[0] === "config")
+						return Promise.resolve({
+							stdout: `${args[2] === "before" ? cutoff.toString() : "other"}\n`,
+							stderr: "",
+						});
+					const version = viewed(args[args.indexOf("--") + 1]!);
+					if (version === "*")
+						return reply({
+							...rows[1],
+							time: heads++ === 0 ? early : all,
+						});
+					const exact = rows.find(
+						(row) => row.version === version,
+					);
+					return reply(
+						exact
+							? {
+									...exact,
+									time: all,
+									dist: {
+										tarball:
+											"https://registry.example.test/child.tgz",
+									},
+								}
+							: rows,
+					);
+				},
+			);
+			await expect(
+				npmRegistry.resolve("child", "^1.0.0"),
 			).resolves.toMatchObject({ version: "1.1.0" });
+			expect(heads).toBe(2);
 		});
 
 		it("reports the registry's E404 apart from other failures", async () => {

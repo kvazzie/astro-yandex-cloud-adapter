@@ -23,6 +23,11 @@ export interface RuntimeTrace {
   /** Packages that emitted server files load directly. */
   readonly packages: ReadonlySet<string>;
   /**
+   * The folder whose node_modules supplied a direct package that require did
+   * not load from the nearest folder of its name, by package name.
+   */
+  readonly bindings: ReadonlyMap<string, string>;
+  /**
    * Absolute paths of traced files outside the server output, including symlinks,
    * and of server files that a file outside the server output loads.
    */
@@ -289,7 +294,11 @@ export async function traceRuntimeDependencies(
               // folder; a main that names no file there fails, as Node 22.12's
               // tryPackage does, where nft would look farther.
               const named = typeof main === "string" && main !== "";
-              if (await legacyMainLoads(root, named ? main : "")) return undefined;
+              // The probe finds the file Node loads; nft would first try names
+              // without an extension, such as a file called index.
+              const found = await legacyMainLoads(root, named ? main : "");
+              if (found !== undefined)
+                return { path: found, manifest: join(root, "package.json") };
               if (named) return { blocked: true };
             } else if (
               await loadableWithoutManifest(root, request, packageName, cjs)
@@ -333,8 +342,8 @@ export async function traceRuntimeDependencies(
         join(root, index),
       ),
     ])
-      if (await isFile(path)) return true;
-    return false;
+      if (await isFile(path)) return path;
+    return undefined;
   };
   // Whether Node stops at a package folder that has no manifest: always for
   // an ES module, and for require only when a file it would load is there.
@@ -661,7 +670,24 @@ export async function traceRuntimeDependencies(
   };
   // Emitted imports name the packages, as aliases and symlinks hide them in paths.
   // An import nft cannot resolve still names a package the artifact needs.
-  const imports: { name: string; parent: string }[] = [];
+  const imports: { name: string; parent: string; binding?: string }[] = [];
+  // The folder whose node_modules supplied a file that a bare request loads,
+  // unless it is the nearest one with a manifest for the name.
+  const fartherBinding = async (name: string, base: string, target: string) => {
+    const real = await canonical(target);
+    let nearest = true;
+    for (let directory = dirname(base); ; directory = dirname(directory)) {
+      if (basename(directory) !== "node_modules") {
+        const folder = join(directory, "node_modules", name);
+        const installed = await realpath(folder).catch(() => undefined);
+        if (installed !== undefined && real.startsWith(installed + sep))
+          return nearest ? undefined : directory;
+        if ((await manifestText(join(folder, "package.json"))) !== undefined)
+          nearest = false;
+      }
+      if (dirname(directory) === directory) return undefined;
+    }
+  };
   // Module loads go through resolve; assets read through new URL() do not.
   const moduleEdges = new Map<string, Set<string>>();
   const esmTargets = new Set<string>();
@@ -675,6 +701,274 @@ export async function traceRuntimeDependencies(
   const cache: {
     analysisCache?: Map<string, { assets?: ReadonlySet<string> }>;
   } = {};
+  // The bases a CommonJS request in a module is looked up from: each
+  // createRequire binding's own, or the module itself.
+  const requires = new Map<string, Promise<Map<string, Set<string>>>>();
+  const requireBases = async (parent: string, specifier: string) => {
+    let found = requires.get(parent);
+    if (!found)
+      requires.set(
+        parent,
+        (found = manifestText(parent).then((text) =>
+          text?.includes("createRequire")
+            ? createRequireBases(text, parent)
+            : new Map<string, Set<string>>(),
+        )),
+      );
+    const bases = (await found).get(specifier);
+    return bases ? [...bases] : [parent];
+  };
+  // Resolves a request of `parent` that Node looks up from `base`.
+  const resolveFrom = async (
+    specifier: string,
+    parent: string,
+    base: string,
+    job: Parameters<typeof resolve>[2],
+    cjsResolve: boolean,
+  ): Promise<Awaited<ReturnType<typeof resolve>>> => {
+    // Node 22.12 rejects these "#" specifiers before reading any imports map.
+    if (
+      specifier === "#" ||
+      specifier.startsWith("#/") ||
+      (specifier.startsWith("#") && specifier.endsWith("/"))
+    )
+      throw new Error(`Invalid module specifier ${specifier}`);
+    const name = barePackageName(specifier);
+    const record = name !== undefined && inServer(parent);
+    // An imports map can name a fixed external package that nft cannot
+    // resolve, such as a wildcard target; Node still loads that package.
+    let selection = specifier.startsWith("#")
+      ? await importsTarget(specifier, base, cjsResolve)
+      : undefined;
+    // Node tries each array entry in turn and moves past a package whose
+    // exports select an invalid target (ERR_INVALID_PACKAGE_TARGET).
+    if (selection && selection.candidates.length > 1)
+      for (const candidate of selection.candidates) {
+        // Every earlier entry failed, so Node reaches the throwing one.
+        if (candidate === FAILED_CANDIDATE)
+          throw new InvalidPackageConfig("Invalid package config");
+        if (
+          !(await invalidExportTarget(
+            candidate,
+            join(selection.scope, "package.json"),
+            cjsResolve,
+          ))
+        ) {
+          selection = { ...selection, target: candidate };
+          break;
+        }
+      }
+    // Node fails a "#" specifier that no imports-map key in its scope
+    // matches; nft's legacy folder rule must not reach a file instead.
+    if (specifier.startsWith("#") && !selection)
+      throw new ImportNotDefined(`Package import ${specifier} is not defined`);
+    if (selection)
+      scopes.push({ parent, manifest: join(selection.scope, "package.json") });
+    // Node loads a builtin that the imports map selects, such as fs from
+    // ["fs", "./fallback.mjs"]; nft would select again from the mapping and
+    // trace the fallback. nft resolves a builtin to node:<name> and skips it.
+    if (selection && isBuiltin(selection.target))
+      return selection.target.startsWith("node:")
+        ? selection.target
+        : `node:${selection.target}`;
+    const mapped = barePackageName(selection?.target ?? "");
+    let resolved: Awaited<ReturnType<typeof resolve>>;
+    // Node resolves a relative ES module specifier as a URL, so its query and
+    // fragment name the module instance, not the file; nft reads them as path.
+    // Its percent-encoded characters are decoded the same way.
+    const fileUrl = !cjsResolve && /^file:/i.test(specifier);
+    const lookup =
+      fileUrl ||
+      (!cjsResolve && /^\.{0,2}\//.test(specifier) && /[?#%]/.test(specifier))
+        ? fileURLToPath(new URL(specifier, pathToFileURL(parent)))
+        : specifier;
+    // Node resolves an external imports-map target from the declaring
+    // package, not from the importing file, and a "./" target as a URL
+    // there; nft may not follow either, as after a null array entry.
+    // A target the declaring package cannot resolve is not retried from the
+    // importer, whose node_modules can hold a copy Node never reaches.
+    const declaring = selection && join(selection.scope, "package.json");
+    const scoped =
+      selection && declaring && (mapped || selection.target.startsWith("./"))
+        ? {
+            // Node resolves a mapped package target as a URL in both modes.
+            request: mapped
+              ? (await urlSubpath(selection.target, declaring, true)) ||
+                selection.target
+              : fileURLToPath(new URL(selection.target, pathToFileURL(declaring))),
+            parent: declaring,
+          }
+        : {
+            request:
+              // An ES module stops at the nearest package folder, with or
+              // without a manifest, as an imports-map target does.
+              (!cjsResolve &&
+                name !== undefined &&
+                (await urlSubpath(specifier, parent, true))) ||
+              lookup,
+            parent: base,
+          };
+    // Node loads a "./" imports-map target, and any path an ES module
+    // names, as the exact file, with no extension or index lookup; nft
+    // would add both.
+    // A mapped package target is a URL in both modes, so its decoded path
+    // is exact too.
+    const exact =
+      selection &&
+      (selection.target.startsWith("./") || (mapped && isAbsolute(scoped.request)))
+        ? scoped.request
+        : cjsResolve
+          ? undefined
+          : isAbsolute(scoped.request)
+            ? scoped.request
+            : /^\.{0,2}\//.test(scoped.request)
+              ? resolvePath(dirname(parent), scoped.request)
+              : undefined;
+    const missing =
+      exact !== undefined &&
+      !planned.has(exact) &&
+      !(await stat(exact).then(
+        (info) => info.isFile(),
+        () => false,
+      ));
+    // Node 22.12 loads the one file its exports select under the runtime's
+    // conditions; nft can reject a package over a missing fallback Node
+    // never reaches, or trace every conditional target at once.
+    const selected = await exportsFallback(
+      scoped.request,
+      scoped.parent,
+      cjsResolve,
+    );
+    if (selected && "path" in selected)
+      scopes.push({ parent, manifest: selected.manifest });
+    try {
+      // These fail the import as Node does; the recovery below still names
+      // the package the artifact needs.
+      if (missing) throw new Error(`Cannot find module ${exact}`);
+      if (selected && "blocked" in selected)
+        throw new Error(`Package subpath ${scoped.request} is not exported`);
+      resolved =
+        selected?.path ??
+        (await resolve(scoped.request, scoped.parent, job, cjsResolve));
+    } catch (cause) {
+      // An import nft cannot resolve still names a package the artifact needs.
+      if (record && name) imports.push({ name, parent });
+      else if (mapped && inServer(parent)) imports.push({ name: mapped, parent });
+      throw cause;
+    }
+    // Only a self-reference of the emitted package, which keeps its name and exports,
+    // names no dependency; a linked external package can also resolve inside.
+    if (
+      record &&
+      name &&
+      !(name === (await selfNameOf(parent)) && [resolved].flat().every(inServer))
+    )
+      imports.push({
+        name,
+        parent,
+        binding: await fartherBinding(name, base, [resolved].flat()[0]!),
+      });
+    // An imports map naming a package needs that package's binding, even
+    // when its installed folder links into the server output.
+    if (
+      mapped &&
+      inServer(parent) &&
+      [resolved].flat().every(inServer) &&
+      // Only the emitted manifest's own imports map can reach itself.
+      mapped !== selection?.selfName
+    )
+      imports.push({ name: mapped, parent });
+    // Publish the parent's edge set before any await, so sibling resolutions
+    // of the same parent add to it instead of replacing it.
+    let targets = moduleEdges.get(parent);
+    if (!targets) moduleEdges.set(parent, (targets = new Set<string>()));
+    for (const target of [resolved].flat()) {
+      targets.add(target);
+      if (!cjsResolve) esmTargets.add(target);
+      if (name)
+        loads.push({
+          parent,
+          target,
+          request: base === parent ? { name } : { name, from: dirname(base) },
+        });
+      // A path load reaches the file through the requested path, including
+      // links that nft resolves away.
+      else if (fileUrl || /^\.{0,2}\//.test(specifier) || isAbsolute(specifier))
+        loads.push({
+          parent,
+          target,
+          request: {
+            path: await requestedPath(resolvePath(dirname(base), lookup), target),
+            // nft evaluates a __dirname join to an absolute specifier too;
+            // only a literal one appears quoted in the loader's source.
+            ...((fileUrl || isAbsolute(specifier)) &&
+            ((await literalIn(parent, lookup)) ||
+              (await literalsOf(parent)).has(specifier))
+              ? { fixed: true as const }
+              : {}),
+            ...(/^\.\.?\//.test(specifier)
+              ? {
+                  // createRequire's own base, as seen from the loader.
+                  relative:
+                    base === parent
+                      ? lookup === specifier
+                        ? specifier
+                        : (relativeRequestPath(specifier) ?? specifier)
+                      : `${relative(dirname(parent), dirname(base)).split(sep).join("/") || "."}/${specifier}`,
+                }
+              : {}),
+          },
+        });
+      // nft resolves a package that an imports map selects without calling this
+      // hook again and returns its canonical path, so name the binding that
+      // Node's lookup from the importing file reaches it through.
+      // A "./" target is a path inside the declaring package, whatever
+      // package folder it happens to reach.
+      if (specifier.startsWith("#") && !inServer(target)) {
+        if (selection && !mapped && selection.target.startsWith("./"))
+          loads.push({
+            parent,
+            target,
+            request: {
+              path: await requestedPath(
+                fileURLToPath(
+                  new URL(
+                    selection.target,
+                    pathToFileURL(join(selection.scope, "package.json")),
+                  ),
+                ),
+                target,
+              ),
+            },
+          });
+        else
+          for (const binding of mapped
+            ? [mapped]
+            : await installedBindings(target, base)) {
+            if (inServer(parent)) imports.push({ name: binding, parent });
+            loads.push({
+              parent,
+              target,
+              request:
+                mapped && selection
+                  ? { name: binding, from: selection.scope }
+                  : { name: binding },
+            });
+          }
+      }
+      // A mapped package resolved into the server output is still loaded by
+      // name from a package outside it.
+      else if (specifier.startsWith("#") && mapped && !inServer(parent))
+        loads.push({
+          parent,
+          target,
+          request: selection
+            ? { name: mapped, from: selection.scope }
+            : { name: mapped },
+        });
+    }
+    return resolved;
+  };
   const { fileList, reasons } = await nodeFileTrace(entries, {
     base: root,
     cache,
@@ -694,239 +988,18 @@ export async function traceRuntimeDependencies(
       }
     },
     resolve: async (specifier, parent, job, cjsResolve) => {
-      // Node 22.12 rejects these "#" specifiers before reading any imports map.
-      if (
-        specifier === "#" ||
-        specifier.startsWith("#/") ||
-        (specifier.startsWith("#") && specifier.endsWith("/"))
-      )
-        throw new Error(`Invalid module specifier ${specifier}`);
-      const name = barePackageName(specifier);
-      const record = name !== undefined && inServer(parent);
-      // An imports map can name a fixed external package that nft cannot
-      // resolve, such as a wildcard target; Node still loads that package.
-      let selection = specifier.startsWith("#")
-        ? await importsTarget(specifier, parent, cjsResolve)
-        : undefined;
-      // Node tries each array entry in turn and moves past a package whose
-      // exports select an invalid target (ERR_INVALID_PACKAGE_TARGET).
-      if (selection && selection.candidates.length > 1)
-        for (const candidate of selection.candidates) {
-          // Every earlier entry failed, so Node reaches the throwing one.
-          if (candidate === FAILED_CANDIDATE)
-            throw new InvalidPackageConfig("Invalid package config");
-          if (
-            !(await invalidExportTarget(
-              candidate,
-              join(selection.scope, "package.json"),
-              cjsResolve,
-            ))
-          ) {
-            selection = { ...selection, target: candidate };
-            break;
-          }
-        }
-      // Node fails a "#" specifier that no imports-map key in its scope
-      // matches; nft's legacy folder rule must not reach a file instead.
-      if (specifier.startsWith("#") && !selection)
-        throw new ImportNotDefined(`Package import ${specifier} is not defined`);
-      if (selection)
-        scopes.push({ parent, manifest: join(selection.scope, "package.json") });
-      // Node loads a builtin that the imports map selects, such as fs from
-      // ["fs", "./fallback.mjs"]; nft would select again from the mapping and
-      // trace the fallback. nft resolves a builtin to node:<name> and skips it.
-      if (selection && isBuiltin(selection.target))
-        return selection.target.startsWith("node:")
-          ? selection.target
-          : `node:${selection.target}`;
-      const mapped = barePackageName(selection?.target ?? "");
-      let resolved: Awaited<ReturnType<typeof resolve>>;
-      // Node resolves a relative ES module specifier as a URL, so its query and
-      // fragment name the module instance, not the file; nft reads them as path.
-      // Its percent-encoded characters are decoded the same way.
-      const lookup =
-        !cjsResolve && /^\.{0,2}\//.test(specifier) && /[?#%]/.test(specifier)
-          ? fileURLToPath(new URL(specifier, pathToFileURL(parent)))
-          : specifier;
-      // Node resolves an external imports-map target from the declaring
-      // package, not from the importing file, and a "./" target as a URL
-      // there; nft may not follow either, as after a null array entry.
-      // A target the declaring package cannot resolve is not retried from the
-      // importer, whose node_modules can hold a copy Node never reaches.
-      const declaring = selection && join(selection.scope, "package.json");
-      const scoped =
-        selection && declaring && (mapped || selection.target.startsWith("./"))
-          ? {
-              // Node resolves a mapped package target as a URL in both modes.
-              request: mapped
-                ? (await urlSubpath(selection.target, declaring, true)) ||
-                  selection.target
-                : fileURLToPath(
-                    new URL(selection.target, pathToFileURL(declaring)),
-                  ),
-              parent: declaring,
-            }
-          : {
-              request:
-                // An ES module stops at the nearest package folder, with or
-                // without a manifest, as an imports-map target does.
-                (!cjsResolve &&
-                  name !== undefined &&
-                  (await urlSubpath(specifier, parent, true))) ||
-                lookup,
-              parent,
-            };
-      // Node loads a "./" imports-map target, and any path an ES module
-      // names, as the exact file, with no extension or index lookup; nft
-      // would add both.
-      // A mapped package target is a URL in both modes, so its decoded path
-      // is exact too.
-      const exact =
-        selection &&
-        (selection.target.startsWith("./") ||
-          (mapped && isAbsolute(scoped.request)))
-          ? scoped.request
-          : cjsResolve
-            ? undefined
-            : isAbsolute(scoped.request)
-              ? scoped.request
-              : /^\.{0,2}\//.test(scoped.request)
-                ? resolvePath(dirname(parent), scoped.request)
-                : undefined;
-      const missing =
-        exact !== undefined &&
-        !planned.has(exact) &&
-        !(await stat(exact).then(
-          (info) => info.isFile(),
-          () => false,
-        ));
-      // Node 22.12 loads the one file its exports select under the runtime's
-      // conditions; nft can reject a package over a missing fallback Node
-      // never reaches, or trace every conditional target at once.
-      const selected = await exportsFallback(
-        scoped.request,
-        scoped.parent,
-        cjsResolve,
+      const bases = cjsResolve ? await requireBases(parent, specifier) : [parent];
+      if (bases.length === 1)
+        return resolveFrom(specifier, parent, bases[0]!, job, cjsResolve);
+      // Each createRequire binding looks the same request up from its own base.
+      const results = await Promise.allSettled(
+        bases.map((base) => resolveFrom(specifier, parent, base, job, cjsResolve)),
       );
-      if (selected && "path" in selected)
-        scopes.push({ parent, manifest: selected.manifest });
-      try {
-        // These fail the import as Node does; the recovery below still names
-        // the package the artifact needs.
-        if (missing) throw new Error(`Cannot find module ${exact}`);
-        if (selected && "blocked" in selected)
-          throw new Error(`Package subpath ${scoped.request} is not exported`);
-        resolved =
-          selected?.path ??
-          (await resolve(scoped.request, scoped.parent, job, cjsResolve));
-      } catch (cause) {
-        // An import nft cannot resolve still names a package the artifact needs.
-        if (record && name) imports.push({ name, parent });
-        else if (mapped && inServer(parent))
-          imports.push({ name: mapped, parent });
-        throw cause;
-      }
-      // Only a self-reference of the emitted package, which keeps its name and exports,
-      // names no dependency; a linked external package can also resolve inside.
-      if (
-        record &&
-        name &&
-        !(name === (await selfNameOf(parent)) && [resolved].flat().every(inServer))
-      )
-        imports.push({ name, parent });
-      // An imports map naming a package needs that package's binding, even
-      // when its installed folder links into the server output.
-      if (
-        mapped &&
-        inServer(parent) &&
-        [resolved].flat().every(inServer) &&
-        // Only the emitted manifest's own imports map can reach itself.
-        mapped !== selection?.selfName
-      )
-        imports.push({ name: mapped, parent });
-      // Publish the parent's edge set before any await, so sibling resolutions
-      // of the same parent add to it instead of replacing it.
-      let targets = moduleEdges.get(parent);
-      if (!targets) moduleEdges.set(parent, (targets = new Set<string>()));
-      for (const target of [resolved].flat()) {
-        targets.add(target);
-        if (!cjsResolve) esmTargets.add(target);
-        if (name) loads.push({ parent, target, request: { name } });
-        // A path load reaches the file through the requested path, including
-        // links that nft resolves away.
-        else if (/^\.{0,2}\//.test(specifier) || isAbsolute(specifier))
-          loads.push({
-            parent,
-            target,
-            request: {
-              path: await requestedPath(
-                resolvePath(dirname(parent), lookup),
-                target,
-              ),
-              // nft evaluates a __dirname join to an absolute specifier too;
-              // only a literal one appears quoted in the loader's source.
-              ...(isAbsolute(specifier) && (await literalIn(parent, specifier))
-                ? { fixed: true as const }
-                : {}),
-              ...(/^\.\.?\//.test(specifier)
-                ? {
-                    relative:
-                      lookup === specifier
-                        ? specifier
-                        : (relativeRequestPath(specifier) ?? specifier),
-                  }
-                : {}),
-            },
-          });
-        // nft resolves a package that an imports map selects without calling this
-        // hook again and returns its canonical path, so name the binding that
-        // Node's lookup from the importing file reaches it through.
-        // A "./" target is a path inside the declaring package, whatever
-        // package folder it happens to reach.
-        if (specifier.startsWith("#") && !inServer(target)) {
-          if (selection && !mapped && selection.target.startsWith("./"))
-            loads.push({
-              parent,
-              target,
-              request: {
-                path: await requestedPath(
-                  fileURLToPath(
-                    new URL(
-                      selection.target,
-                      pathToFileURL(join(selection.scope, "package.json")),
-                    ),
-                  ),
-                  target,
-                ),
-              },
-            });
-          else
-            for (const binding of mapped
-              ? [mapped]
-              : await installedBindings(target, parent)) {
-              if (inServer(parent)) imports.push({ name: binding, parent });
-              loads.push({
-                parent,
-                target,
-                request:
-                  mapped && selection
-                    ? { name: binding, from: selection.scope }
-                    : { name: binding },
-              });
-            }
-        }
-        // A mapped package resolved into the server output is still loaded by
-        // name from a package outside it.
-        else if (specifier.startsWith("#") && mapped && !inServer(parent))
-          loads.push({
-            parent,
-            target,
-            request: selection
-              ? { name: mapped, from: selection.scope }
-              : { name: mapped },
-          });
-      }
-      return resolved;
+      const found = results.flatMap((result) =>
+        result.status === "fulfilled" ? [result.value].flat() : [],
+      );
+      if (found.length === 0) throw (results[0] as PromiseRejectedResult).reason;
+      return [...new Set(found)];
     },
     // A replaced file is a regular file after preparation, even where a link exists now.
     readlink: async (path) => {
@@ -1047,7 +1120,19 @@ export async function traceRuntimeDependencies(
     if (!known.some((entry) => JSON.stringify(entry) === JSON.stringify(request)))
       byParent.set(from, [...known, request]);
   }
-  return { packages, files: traced, parents: parentsOf, requests };
+  // Only one copy can stand at the artifact's root, so loads that disagree
+  // leave the nearest one to the planner.
+  const bindings = new Map<string, string>();
+  for (const name of packages) {
+    const found = new Set(
+      imports
+        .filter((entry) => entry.name === name && modules.has(entry.parent))
+        .map(({ binding }) => binding),
+    );
+    const [binding] = found;
+    if (found.size === 1 && binding !== undefined) bindings.set(name, binding);
+  }
+  return { packages, bindings, files: traced, parents: parentsOf, requests };
 }
 
 /** Marks where Node's array evaluation would throw after earlier entries. */
@@ -1229,47 +1314,194 @@ function relativeRequestPath(request: string): string | undefined {
  * acorn cannot parse falls back to a scan of its quoted text.
  */
 function codeStrings(text: string): string[] {
-  for (const sourceType of ["module", "script"] as const) {
-    let program: unknown;
+  const program = parseProgram(text);
+  if (program === undefined) return [...stringLiterals(text)];
+  const values: string[] = [];
+  walk(program, (node) => {
+    const value = staticText(node);
+    if (value !== undefined) values.push(value);
+  });
+  return values;
+}
+
+type SyntaxNode = { type: string } & Record<string, unknown>;
+
+/** A module's syntax tree, or undefined for a source acorn cannot parse. */
+function parseProgram(text: string): SyntaxNode | undefined {
+  for (const sourceType of ["module", "script"] as const)
     try {
-      program = parseModule(text, {
+      return parseModule(text, {
         ecmaVersion: "latest",
         sourceType,
         allowHashBang: true,
         allowReturnOutsideFunction: true,
         allowAwaitOutsideFunction: true,
-      });
+      }) as unknown as SyntaxNode;
     } catch {
-      continue;
+      // A CommonJS source can be no module; the next goal may parse it.
     }
-    const values: string[] = [];
-    const visit = (node: unknown): void => {
-      if (!node || typeof node !== "object") return;
-      if (Array.isArray(node)) {
-        for (const child of node) visit(child);
-        return;
-      }
-      const value = node as {
-        type?: unknown;
-        value?: unknown;
-        expressions?: unknown[];
-        quasis?: { value: { cooked?: string | null } }[];
-      };
-      if (value.type === "Literal" && typeof value.value === "string")
-        values.push(value.value);
-      if (
-        value.type === "TemplateLiteral" &&
-        value.expressions?.length === 0 &&
-        typeof value.quasis?.[0]?.value.cooked === "string"
-      )
-        values.push(value.quasis[0].value.cooked);
-      for (const [key, child] of Object.entries(node))
-        if (key !== "loc" && key !== "range") visit(child);
-    };
-    visit(program);
-    return values;
+  return undefined;
+}
+
+function walk(node: unknown, visit: (node: SyntaxNode) => void): void {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const child of node) walk(child, visit);
+    return;
   }
-  return [...stringLiterals(text)];
+  if (typeof (node as SyntaxNode).type === "string") visit(node as SyntaxNode);
+  for (const child of Object.values(node)) walk(child, visit);
+}
+
+/** The value of a string literal or a template without substitutions. */
+function staticText(node: SyntaxNode): string | undefined {
+  if (node.type === "Literal")
+    return typeof node.value === "string" ? node.value : undefined;
+  if (node.type !== "TemplateLiteral") return undefined;
+  const { expressions, quasis } = node as unknown as {
+    expressions: unknown[];
+    quasis: { value: { cooked?: string | null } }[];
+  };
+  return expressions.length === 0
+    ? (quasis[0]?.value.cooked ?? undefined)
+    : undefined;
+}
+
+/**
+ * The bases of a module's createRequire bindings, by the literal requests made
+ * through them, as nft follows them: `const load = createRequire(base);
+ * load("name")`. A base that is not statically known is the module itself.
+ */
+function createRequireBases(
+  text: string,
+  parent: string,
+): Map<string, Set<string>> {
+  const requests = new Map<string, Set<string>>();
+  const program = parseProgram(text);
+  if (program === undefined) return requests;
+  const property = (node: SyntaxNode) => {
+    const key = (node.property ?? node.key) as SyntaxNode | undefined;
+    return key?.type === "Identifier" && node.computed !== true
+      ? key.name
+      : key && staticText(key);
+  };
+  const creators = new Set<unknown>(["createRequire"]);
+  walk(program, (node) => {
+    const local = (node.local ?? node.value) as SyntaxNode | undefined;
+    if (
+      (node.type === "ImportSpecifier" &&
+        (node.imported as SyntaxNode).name === "createRequire") ||
+      (node.type === "Property" &&
+        property(node) === "createRequire" &&
+        local?.type === "Identifier")
+    )
+      creators.add(local?.name);
+  });
+  // The string or URL an expression evaluates to from this module alone.
+  const evaluate = (node: SyntaxNode | undefined): string | undefined => {
+    if (!node) return undefined;
+    const value = staticText(node);
+    if (value !== undefined) return value;
+    if (node.type === "Identifier")
+      return node.name === "__filename"
+        ? parent
+        : node.name === "__dirname"
+          ? dirname(parent)
+          : undefined;
+    if (node.type === "MemberExpression") {
+      const object = node.object as SyntaxNode;
+      const name = property(node);
+      if (object.type !== "MetaProperty")
+        return name === "href" ? evaluate(object) : undefined;
+      return name === "url"
+        ? pathToFileURL(parent).href
+        : name === "filename"
+          ? parent
+          : name === "dirname"
+            ? dirname(parent)
+            : undefined;
+    }
+    const parts = ((node.arguments ?? []) as SyntaxNode[]).map(evaluate);
+    if (node.type === "BinaryExpression" && node.operator === "+")
+      parts.push(
+        evaluate(node.left as SyntaxNode),
+        evaluate(node.right as SyntaxNode),
+      );
+    if (node.type === "TemplateLiteral") {
+      const expressions = node.expressions as SyntaxNode[];
+      for (const [index, quasi] of (
+        node.quasis as { value: { cooked?: string } }[]
+      ).entries()) {
+        parts.push(quasi.value.cooked);
+        if (expressions[index]) parts.push(evaluate(expressions[index]));
+      }
+    }
+    if (parts.length === 0 || parts.some((part) => part === undefined))
+      return undefined;
+    const values = parts as string[];
+    if (node.type === "BinaryExpression" || node.type === "TemplateLiteral")
+      return values.join("");
+    const callee = node.callee as SyntaxNode | undefined;
+    const called =
+      callee?.type === "MemberExpression" ? property(callee) : callee?.name;
+    try {
+      if (node.type === "NewExpression" && called === "URL")
+        return new URL(values[0]!, values[1]).href;
+      if (node.type !== "CallExpression") return undefined;
+      if (called === "fileURLToPath") return fileURLToPath(values[0]!);
+      if (called === "pathToFileURL") return pathToFileURL(values[0]!).href;
+      if (called === "join") return join(...values);
+      if (called === "resolve" && isAbsolute(values[0]!))
+        return resolvePath(...values);
+    } catch {
+      // Node rejects the expression when the module runs.
+    }
+    return undefined;
+  };
+  const bindings = new Map<unknown, Set<string>>();
+  walk(program, (node) => {
+    const id = node.id as SyntaxNode | undefined;
+    const init = node.init as SyntaxNode | undefined;
+    if (
+      node.type !== "VariableDeclarator" ||
+      id?.type !== "Identifier" ||
+      init?.type !== "CallExpression"
+    )
+      return;
+    const callee = init.callee as SyntaxNode;
+    if (
+      !creators.has(callee.name) &&
+      !(callee.type === "MemberExpression" && property(callee) === "createRequire")
+    )
+      return;
+    let base = evaluate((init.arguments as SyntaxNode[])[0]) ?? parent;
+    try {
+      if (/^file:/i.test(base)) base = fileURLToPath(base);
+    } catch {
+      base = parent;
+    }
+    if (!isAbsolute(base)) base = parent;
+    // Node looks up from a folder given with a trailing separator itself.
+    if (/[\\/]$/.test(base)) base = join(base, "noop.js");
+    const bases = bindings.get(id.name) ?? new Set<string>();
+    bindings.set(id.name, bases.add(base));
+  });
+  walk(program, (node) => {
+    if (node.type !== "CallExpression") return;
+    const callee = node.callee as SyntaxNode;
+    const request = (node.arguments as SyntaxNode[])[0];
+    const specifier = request && staticText(request);
+    if (callee.type !== "Identifier" || specifier === undefined) return;
+    const bases =
+      bindings.get(callee.name) ??
+      (callee.name === "require" ? new Set([parent]) : undefined);
+    if (bases)
+      requests.set(
+        specifier,
+        new Set([...(requests.get(specifier) ?? []), ...bases]),
+      );
+  });
+  return requests;
 }
 
 /**

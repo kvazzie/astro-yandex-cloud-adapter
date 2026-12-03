@@ -700,6 +700,27 @@ export function pnpmTarballUrl(url: string): string {
 	}
 }
 
+/**
+ * A package whose locked edges are read: an installed folder, or the lockfile
+ * key of one pnpm skipped.
+ */
+export interface PnpmOwner {
+	key?: string;
+	directory?: string;
+	location?: string;
+	name: string;
+	version: string;
+}
+
+/** A registry version in pnpm's installed lockfile. */
+export interface PnpmPin {
+	key: string;
+	name: string;
+	version: string;
+	patched: boolean;
+	integrity?: string;
+}
+
 /** A workspace: request: the workspace project's name and its range. */
 export interface PnpmWorkspaceRequest {
 	workspace: string;
@@ -732,6 +753,7 @@ export async function readPnpmLocalBindings(modules: string) {
 				version?: string;
 				resolution?: {
 					directory?: string;
+					integrity?: string;
 					tarball?: string;
 					gitHosted?: boolean;
 					type?: string;
@@ -1276,7 +1298,70 @@ export async function readPnpmLocalBindings(modules: string) {
 			? reference
 			: lock?.packages?.[name]?.version;
 	};
+	// The edges pnpm locked for a package key or a workspace project's folder.
+	const lockedEdges = (owner: PnpmOwner) => {
+		const key =
+			owner.key ??
+			(owner.directory === undefined
+				? undefined
+				: locator(
+						owner.directory,
+						owner.location ?? owner.directory,
+					));
+		if (key === undefined)
+			return owner.directory === undefined
+				? undefined
+				: Object.entries(lock?.importers ?? {}).find(
+						([project]) =>
+							resolve(lockRoot, project) === owner.directory,
+					)?.[1];
+		// A snapshot left from an earlier install of another package or
+		// version says nothing about the edges this owner declares.
+		const name = withoutPeers(key);
+		const version = versionOf(key);
+		return (version !== undefined &&
+			version !== owner.version) ||
+			name.slice(0, name.indexOf("@", 1)) !== owner.name
+			? undefined
+			: snapshots[key];
+	};
+	/**
+	 * The registry version pnpm locked for an owner's dependency. pnpm
+	 * 10.33.2 keeps it for an optional package it skipped on this platform.
+	 */
+	const registryPin = (
+		owner: PnpmOwner,
+		slot: string,
+	): PnpmPin | undefined => {
+		const edges: Edges | undefined = lockedEdges(owner);
+		const value =
+			edges?.optionalDependencies?.[slot] ??
+			edges?.dependencies?.[slot];
+		const reference =
+			typeof value === "string" ? value : value?.version;
+		if (typeof reference !== "string") return undefined;
+		// An aliased edge records the package's full key.
+		const key = [`${slot}@${reference}`, reference].find(
+			(candidate) => Object.hasOwn(snapshots, candidate),
+		);
+		if (key === undefined) return undefined;
+		const locked = withoutPeers(key);
+		const separator = locked.indexOf("@", 1);
+		const version = locked.slice(separator + 1);
+		if (!semver.valid(version)) return undefined;
+		const integrity =
+			lock?.packages?.[locked]?.resolution?.integrity;
+		return {
+			key,
+			name: locked.slice(0, separator),
+			version,
+			patched: pnpmPatched(key),
+			...(typeof integrity === "string" ? { integrity } : {}),
+		};
+	};
 	return Object.assign(binding, {
+		lockedEdges,
+		registryPin,
 		gitOrigin,
 		remoteOrigin,
 		registryInstall,
@@ -1318,20 +1403,23 @@ export async function readPnpmInstallationBindings(
 			registryInstall: (
 				...args: Parameters<typeof first.registryInstall>
 			) => recording(args[0], args[1]).registryInstall(...args),
-			versionOf: (key: string) =>
+			/** Whether a lockfile here records the owner's edges. */
+			records: (owner: PnpmOwner) =>
+				readers.some(
+					(reader) => reader.lockedEdges(owner) !== undefined,
+				),
+			registryPin: (owner: PnpmOwner, slot: string) =>
 				readers
-					.map((reader) => reader.versionOf(key))
-					.find((version) => version !== undefined),
-			/**
-			 * The override rules, and the root they resolve against, of the
-			 * installation whose lockfile records the folder.
-			 */
-			overridesAt: (directory: string, location: string) => {
+					.find(
+						(reader) => reader.lockedEdges(owner) !== undefined,
+					)
+					?.registryPin(owner, slot),
+			/** The override rules of the installation that locked a package. */
+			overridesOf: (owner: PnpmOwner) => {
 				const index = Math.max(
 					0,
 					readers.findIndex(
-						(reader) =>
-							reader.keyOf(directory, location) !== undefined,
+						(reader) => reader.lockedEdges(owner) !== undefined,
 					),
 				);
 				return {
@@ -1339,6 +1427,10 @@ export async function readPnpmInstallationBindings(
 					root: dirname(directories[index]!),
 				};
 			},
+			versionOf: (key: string) =>
+				readers
+					.map((reader) => reader.versionOf(key))
+					.find((version) => version !== undefined),
 			/**
 			 * The version recorded for a key by the lockfile that located the
 			 * folder: installations sharing a store can reuse a key for

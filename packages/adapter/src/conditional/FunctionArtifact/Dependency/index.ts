@@ -10,7 +10,7 @@ import {
 	sep,
 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import {
 	constants,
 	open,
@@ -42,6 +42,7 @@ import {
 	stripJsonBom,
 	parseRuntimeRequirement,
 	pnpmTarballUrl,
+	type PnpmOwner,
 	type PnpmWorkspaceRequest,
 	type InstalledSource,
 } from "./Source.ts";
@@ -82,14 +83,21 @@ interface DependencySource {
 	lockLocation?: string;
 	metadata?: RegistryVersionMetadata;
 	local?: boolean;
+	/** The pnpm lockfile key that pins a package this host does not have. */
+	pnpm?: { directories: readonly string[]; key: string };
 }
 
-/** Pins installed contexts, retaining absent optional packages for other platforms. */
+/**
+ * Pins installed contexts, retaining absent optional packages for other
+ * platforms. `bindings` names the folder whose node_modules supplied a direct
+ * dependency that the trace did not load from the nearest one.
+ */
 export async function resolvePinnedRuntimeDependencies(
 	root: URL,
 	directDependencyNames: Set<string>,
 	registry: Registry,
 	includeLocal = false,
+	bindings: ReadonlyMap<string, string> = new Map(),
 ): Promise<ResolvedRuntimeDependency[]> {
 	if (directDependencyNames.size === 0) return [];
 	const appDirectory = await realpath(fileURLToPath(root));
@@ -110,8 +118,23 @@ export async function resolvePinnedRuntimeDependencies(
 	);
 	const overrideDirectory =
 		overrideOwner?.directory ?? appDirectory;
-	const installedAt =
+	const managedAt =
 		await readInstallationManagers(appManifestPath);
+	const installations = new Map<
+		string,
+		ReturnType<typeof managedAt>
+	>();
+	// A workspace member's own node_modules has no install marker; its links
+	// lead to the store of the installation that owns them.
+	const installedAt: typeof managedAt = (location) => {
+		if (!installations.has(location))
+			installations.set(
+				location,
+				managedAt(location) ??
+					managedAt(canonicalPath(location)),
+			);
+		return installations.get(location);
+	};
 	const installationManager = (location: string) =>
 		installedAt(location)?.manager;
 	// npm's hidden lockfile describes only npm installations; a leftover one
@@ -234,13 +257,42 @@ export async function resolvePinnedRuntimeDependencies(
 	// relative paths included, against that installation's root.
 	const pnpmOverrides = async (
 		directories: readonly string[],
-		directory: string,
-		location: string,
+		owner: PnpmOwner,
 	) => {
 		const { overrides, root } = (
 			await pnpmLocalBindings(directories)
-		).overridesAt(directory, location);
+		).overridesOf(owner);
 		return new PnpmOverrides(overrides, root);
+	};
+	// The pnpm installation whose lockfile describes a package's edges: the one
+	// that installed or skipped it, or, for a workspace project outside any
+	// node_modules, the one that lists it.
+	const pnpmInstallation = async (
+		source: DependencySource,
+		owner: PnpmOwner,
+	): Promise<readonly string[] | undefined> => {
+		if (source.pnpm) return source.pnpm.directories;
+		if (!source.directory) return undefined;
+		const installation = installedAt(
+			source.location ?? source.directory,
+		);
+		if (installation)
+			return installation.manager === "pnpm"
+				? installation.directories
+				: undefined;
+		for (const modules of createRequire(
+			appManifestPath,
+		).resolve.paths("package") ?? []) {
+			const found = managedAt(join(modules, "package"));
+			if (
+				found?.manager === "pnpm" &&
+				(await pnpmLocalBindings(found.directories)).records(
+					owner,
+				)
+			)
+				return found.directories;
+		}
+		return undefined;
 	};
 	const pnpmLocalBindings = (directories: readonly string[]) => {
 		const id = directories.join("\0");
@@ -1055,7 +1107,7 @@ export async function resolvePinnedRuntimeDependencies(
 	const identity = (name: string, source: DependencySource) =>
 		source.directory ??
 		source.lockLocation ??
-		`${source.registryName ?? name}@${source.version}${source.overrides?.identity ?? ""}`;
+		`${source.registryName ?? name}@${source.version}${source.overrides?.identity ?? ""}${pnpmContext(source)}`;
 	// A lock reference can name a binding whose installed contents were already selected.
 	const reconcileSource = (
 		name: string,
@@ -1219,21 +1271,26 @@ export async function resolvePinnedRuntimeDependencies(
 				// pnpm applies its recorded overrides while reading the installed
 				// manifest, which keeps the declared ranges; npm's overrides say
 				// nothing about a pnpm installation.
-				const installation = source.directory
-					? installedAt(source.location ?? source.directory)
-					: undefined;
-				const pnpmRules =
-					installation?.manager === "pnpm"
-						? await pnpmOverrides(
-								installation.directories,
-								source.directory!,
-								source.location ?? source.directory!,
-							)
-						: undefined;
 				const parentPackage = {
 					name: source.registryName ?? packageName,
 					version: source.version,
 				};
+				const pnpmOwner: PnpmOwner = {
+					...parentPackage,
+					...(source.pnpm
+						? { key: source.pnpm.key }
+						: {
+								directory: source.directory,
+								location: source.location,
+							}),
+				};
+				const pnpmDirectories = await pnpmInstallation(
+					source,
+					pnpmOwner,
+				);
+				const pnpmRules =
+					pnpmDirectories &&
+					(await pnpmOverrides(pnpmDirectories, pnpmOwner));
 				// A "-" override deletes the dependency from the field that declares
 				// it, a peer included, as pnpm 10.33.2's overrideDeps does.
 				if (pnpmRules)
@@ -1663,12 +1720,31 @@ export async function resolvePinnedRuntimeDependencies(
 							(source.directory && !optional)
 						)
 							throw unresolved(name, packageName, range, peer);
-						locked = findActiveLockedChild(
-							source.directory ??
-								source.lockLocation ??
-								appDirectory,
-							name,
-						);
+						// pnpm's lockfile pins the variants it skipped on this host.
+						const pin =
+							pnpmDirectories &&
+							(
+								await pnpmLocalBindings(pnpmDirectories)
+							).registryPin(pnpmOwner, name);
+						const pinned =
+							pin &&
+							compatible({
+								version: pin.version,
+								registryName: pin.name,
+							})
+								? pin
+								: undefined;
+						// A patched package's contents are not the registry's.
+						if (pinned?.patched)
+							throw localRuntimeSourceRequired(name);
+						locked = pinned
+							? undefined
+							: findActiveLockedChild(
+									source.directory ??
+										source.lockLocation ??
+										appDirectory,
+									name,
+								);
 						if (
 							locked &&
 							!compatible({
@@ -1685,18 +1761,30 @@ export async function resolvePinnedRuntimeDependencies(
 							);
 						// npm ci rejects a lock whose package lacks a regular dependency; only
 						// optional and peer edges may be absent from a valid lock.
-						else if (source.lockLocation && !optional && !peer)
+						else if (
+							!pinned &&
+							source.lockLocation &&
+							!optional &&
+							!peer
+						)
 							throw unresolved(name, packageName, range);
 						else {
-							// npm would install this child fresh, so its before cutoff applies.
+							// npm would install an unpinned child fresh, so its before
+							// cutoff applies.
 							let childMetadata: RegistryVersionMetadata;
 							try {
-								childMetadata = await registry.resolve(
-									requirement.name,
-									requirement.requirement,
-									appRoot,
-									true,
-								);
+								childMetadata = pinned
+									? await registry.resolve(
+											pinned.name,
+											pinned.version,
+											appRoot,
+										)
+									: await registry.resolve(
+											requirement.name,
+											requirement.requirement,
+											appRoot,
+											true,
+										);
 							} catch (cause) {
 								// npm installs the owner without an optional dependency that
 								// the registry does not serve, or that its cutoff rules out;
@@ -1710,6 +1798,7 @@ export async function resolvePinnedRuntimeDependencies(
 								throw cause;
 							}
 							const version =
+								pinned?.version ??
 								childMetadata.version ??
 								semver.valid(requirement.requirement);
 							if (!version)
@@ -1733,7 +1822,21 @@ export async function resolvePinnedRuntimeDependencies(
 												childMetadata.name ?? requirement.name,
 										}
 									: {}),
-								metadata: childMetadata,
+								// The registry must serve the bytes pnpm locked.
+								metadata: {
+									...childMetadata,
+									...(pinned?.integrity
+										? { integrity: pinned.integrity }
+										: {}),
+								},
+								...(pinned && pnpmDirectories
+									? {
+											pnpm: {
+												directories: pnpmDirectories,
+												key: pinned.key,
+											},
+										}
+									: {}),
 							};
 						}
 					}
@@ -1832,6 +1935,7 @@ export async function resolvePinnedRuntimeDependencies(
 			source.local ?? false,
 			source.inBundle ?? false,
 			source.bundleRoot,
+			pnpmContext(source),
 		];
 		const leftBinding = JSON.stringify(binding(left));
 		const rightBinding = JSON.stringify(binding(right));
@@ -2094,8 +2198,13 @@ export async function resolvePinnedRuntimeDependencies(
 	for (const name of [...directDependencyNames].sort(
 		compareNames,
 	)) {
+		// require can pass a nearer folder without an entry and load a farther
+		// package, which the trace then names.
+		const binding = bindings.get(name);
 		const source = await findInstalledPackage(
-			appManifestPath,
+			binding === undefined
+				? appManifestPath
+				: join(binding, "package.json"),
 			name,
 		);
 		if (!source) throw unresolved(name);
@@ -2567,6 +2676,23 @@ function localDependencyBase(
 	return located?.type === "file"
 		? dirname(located.path)
 		: source.lockLocation;
+}
+
+/** A path with its links resolved, or as given when it does not exist. */
+function canonicalPath(path: string): string {
+	try {
+		return realpathSync(path);
+	} catch {
+		return path;
+	}
+}
+
+/** pnpm's peer context of a skipped package, whose children depend on it. */
+function pnpmContext(source: DependencySource): string {
+	const key = source.pnpm?.key;
+	return key === undefined
+		? ""
+		: key.slice(withoutPeers(key).length);
 }
 
 /** Non-registry lock origins, including Git locators, need installed local contents. */
