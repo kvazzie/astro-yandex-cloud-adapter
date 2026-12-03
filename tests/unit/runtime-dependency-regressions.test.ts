@@ -21530,9 +21530,22 @@ try {
 		{ nested: false, recorded: true, accepted: true },
 		// Nothing shows that the farther copy came from the owner's archive.
 		{ nested: false, recorded: false, accepted: false },
+		// The application's own override asks for the copy at its root.
+		{
+			nested: false,
+			recorded: false,
+			override: "file:vendor/leaf.tgz",
+			accepted: true,
+		},
+		{
+			nested: false,
+			recorded: false,
+			override: "github:owner/leaf#main",
+			accepted: true,
+		},
 	])(
-		"needs evidence for a required local child in a farther folder (nested: $nested, recorded: $recorded)",
-		async ({ nested, recorded, accepted }) => {
+		"needs evidence for a required local child in a farther folder (nested: $nested, recorded: $recorded, override: $override)",
+		async ({ nested, recorded, override, accepted }) => {
 			const root = await realpath(
 				await mkdtemp(
 					join(tmpdir(), "yandex-inherited-local-child-"),
@@ -21543,12 +21556,22 @@ try {
 				await writeManifests(root, {
 					"": {
 						name: "app",
-						dependencies: { carrier: "1.0.0", leaf: "1.0.0" },
+						dependencies: {
+							carrier: "1.0.0",
+							...(override ? {} : { leaf: "1.0.0" }),
+						},
+						...(override
+							? { overrides: { leaf: override } }
+							: {}),
 					},
 					"node_modules/carrier": {
 						name: "carrier",
 						version: "1.0.0",
-						dependencies: { leaf: "file:../vendor/leaf.tgz" },
+						dependencies: {
+							leaf: override
+								? "^1.0.0"
+								: "file:../vendor/leaf.tgz",
+						},
 					},
 					[nested
 						? "node_modules/carrier/node_modules/leaf"
