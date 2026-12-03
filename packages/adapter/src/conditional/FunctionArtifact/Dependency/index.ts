@@ -1671,6 +1671,16 @@ export async function resolvePinnedRuntimeDependencies(
 							(source.directory
 								? await contradictedForEveryBase(
 										specBases,
+										// A copy that a farther folder holds can be another
+										// package's; only evidence makes it this owner's.
+										// workspace: names a project, not a source to compare.
+										!/^workspace:/.test(edgeSpec) &&
+											![source.location, source.directory].some(
+												(owner) =>
+													owner !== undefined &&
+													selected.location ===
+														join(owner, "node_modules", name),
+											),
 										(specBase) =>
 											localChildEvidence(
 												specBase,
@@ -2574,16 +2584,16 @@ function localRequestPath(
  */
 /**
  * Whether the evidence rejects every candidate request base: any agreeing
- * base accepts, and a base without evidence decides only when no other base
- * has any.
+ * base accepts, and without any evidence `otherwise` decides.
  */
 async function contradictedForEveryBase(
 	bases: readonly (string | undefined)[],
+	otherwise: boolean,
 	evidence: (
 		base: string | undefined,
 	) => Promise<"agrees" | "contradicts" | "none">,
 ): Promise<boolean> {
-	let contradicted = false;
+	let contradicted = otherwise;
 	for (const base of bases) {
 		const found = await evidence(base);
 		if (found === "agrees") return false;

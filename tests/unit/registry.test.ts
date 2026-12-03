@@ -2039,6 +2039,9 @@ describe("install registry metadata", () => {
 			// earlier version below it.
 			[cutoff, "beta", "1.0.0"],
 			["null", "beta", "1.1.0"],
+			// npm 10.9.0 (probe) prints this for before=garbage, which names no
+			// date to apply.
+			["Invalid Date", "^1.0.0", "1.1.0"],
 		])(
 			"with before=%s selects child@%s as %s",
 			async (before, range, version) => {
@@ -2330,11 +2333,125 @@ describe("install registry metadata", () => {
 			},
 		);
 
+		it.each([
+			{ listed: "2020-06-01T00:00:00.500Z", version: "1.1.0" },
+			// npm config get alone prints the cutoff without milliseconds.
+			{ listed: undefined, version: "1.0.0" },
+		])(
+			"keeps the cutoff's milliseconds from npm's JSON listing ($listed)",
+			async ({ listed, version }) => {
+				const tags = { latest: "1.1.0" };
+				const dated = {
+					"1.0.0": "2020-01-01T00:00:00.000Z",
+					"1.1.0": "2020-06-01T00:00:00.300Z",
+				};
+				const rows = ["1.0.0", "1.1.0"].map((entry) => ({
+					version: entry,
+					"dist-tags": tags,
+					time: dated,
+					dist: {
+						tarball: "https://registry.example.test/child.tgz",
+					},
+				}));
+				command.mockImplementation(
+					(_file: string, args: string[]) => {
+						if (args[1] === "list")
+							return listed
+								? reply({ before: listed, tag: "latest" })
+								: Promise.reject(new Error("ETIMEDOUT"));
+						if (args[0] === "config")
+							return Promise.resolve({
+								stdout: `${args[2] === "before" ? cutoff.toString() : "latest"}\n`,
+								stderr: "",
+							});
+						const request = viewed(
+							args[args.indexOf("--") + 1]!,
+						);
+						return reply(
+							request === "*"
+								? rows[1]
+								: (rows.find((row) => row.version === request) ??
+										rows),
+						);
+					},
+				);
+				await expect(
+					npmRegistry.resolve("child", "^1.0.0"),
+				).resolves.toMatchObject({ version });
+			},
+		);
+
+		it.each([
+			{ failure: "E404", recovers: true },
+			{ failure: "ETIMEDOUT", recovers: false },
+		])(
+			"selects again when the version read for its times is gone ($failure)",
+			async ({ failure, recovers }) => {
+				let published = ["1.0.0", "1.1.0"];
+				const dated = {
+					"1.0.0": "2020-01-01T00:00:00.000Z",
+					"1.1.0": "2020-02-01T00:00:00.000Z",
+				};
+				command.mockImplementation(
+					(_file: string, args: string[]) => {
+						if (args[0] === "config")
+							return Promise.resolve({
+								stdout: `${args[2] === "before" ? cutoff.toString() : "latest"}\n`,
+								stderr: "",
+							});
+						const request = viewed(
+							args[args.indexOf("--") + 1]!,
+						);
+						if (request === "*")
+							return Promise.reject(new Error("ETIMEDOUT"));
+						if (request === "1.0.0") {
+							published = ["1.1.0"];
+							return Promise.reject(
+								Object.assign(new Error(failure), {
+									stdout: JSON.stringify({
+										error: { code: failure },
+									}),
+								}),
+							);
+						}
+						const rows = published.map((version) => ({
+							version,
+							"dist-tags": { latest: "1.1.0" },
+						}));
+						if (request !== "1.1.0") return reply(rows);
+						return reply(
+							args.includes("dist.tarball") ||
+								!args.includes("time") ||
+								args.includes("version")
+								? {
+										...rows.at(-1),
+										time: dated,
+										dist: {
+											tarball:
+												"https://registry.example.test/child.tgz",
+										},
+									}
+								: dated,
+						);
+					},
+				);
+				const resolving = npmRegistry.resolve("child", "^1.0.0");
+				if (recovers)
+					await expect(resolving).resolves.toMatchObject({
+						version: "1.1.0",
+					});
+				else await expect(resolving).rejects.toThrow();
+			},
+		);
+
 		it("reads again when the pick's own row dates it after the cutoff", async () => {
 			// 1.2.0 was published after the first time read, which lists no time
 			// for it; its own row, and the next time read, date it.
-			const tags = { latest: "1.1.0" };
+			// npm's configured tag names a version outside the range, whose row
+			// carries the times.
+			const tags = { latest: "1.1.0", other: "0.9.0" };
 			const early = {
+				"0.9.0": "2019-01-01T00:00:00.000Z",
 				"1.0.0": "2020-01-01T00:00:00.000Z",
 				"1.1.0": "2020-02-01T00:00:00.000Z",
 			};
@@ -2359,7 +2476,8 @@ describe("install registry metadata", () => {
 					const version = viewed(args[args.indexOf("--") + 1]!);
 					if (version === "*")
 						return reply({
-							...rows[1],
+							version: "0.9.0",
+							"dist-tags": tags,
 							time: heads++ === 0 ? early : all,
 						});
 					const exact = rows.find(

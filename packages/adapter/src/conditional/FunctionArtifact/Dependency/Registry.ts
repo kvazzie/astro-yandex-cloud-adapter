@@ -492,9 +492,27 @@ async function configuredBefore(
 		// npm config prints a configured date as Date#toString does, and an
 		// unset one as null; any other output names no date npm would apply.
 		const printed = await read(appRoot);
-		return new Date(printed).toString() === printed
-			? new Date(printed)
-			: undefined;
+		const date = new Date(printed);
+		// npm prints a setting it cannot parse as "Invalid Date".
+		if (
+			Number.isNaN(date.getTime()) ||
+			date.toString() !== printed
+		)
+			return undefined;
+		// That form drops the milliseconds, which npm's JSON listing keeps.
+		const listed = await runNpm(
+			["config", "list", "--json"],
+			appRoot,
+		)
+			.then(
+				({ stdout }) =>
+					new Date(
+						(JSON.parse(stdout) as { before?: string }).before ??
+							Number.NaN,
+					),
+			)
+			.catch(() => undefined);
+		return listed?.toString() === printed ? listed : date;
 	} catch {
 		try {
 			value =
@@ -664,6 +682,10 @@ async function selectBefore(
 	appRoot?: URL,
 ): Promise<Selected | undefined> {
 	const name = await configuredTagName(appRoot);
+	const changed = () =>
+		new RegistryChanged(
+			`The npm registry changed while the "install" dependency strategy resolved ${packageName}@${requirement}. Run the build again.`,
+		);
 	const read = (request: string) =>
 		requestMetadata<unknown>(
 			packageName,
@@ -671,6 +693,18 @@ async function selectBefore(
 			appRoot,
 			SELECTION_FIELDS,
 		).then(selectionRows);
+	// A version unpublished since it was listed leaves the others.
+	const readTime = (version: string) =>
+		requestMetadata<Record<string, string>>(
+			packageName,
+			version,
+			appRoot,
+			["time"],
+		).catch((cause: unknown) => {
+			throw cause instanceof RegistryNotFound
+				? changed()
+				: cause;
+		});
 	// npm view name@* reads the configured tag's row, with the packument's
 	// tags and times once; a package without that tag reports E404.
 	const head = await requestMetadata<unknown>(
@@ -701,12 +735,7 @@ async function selectBefore(
 		const [row] = await read(requirement);
 		tagTarget = row?.version;
 		if (tagTarget === undefined) return undefined;
-		time ??= await requestMetadata<Record<string, string>>(
-			packageName,
-			tagTarget,
-			appRoot,
-			["time"],
-		);
+		time ??= await readTime(tagTarget);
 		if (publishedBy(tagTarget))
 			return { version: tagTarget, row, tagTarget };
 		range = `<=${tagTarget}`;
@@ -740,10 +769,6 @@ async function selectBefore(
 	// preferred version of another state could match neither.
 	const tagsOf = (entries: readonly PublishedVersion[]) =>
 		entries.find((row) => row["dist-tags"])?.["dist-tags"];
-	const changed = () =>
-		new RegistryChanged(
-			`The npm registry changed while the "install" dependency strategy resolved ${packageName}@${requirement}. Run the build again.`,
-		);
 	let snapshot = tagsOf(rows);
 	// Without the head read, the candidates' own tags can name a prerelease
 	// that they leave out; a second read lists it if the tag still names it.
@@ -772,12 +797,7 @@ async function selectBefore(
 		throw changed();
 	// Times read after the candidates still date every candidate.
 	if (!time && rows[0]?.version)
-		time = await requestMetadata<Record<string, string>>(
-			packageName,
-			rows[0].version,
-			appRoot,
-			["time"],
-		);
+		time = await readTime(rows[0].version);
 	rows = rows.filter(
 		(row) => row.version && publishedBy(row.version),
 	);

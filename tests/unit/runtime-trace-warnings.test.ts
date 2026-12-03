@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -46,6 +46,14 @@ it.each([
     try {
       const output = join(root, "server");
       await mkdir(output);
+      // The array's next entry resolves, so tracing it would show.
+      const extra = join(root, "node_modules/extra");
+      await mkdir(extra, { recursive: true });
+      await writeFile(
+        join(extra, "package.json"),
+        '{"name":"extra","version":"1.0.0"}',
+      );
+      await writeFile(join(extra, "index.js"), "");
       const trace = await traceRuntimeDependencies(
         [
           {
@@ -59,7 +67,12 @@ it.each([
         pathToFileURL(`${output}/`),
       );
       expect(trace.packages).toEqual(new Set());
-      expect(warnings.some((message) => message.includes("#fs"))).toBe(!resolved);
+      expect(trace.files).toEqual(new Set());
+      expect(warnings.filter((message) => message.includes("#fs"))).toEqual(
+        resolved
+          ? []
+          : [expect.stringContaining("Cannot require #fs as a builtin")],
+      );
     } finally {
       await rm(root, { recursive: true, force: true });
     }
