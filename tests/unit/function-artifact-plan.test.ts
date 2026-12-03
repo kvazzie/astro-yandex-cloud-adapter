@@ -42,7 +42,10 @@ import * as FunctionArtifact from "../../packages/adapter/src/conditional/Functi
 import * as Options from "../../packages/adapter/src/Options";
 import type { RoutePlan } from "../../packages/adapter/src/mandatory/ArtifactGeneration/RouteRequirements";
 import { hasRuntimeImageCalls } from "../../packages/adapter/src/mandatory/ArtifactGeneration/RuntimeImageRoutes";
-import { validateFunctionEntrypoint } from "../../packages/adapter/src/conditional/FunctionArtifact/Prepare.ts";
+import {
+	planPackageFiles,
+	validateFunctionEntrypoint,
+} from "../../packages/adapter/src/conditional/FunctionArtifact/Prepare.ts";
 import { externalBundledPeers } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Archive.ts";
 import { parseRegistryRequirement } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
 import { parseRuntimeRequirement } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Source.ts";
@@ -329,6 +332,57 @@ const settings = {
 } as const;
 
 describe("Function Artifact mutation plans", () => {
+	it("writes the version of the farther package that the server requires", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-prepare-binding-")),
+		);
+		try {
+			// require passes app's dep, which has no entry, for the one above it.
+			for (const [folder, manifest] of [
+				[
+					"app",
+					{ name: "app", dependencies: { dep: "^2.0.0" } },
+				],
+				["app/node_modules/dep", { name: "dep" }],
+				["node_modules/dep", { name: "dep", version: "2.0.0" }],
+			] as const) {
+				await mkdir(join(root, folder), { recursive: true });
+				await writeFile(
+					join(root, folder, "package.json"),
+					JSON.stringify(manifest),
+				);
+			}
+			await writeFile(
+				join(root, "node_modules/dep/index.js"),
+				"",
+			);
+			const files = await planPackageFiles(
+				[
+					{
+						path: "index.mjs",
+						contents:
+							"import { createRequire } from 'node:module'; const load = createRequire(import.meta.url); load('dep');",
+					},
+				],
+				"install",
+				pathToFileURL(`${root}/app/`),
+				{
+					resolve: (name, version) =>
+						Promise.resolve({ name, version }),
+				},
+				pathToFileURL(`${root}/app/dist/`),
+			);
+			const manifest = files.find(
+				({ path }) => path === "package.json",
+			);
+			expect(JSON.parse(manifest!.contents!)).toMatchObject({
+				dependencies: { dep: "2.0.0" },
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it.each([
 		{
 			resolved: "https://registry.example.test/child.tgz",

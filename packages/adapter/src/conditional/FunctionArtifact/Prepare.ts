@@ -54,6 +54,7 @@ export async function planPackageFiles(
 			new Set([...trace.packages, ...includeDependencies]),
 			registry,
 			includeLocal,
+			trace.bindings,
 		);
 		const { dependencies: pinned, files: archives } =
 			await planLocalArchives(graph, trace);
