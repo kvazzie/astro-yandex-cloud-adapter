@@ -21809,6 +21809,22 @@ try {
 			accepted: false,
 		},
 		{ base: "FIXED", request: "leaf", accepted: false },
+		// resolve drops the module's folder for the absolute path after it.
+		{
+			base: "require('node:path').resolve(__dirname, FIXED)",
+			request: "./helper.cjs",
+			accepted: false,
+		},
+		{
+			base: "new URL(FIXED_URL, require('node:url').pathToFileURL(__filename))",
+			request: "./helper.cjs",
+			accepted: false,
+		},
+		{
+			base: "require('node:path').resolve(__dirname, 'nested/anchor.cjs')",
+			request: "./helper.cjs",
+			accepted: true,
+		},
 		{
 			base: "require('node:path').join(__dirname, 'nested/anchor.cjs')",
 			request: "./helper.cjs",
@@ -21845,12 +21861,12 @@ try {
 				await mkdir(join(widget, "nested"));
 				await writeFile(join(widget, "nested/helper.cjs"), "");
 				const anchor = join(widget, "nested/anchor.cjs");
-				const spelled =
-					base === "FIXED"
-						? JSON.stringify(anchor)
-						: base === "FIXED_URL"
-							? JSON.stringify(pathToFileURL(anchor).href)
-							: base;
+				const spelled = base
+					.replace(
+						"FIXED_URL",
+						JSON.stringify(pathToFileURL(anchor).href),
+					)
+					.replace("FIXED", JSON.stringify(anchor));
 				await writeFile(
 					join(widget, "index.cjs"),
 					[

@@ -1523,7 +1523,7 @@ function staticText(node: SyntaxNode): string | undefined {
 /** The file a CommonJS request is looked up from. */
 interface RequireBase {
   base: string;
-  /** Computed without the module's own location, so it names the build machine's path. */
+  /** Stays the build machine's path wherever the artifact places the module. */
   fixed: boolean;
 }
 
@@ -1557,22 +1557,20 @@ function createRequireBases(
     )
       creators.add(local?.name);
   });
-  // The string or URL an expression evaluates to from this module alone, and
-  // whether evaluating it used the module's own location.
-  let located = false;
-  const evaluate = (node: SyntaxNode | undefined): string | undefined => {
+  // The string or URL an expression evaluates to in a module at `file` alone.
+  const evaluateAt = (
+    file: string,
+    node: SyntaxNode | undefined,
+  ): string | undefined => {
+    const evaluate = (inner: SyntaxNode | undefined) => evaluateAt(file, inner);
     if (!node) return undefined;
     const value = staticText(node);
     if (value !== undefined) return value;
-    const here = (value: string) => {
-      located = true;
-      return value;
-    };
     if (node.type === "Identifier")
       return node.name === "__filename"
-        ? here(parent)
+        ? file
         : node.name === "__dirname"
-          ? here(dirname(parent))
+          ? dirname(file)
           : undefined;
     if (node.type === "MemberExpression") {
       const object = node.object as SyntaxNode;
@@ -1580,11 +1578,11 @@ function createRequireBases(
       if (object.type !== "MetaProperty")
         return name === "href" ? evaluate(object) : undefined;
       return name === "url"
-        ? here(pathToFileURL(parent).href)
+        ? pathToFileURL(file).href
         : name === "filename"
-          ? here(parent)
+          ? file
           : name === "dirname"
-            ? here(dirname(parent))
+            ? dirname(file)
             : undefined;
     }
     const parts = ((node.arguments ?? []) as SyntaxNode[]).map(evaluate);
@@ -1637,6 +1635,8 @@ function createRequireBases(
       )
     );
   };
+  const { root } = parse(parent);
+  const elsewhere = join(root, "relocated", relative(root, parent));
   // Each createRequire result's base, by the declaration that names it.
   const bindings = new Map<SyntaxNode, RequireBase>();
   walk(program, (node) => {
@@ -1649,15 +1649,19 @@ function createRequireBases(
       !isCreator(init.callee as SyntaxNode)
     )
       return;
-    located = false;
-    const evaluated = evaluate((init.arguments as SyntaxNode[])[0]);
+    const argument = (init.arguments as SyntaxNode[])[0];
+    const evaluated = evaluateAt(parent, argument);
     let base = evaluated ?? parent;
     try {
       if (/^file:/i.test(base)) base = fileURLToPath(base);
     } catch {
       base = parent;
     }
-    const fixed = evaluated !== undefined && !located && isAbsolute(base);
+    // A base that does not move with the module names the build machine's path.
+    const fixed =
+      evaluated !== undefined &&
+      isAbsolute(base) &&
+      evaluated === evaluateAt(elsewhere, argument);
     if (!isAbsolute(base)) base = parent;
     // Node looks up from a folder given with a trailing separator itself.
     if (/[\\/]$/.test(base)) base = join(base, "noop.js");
