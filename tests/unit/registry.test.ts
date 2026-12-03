@@ -1,5 +1,7 @@
 import {
+	afterAll,
 	afterEach,
+	beforeAll,
 	beforeEach,
 	describe,
 	expect,
@@ -65,7 +67,19 @@ const hostPlatform = Object.getOwnPropertyDescriptor(
 	"platform",
 )!;
 
+// Without an application root the reads start at the working directory, whose
+// own .npmrc must not reach them.
+let project: string;
+beforeAll(async () => {
+	project = await realpath(
+		await mkdtemp(join(tmpdir(), "yandex-registry-project-")),
+	);
+	await writeFile(join(project, "package.json"), "{}");
+});
+afterAll(() => rm(project, { recursive: true, force: true }));
+
 beforeEach(() => {
+	vi.spyOn(process, "cwd").mockReturnValue(project);
 	Object.defineProperty(process, "platform", { value: "linux" });
 	// An inherited npm cutoff would reach the selection before the mocked
 	// npm config does; each cutoff test sets its own.
@@ -77,6 +91,7 @@ beforeEach(() => {
 afterEach(() => {
 	Object.defineProperty(process, "platform", hostPlatform);
 	command.mockReset();
+	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
 });
 
@@ -2123,6 +2138,45 @@ describe("install registry metadata", () => {
 			).resolves.toMatchObject({ version: "1.0.0" });
 		});
 
+		it("selects from one registry state when the tag moves between the reads", async () => {
+			const dated = {
+				"1.0.0": "2020-01-01T00:00:00.000Z",
+				"1.1.0": "2020-02-01T00:00:00.000Z",
+				"1.2.0": "2020-03-01T00:00:00.000Z",
+			};
+			// The first tag read sees next at a deprecated 1.0.0; every later read
+			// sees next at 1.1.0 and 1.0.0 usable. Neither state picks 1.0.0.
+			let reads = 0;
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args[0] === "config")
+						return Promise.resolve({
+							stdout: `${args[2] === "before" ? cutoff.toString() : "next"}\n`,
+							stderr: "",
+						});
+					const tags = {
+						latest: "1.2.0",
+						next: reads++ === 0 ? "1.0.0" : "1.1.0",
+					};
+					const version = viewed(args[args.indexOf("--") + 1]!);
+					const rows = Object.keys(dated).map((entry) => ({
+						version: entry,
+						"dist-tags": tags,
+						time: dated,
+					}));
+					return reply(
+						version === "*"
+							? rows.find((row) => row.version === tags.next)
+							: (rows.find((row) => row.version === version) ??
+									rows),
+					);
+				},
+			);
+			await expect(
+				npmRegistry.resolve("child", "^1.0.0"),
+			).resolves.toMatchObject({ version: "1.1.0" });
+		});
+
 		it("takes the configured tag from the candidates when the tag read fails", async () => {
 			const tags = { latest: "1.1.0", next: "1.0.0" };
 			const dated = {
@@ -2221,6 +2275,87 @@ describe("install registry metadata", () => {
 				npmRegistry.resolve("child", "^1.0.0"),
 			).resolves.toMatchObject({ version: "1.1.0" });
 			expect(heads).toBe(2);
+		});
+
+		it.each(["1.0.0", undefined])(
+			"selects again when its pick was unpublished (left: %s)",
+			async (left) => {
+				// 1.1.0 is gone once its own row is read.
+				let published = ["1.0.0", "1.1.0"];
+				const missing = () =>
+					Promise.reject(
+						Object.assign(
+							new Error("Command failed: npm view"),
+							{
+								stdout: JSON.stringify({
+									error: { code: "E404" },
+								}),
+							},
+						),
+					);
+				command.mockImplementation(
+					(_file: string, args: string[]) => {
+						if (args[0] === "config")
+							return Promise.resolve({
+								stdout: "null\n",
+								stderr: "",
+							});
+						const separator = args.indexOf("--");
+						const version = args[separator + 1]!.slice(
+							"child@".length,
+						);
+						if (version === "1.1.0")
+							published = left ? [left] : [];
+						const rows = published.map((entry) => ({
+							version: entry,
+							"dist-tags": { latest: published.at(-1)! },
+						}));
+						const tagged = version === "" || version === "*";
+						const found = tagged
+							? rows.at(-1)
+							: version.startsWith("^")
+								? rows
+								: rows.find((row) => row.version === version);
+						return found === undefined || rows.length === 0
+							? missing()
+							: reply(found);
+					},
+				);
+				const resolving = npmRegistry.resolve("child", "^1.0.0");
+				if (left)
+					await expect(resolving).resolves.toMatchObject({
+						version: left,
+					});
+				// The planner can then omit an optional edge.
+				else
+					await expect(resolving).rejects.toBeInstanceOf(
+						RegistryNotFound,
+					);
+			},
+		);
+
+		it("reads npm's empty answer for a missing tag as no version", async () => {
+			// npm 10.9.0 exits with 0 and prints nothing for a missing latest tag.
+			command.mockImplementation(
+				(_file: string, args: string[]) =>
+					Promise.resolve({
+						stdout: args[0] === "config" ? "null\n" : "\n",
+						stderr: "",
+					}),
+			);
+			await expect(
+				npmRegistry.resolve("child", "latest", undefined, true),
+			).rejects.toBeInstanceOf(NoEligibleVersion);
+			command.mockImplementation(
+				(_file: string, args: string[]) =>
+					Promise.resolve({
+						stdout: args[0] === "config" ? "null\n" : "{",
+						stderr: "",
+					}),
+			);
+			await expect(
+				npmRegistry.resolve("child", "latest", undefined, true),
+			).rejects.not.toBeInstanceOf(NoEligibleVersion);
 		});
 
 		it("reports the registry's E404 apart from other failures", async () => {
@@ -2420,7 +2555,16 @@ describe("install registry metadata", () => {
 			).toHaveLength(2);
 		});
 
-		it.each(["workspace root .npmrc", "environment"] as const)(
+		it.each([
+			"before=2020-06-01",
+			// ini 5.0.0's rules: an inline comment, quotes, and a section.
+			"before = 2020-06-01T00:00:00.000Z # freeze",
+			"before=2020-06-01 ; freeze",
+			'"before"="2020-06-01"',
+			"before=${CUTOFF}",
+			"before=2020-06-01\n[section]\nbefore=2022-01-01",
+			"environment",
+		] as const)(
 			"applies a cutoff from the %s when npm config rejects the workspace",
 			async (layer) => {
 				const root = await realpath(
@@ -2429,12 +2573,13 @@ describe("install registry metadata", () => {
 					),
 				);
 				try {
+					vi.stubEnv("CUTOFF", "2020-06-01");
 					if (layer === "environment")
 						vi.stubEnv("npm_config_before", "2020-06-01");
 					else
 						await writeFile(
 							join(root, ".npmrc"),
-							"workspace=app\nbefore=2020-06-01\n",
+							`workspace=app\n${layer}\n`,
 						);
 					const app = join(root, "app");
 					await mkdir(app);
@@ -2791,7 +2936,6 @@ describe("install registry metadata", () => {
 			">=0.0.0": [
 				{
 					version: "1.0.0",
-					deprecated: "moved",
 					"dist-tags": { latest: "1.1.0" },
 				},
 				{ version: "1.1.0", "dist-tags": { latest: "1.1.0" } },

@@ -24,9 +24,10 @@ export interface RuntimeTrace {
   readonly packages: ReadonlySet<string>;
   /**
    * The folder whose node_modules supplied a direct package that require did
-   * not load from the nearest folder of its name, by package name.
+   * not load from the nearest folder of its name, by package name, or null
+   * when the server loads two installed copies.
    */
-  readonly bindings: ReadonlyMap<string, string>;
+  readonly bindings: ReadonlyMap<string, string | null>;
   /**
    * Absolute paths of traced files outside the server output, including symlinks,
    * and of server files that a file outside the server output loads.
@@ -212,7 +213,7 @@ export async function traceRuntimeDependencies(
     from: string,
     cjs: boolean,
   ): Promise<
-    { path: string; manifest: string } | { blocked: true } | undefined
+    { path: string; manifest?: string } | { blocked: true } | undefined
   > => {
     const packageName = barePackageName(request);
     if (packageName === undefined) return undefined;
@@ -223,7 +224,7 @@ export async function traceRuntimeDependencies(
       root: string,
       exports: unknown,
     ): Promise<
-      { path: string; manifest: string } | { blocked: true } | undefined
+      { path: string; manifest?: string } | { blocked: true } | undefined
     > => {
       if (exports === undefined || exports === null) return undefined;
       // Exports sugar names the package root alone.
@@ -282,36 +283,21 @@ export async function traceRuntimeDependencies(
           const root = join(directory, "node_modules", packageName);
           const text = await manifestText(join(root, "package.json"));
           if (text !== undefined) {
-            const { exports, main } = parse(text) as {
-              exports?: unknown;
-              main?: unknown;
-            };
+            const { exports } = parse(text);
             if (exports !== undefined && exports !== null)
               return selectIn(root, exports);
             if (!cjs) return undefined;
-            if (request === packageName) {
-              // require loads main, or the folder's index, from the nearer
-              // folder; a main that names no file there fails, as Node 22.12's
-              // tryPackage does, where nft would look farther.
-              const named = typeof main === "string" && main !== "";
-              // The probe finds the file Node loads; nft would first try names
-              // without an extension, such as a file called index.
-              const found = await legacyMainLoads(root, named ? main : "");
-              if (found !== undefined)
-                return { path: found, manifest: join(root, "package.json") };
-              if (named) return { blocked: true };
-            } else if (
-              await loadableWithoutManifest(root, request, packageName, cjs)
-            )
-              return undefined;
+          }
+          if (cjs) {
             // A nearer folder that require cannot load from passes the search on
             // to farther ones, as Node does, whose exports this hook selects.
+            const found = await requireFrom(
+              join(root, request.slice(packageName.length)),
+            );
+            if (found) return found;
           }
-          // A nearer folder without a manifest is the package Node loads when
-          // it holds the requested file or an index: an ES module stops at the
-          // folder, and require at a file it can load there.
-          else if (await loadableWithoutManifest(root, request, packageName, cjs))
-            return undefined;
+          // An ES module stops at a package folder without a manifest too.
+          else if (await hasFolder(root)) return undefined;
         }
         if (dirname(directory) === directory) return undefined;
       }
@@ -319,87 +305,69 @@ export async function traceRuntimeDependencies(
       return undefined;
     }
   };
-  // Whether require loads something from a folder whose manifest names main:
-  // a file first, such as node_modules/dep.js, then main as a file, with an
-  // extension or as a folder index, then the folder's own index.
-  const legacyMainLoads = async (root: string, main: string) => {
-    const isFile = (path: string) =>
-      planned.has(path) ||
-      stat(path).then(
-        (info) => info.isFile(),
-        () => false,
-      );
-    const entry = resolvePath(root, main);
-    for (const path of [
-      root,
-      ...[".js", ".json", ".node"].map((extension) => root + extension),
-      entry,
-      ...[".js", ".json", ".node"].map((extension) => entry + extension),
-      ...["index.js", "index.json", "index.node"].map((index) =>
-        join(entry, index),
-      ),
-      ...["index.js", "index.json", "index.node"].map((index) =>
-        join(root, index),
-      ),
-    ])
-      if (await isFile(path)) return path;
-    return undefined;
-  };
-  // Whether Node stops at a package folder that has no manifest: always for
-  // an ES module, and for require only when a file it would load is there.
-  const loadableWithoutManifest = async (
-    root: string,
-    request: string,
-    packageName: string,
-    cjs: boolean,
-  ): Promise<boolean> => {
-    const isFile = (path: string) =>
-      planned.has(path) ||
-      stat(path).then(
-        (info) => info.isFile(),
-        () => false,
-      );
-    const target = join(root, request.slice(packageName.length));
-    // require tries the request as a file, such as node_modules/plugin.js,
-    // before any folder of that name.
-    if (cjs)
-      for (const path of [
-        target,
-        `${target}.js`,
-        `${target}.json`,
-        `${target}.node`,
-      ])
-        if (await isFile(path)) return true;
-    const isFolder =
-      [...planned.keys()].some((path) => path.startsWith(root + sep)) ||
-      (await stat(root).then(
-        (info) => info.isDirectory(),
-        () => false,
-      ));
-    if (!isFolder) return false;
-    if (!cjs) return true;
-    // require reads a requested subfolder's own main before its index, and
-    // stops there whether main loads or fails.
-    if (target !== root) {
-      const text = await manifestText(join(target, "package.json"));
-      if (text !== undefined) {
-        try {
-          const { main } = JSON.parse(text.replace(/^\uFEFF/, "")) as {
-            main?: unknown;
-          };
-          if (typeof main === "string" && main !== "") return true;
-        } catch {
-          return true;
-        }
+  const hasFolder = async (root: string) =>
+    [...planned.keys()].some((path) => path.startsWith(root + sep)) ||
+    (await stat(root).then(
+      (info) => info.isDirectory(),
+      () => false,
+    ));
+  // The file Node 22.12's require loads for a path in a package folder: the
+  // path as a file, then its folder's main, then the folder's index. A main
+  // that names no file, without an index, fails there. nft would first try
+  // names without an extension, such as a file called index, and look farther.
+  const requireFrom = async (
+    target: string,
+  ): Promise<
+    { path: string; manifest?: string } | { blocked: true } | undefined
+  > => {
+    const extensions = [".js", ".json", ".node"];
+    const indexes = extensions.map((extension) => `index${extension}`);
+    const first = async (paths: string[]) => {
+      for (const path of paths)
+        if (
+          planned.has(path) ||
+          (await stat(path).then(
+            (info) => info.isFile(),
+            () => false,
+          ))
+        )
+          return path;
+      return undefined;
+    };
+    const folder = resolvePath(target);
+    // A trailing separator names the folder alone.
+    const file = /[\\/]$/.test(target)
+      ? undefined
+      : await first([
+          folder,
+          ...extensions.map((extension) => folder + extension),
+        ]);
+    if (file !== undefined) return { path: file };
+    const manifest = join(folder, "package.json");
+    const text = await manifestText(manifest);
+    let main: unknown;
+    if (text !== undefined)
+      try {
+        ({ main } = JSON.parse(text.replace(/^\uFEFF/, "")) as {
+          main?: unknown;
+        });
+      } catch {
+        return { blocked: true };
       }
+    if (typeof main !== "string" || main === "") {
+      const index = await first(indexes.map((name) => join(folder, name)));
+      return index === undefined
+        ? undefined
+        : { path: index, ...(text === undefined ? {} : { manifest }) };
     }
-    for (const path of [
-      join(target, "index.js"),
-      join(target, "index.json"),
-      join(target, "index.node"),
-    ])
-      if (await isFile(path)) return true;
-    return false;
+    const entry = resolvePath(folder, main);
+    const path = await first([
+      entry,
+      ...extensions.map((extension) => entry + extension),
+      ...indexes.map((name) => join(entry, name)),
+      ...indexes.map((name) => join(folder, name)),
+    ]);
+    return path === undefined ? { blocked: true } : { path, manifest };
   };
   // Whether the nearest package a bare request names selects, through its
   // exports, a target Node rejects as invalid for exports.
@@ -670,23 +638,41 @@ export async function traceRuntimeDependencies(
   };
   // Emitted imports name the packages, as aliases and symlinks hide them in paths.
   // An import nft cannot resolve still names a package the artifact needs.
-  const imports: { name: string; parent: string; binding?: string }[] = [];
-  // The folder whose node_modules supplied a file that a bare request loads,
-  // unless it is the nearest one with a manifest for the name.
-  const fartherBinding = async (name: string, base: string, target: string) => {
+  const imports: {
+    name: string;
+    parent: string;
+    loaded?: { copy: string; binding?: string };
+  }[] = [];
+  // The installed copy a bare request loads a file from, and the folder whose
+  // node_modules holds it, if that is not the first with a manifest that a
+  // lookup from the module itself finds.
+  const loadedCopy = async (
+    name: string,
+    parent: string,
+    base: string,
+    target: string,
+  ): Promise<{ copy: string; binding?: string } | undefined> => {
     const real = await canonical(target);
-    let nearest = true;
-    for (let directory = dirname(base); ; directory = dirname(directory)) {
-      if (basename(directory) !== "node_modules") {
-        const folder = join(directory, "node_modules", name);
-        const installed = await realpath(folder).catch(() => undefined);
-        if (installed !== undefined && real.startsWith(installed + sep))
-          return nearest ? undefined : directory;
-        if ((await manifestText(join(folder, "package.json"))) !== undefined)
-          nearest = false;
+    const folders = (from: string) => {
+      const found: string[] = [];
+      for (let directory = dirname(from); ; directory = dirname(directory)) {
+        if (basename(directory) !== "node_modules") found.push(directory);
+        if (dirname(directory) === directory) return found;
       }
-      if (dirname(directory) === directory) return undefined;
+    };
+    for (const directory of folders(base)) {
+      const copy = await realpath(join(directory, "node_modules", name)).catch(
+        () => undefined,
+      );
+      if (copy === undefined || !real.startsWith(copy + sep)) continue;
+      for (const nearest of folders(parent)) {
+        const manifest = join(nearest, "node_modules", name, "package.json");
+        if (nearest === directory) return { copy };
+        if ((await manifestText(manifest)) !== undefined) break;
+      }
+      return { copy, binding: directory };
     }
+    return undefined;
   };
   // Module loads go through resolve; assets read through new URL() do not.
   const moduleEdges = new Map<string, Set<string>>();
@@ -839,7 +825,7 @@ export async function traceRuntimeDependencies(
       scoped.parent,
       cjsResolve,
     );
-    if (selected && "path" in selected)
+    if (selected && "path" in selected && selected.manifest !== undefined)
       scopes.push({ parent, manifest: selected.manifest });
     try {
       // These fail the import as Node does; the recovery below still names
@@ -866,7 +852,7 @@ export async function traceRuntimeDependencies(
       imports.push({
         name,
         parent,
-        binding: await fartherBinding(name, base, [resolved].flat()[0]!),
+        loaded: await loadedCopy(name, parent, base, [resolved].flat()[0]!),
       });
     // An imports map naming a package needs that package's binding, even
     // when its installed folder links into the server output.
@@ -999,7 +985,9 @@ export async function traceRuntimeDependencies(
         result.status === "fulfilled" ? [result.value].flat() : [],
       );
       if (found.length === 0) throw (results[0] as PromiseRejectedResult).reason;
-      return [...new Set(found)];
+      // nft stops reading a result list at a builtin, which needs no file.
+      const files = found.filter((path) => !path.startsWith("node:"));
+      return [...new Set(files.length ? files : found)];
     },
     // A replaced file is a regular file after preparation, even where a link exists now.
     readlink: async (path) => {
@@ -1120,17 +1108,17 @@ export async function traceRuntimeDependencies(
     if (!known.some((entry) => JSON.stringify(entry) === JSON.stringify(request)))
       byParent.set(from, [...known, request]);
   }
-  // Only one copy can stand at the artifact's root, so loads that disagree
-  // leave the nearest one to the planner.
-  const bindings = new Map<string, string>();
+  // Only one copy can stand at the artifact's root.
+  const bindings = new Map<string, string | null>();
   for (const name of packages) {
-    const found = new Set(
-      imports
-        .filter((entry) => entry.name === name && modules.has(entry.parent))
-        .map(({ binding }) => binding),
+    const loaded = imports.flatMap((entry) =>
+      entry.name === name && entry.loaded && modules.has(entry.parent)
+        ? [entry.loaded]
+        : [],
     );
-    const [binding] = found;
-    if (found.size === 1 && binding !== undefined) bindings.set(name, binding);
+    if (new Set(loaded.map(({ copy }) => copy)).size > 1) bindings.set(name, null);
+    else if (loaded.length && loaded.every(({ binding }) => binding))
+      bindings.set(name, loaded[0]!.binding!);
   }
   return { packages, bindings, files: traced, parents: parentsOf, requests };
 }

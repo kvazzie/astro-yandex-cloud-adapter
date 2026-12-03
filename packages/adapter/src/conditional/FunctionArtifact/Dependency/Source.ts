@@ -1082,12 +1082,6 @@ export async function readPnpmLocalBindings(modules: string) {
 				manifest.name !== name.slice(0, at))
 		)
 			return undefined;
-		const recordedTarball =
-			lock?.packages?.[name]?.resolution?.tarball;
-		const tarball =
-			typeof recordedTarball === "string"
-				? recordedTarball
-				: undefined;
 		// A GitHub codeload tarball of a commit is pnpm's record of a Git
 		// dependency; another codeload URL, such as a tag's, is a plain tarball.
 		if (
@@ -1095,7 +1089,9 @@ export async function readPnpmLocalBindings(modules: string) {
 			gitOrigin(directory, location, manifest) !== undefined
 		)
 			return undefined;
-		return tarball ?? reference;
+		// pnpm 10.33.2 keys an immutable redirect by the requested URL and keeps
+		// the final one in resolution.tarball (probe).
+		return reference;
 	};
 	/**
 	 * The folder pnpm resolves an owner's relative requests from: a directory
@@ -1621,20 +1617,25 @@ export async function readInstalledProvenance(
 				: edge.requested;
 			if (typeof requested !== "string") continue;
 			const { peer } = edge;
-			const selectedRelative = bundleRoot
-				? relative(bundleRoot, selected)
-				: undefined;
-			const insideBundle =
-				selectedRelative !== undefined &&
-				!isAbsolute(selectedRelative) &&
-				selectedRelative !== ".." &&
-				!selectedRelative.startsWith("../") &&
-				!selectedRelative.startsWith("..\\");
+			const within = (folder: string | undefined) => {
+				if (folder === undefined) return false;
+				const path = relative(folder, selected);
+				return (
+					path !== "" &&
+					!isAbsolute(path) &&
+					path !== ".." &&
+					!path.startsWith("../") &&
+					!path.startsWith("..\\")
+				);
+			};
+			// A listed member without a private copy can bind a hoisted one, which
+			// the bundle's tarball did not supply.
 			const childInBundle =
 				!root &&
 				!peer &&
-				(bundled?.includes(name) === true ||
-					(inBundle && insideBundle));
+				((bundled?.includes(name) === true &&
+					within(directory)) ||
+					(inBundle && within(bundleRoot)));
 			const override = context.forDependency(name, requested);
 			// The resolver checks these edges against the raw range, so their provenance must too.
 			const requirement =
