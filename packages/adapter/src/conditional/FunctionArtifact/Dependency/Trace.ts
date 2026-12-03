@@ -54,9 +54,9 @@ export interface RuntimeTrace {
  * that the lookup could not load the request from.
  */
 export type ModuleRequest =
-  | { name: string; from?: string; passed?: string[] }
-  // fixed: the loader names the path literally, so it stays the build
-  // machine's path wherever the artifact places the loader. relative: the
+  | { name: string; from?: string; passed?: string[]; fixed?: true }
+  // fixed: the loader names the path, or a name's lookup folder, literally, so
+  // it stays the build machine's path wherever the artifact places the loader. relative: the
   // loader's own relative request, which Node resolves from wherever the
   // artifact places it, through folder names the source path may not share.
   | { path: string; fixed?: true; relative?: string };
@@ -231,15 +231,9 @@ export async function traceRuntimeDependencies(
       { path: string; manifest?: string } | { blocked: true } | undefined
     > => {
       if (exports === undefined || exports === null) return undefined;
-      // Exports sugar names the package root alone.
-      const map =
-        typeof exports === "string" ||
-        Array.isArray(exports) ||
-        (exports &&
-          typeof exports === "object" &&
-          !Object.keys(exports).some((key) => key.startsWith(".")))
-          ? { ".": exports }
-          : exports;
+      // Node reads an invalid map's package as broken before any key.
+      const map = exportsMap(exports);
+      if (map === undefined) return { blocked: true };
       const target = selectImport(
         map,
         `.${request.slice(packageName.length)}`,
@@ -391,13 +385,9 @@ export async function traceRuntimeDependencies(
     // Whether these exports select a target that is not a "./" path.
     const invalidIn = (exports: unknown) => {
       if (exports === undefined || exports === null) return false;
-      const map =
-        typeof exports === "string" ||
-        Array.isArray(exports) ||
-        (typeof exports === "object" &&
-          !Object.keys(exports).some((key) => key.startsWith(".")))
-          ? { ".": exports }
-          : exports;
+      // Node fails the import on an invalid map and tries no other entry.
+      const map = exportsMap(exports);
+      if (map === undefined) return false;
       // Node 22.12 throws ERR_INVALID_PACKAGE_TARGET for a target that is
       // not a valid "./" path, which an enclosing imports array skips; a
       // null target only blocks the subpath.
@@ -687,7 +677,7 @@ export async function traceRuntimeDependencies(
   } = {};
   // The bases a CommonJS request in a module is looked up from: each
   // createRequire binding's own, or the module itself.
-  const requires = new Map<string, Promise<Map<string, Set<string>>>>();
+  const requires = new Map<string, Promise<Map<string, RequireBase[]>>>();
   const requireBases = async (parent: string, specifier: string) => {
     let found = requires.get(parent);
     if (!found)
@@ -696,17 +686,16 @@ export async function traceRuntimeDependencies(
         (found = manifestText(parent).then((text) =>
           text?.includes("createRequire")
             ? createRequireBases(text, parent)
-            : new Map<string, Set<string>>(),
+            : new Map<string, RequireBase[]>(),
         )),
       );
-    const bases = (await found).get(specifier);
-    return bases ? [...bases] : [parent];
+    return (await found).get(specifier) ?? [{ base: parent, fixed: false }];
   };
   // Resolves a request of `parent` that Node looks up from `base`.
   const resolveFrom = async (
     specifier: string,
     parent: string,
-    base: string,
+    { base, fixed }: RequireBase,
     job: Parameters<typeof resolve>[2],
     cjsResolve: boolean,
   ): Promise<Awaited<ReturnType<typeof resolve>>> => {
@@ -717,6 +706,8 @@ export async function traceRuntimeDependencies(
       (specifier.startsWith("#") && specifier.endsWith("/"))
     )
       throw new Error(`Invalid module specifier ${specifier}`);
+    // A lookup from a literal build path stays there after deployment.
+    const pinned = fixed ? { fixed: true as const } : {};
     const name = barePackageName(specifier);
     const record = name !== undefined && inServer(parent);
     // An imports map can name a fixed external package that nft cannot
@@ -809,7 +800,7 @@ export async function traceRuntimeDependencies(
           ? undefined
           : isAbsolute(scoped.request)
             ? scoped.request
-            : /^\.{0,2}\//.test(scoped.request)
+            : isPathRequest(scoped.request)
               ? resolvePath(dirname(parent), scoped.request)
               : undefined;
     const missing =
@@ -915,11 +906,12 @@ export async function traceRuntimeDependencies(
             name,
             ...(base === parent ? {} : { from: dirname(base) }),
             ...(passed.length ? { passed } : {}),
+            ...pinned,
           },
         });
       // A path load reaches the file through the requested path, including
       // links that nft resolves away.
-      else if (fileUrl || /^\.{0,2}\//.test(specifier) || isAbsolute(specifier))
+      else if (fileUrl || isPathRequest(specifier) || isAbsolute(specifier))
         loads.push({
           parent,
           target,
@@ -931,8 +923,8 @@ export async function traceRuntimeDependencies(
             ((await literalIn(parent, lookup)) ||
               (await literalsOf(parent)).has(specifier))
               ? { fixed: true as const }
-              : {}),
-            ...(/^\.\.?\//.test(specifier)
+              : pinned),
+            ...(/^\.\.?(?:\/|$)/.test(specifier)
               ? {
                   // createRequire's own base, as seen from the loader.
                   relative:
@@ -965,6 +957,7 @@ export async function traceRuntimeDependencies(
                 ),
                 target,
               ),
+              ...pinned,
             },
           });
         else
@@ -987,8 +980,9 @@ export async function traceRuntimeDependencies(
                       name: binding,
                       from: selection.scope,
                       ...(passed.length ? { passed } : {}),
+                      ...pinned,
                     }
-                  : { name: binding },
+                  : { name: binding, ...pinned },
             });
           }
       }
@@ -999,8 +993,8 @@ export async function traceRuntimeDependencies(
           parent,
           target,
           request: selection
-            ? { name: mapped, from: selection.scope }
-            : { name: mapped },
+            ? { name: mapped, from: selection.scope, ...pinned }
+            : { name: mapped, ...pinned },
         });
     }
     return resolved;
@@ -1024,7 +1018,9 @@ export async function traceRuntimeDependencies(
       }
     },
     resolve: async (specifier, parent, job, cjsResolve) => {
-      const bases = cjsResolve ? await requireBases(parent, specifier) : [parent];
+      const bases = cjsResolve
+        ? await requireBases(parent, specifier)
+        : [{ base: parent, fixed: false }];
       if (bases.length === 1)
         return resolveFrom(specifier, parent, bases[0]!, job, cjsResolve);
       // Each createRequire binding looks the same request up from its own base.
@@ -1052,6 +1048,9 @@ export async function traceRuntimeDependencies(
     },
     stat: async (path) => {
       const file = planned.get(path);
+      // A replacement in memory is a file, whatever stands at its path now.
+      if (file?.contents !== undefined || file?.binaryContents !== undefined)
+        return plannedFileStats;
       try {
         return await stat(file?.from ?? path);
       } catch (cause) {
@@ -1521,6 +1520,13 @@ function staticText(node: SyntaxNode): string | undefined {
     : undefined;
 }
 
+/** The file a CommonJS request is looked up from. */
+interface RequireBase {
+  base: string;
+  /** Computed without the module's own location, so it names the build machine's path. */
+  fixed: boolean;
+}
+
 /**
  * The bases of a module's createRequire bindings, by the literal requests made
  * through them, as nft follows them: `const load = createRequire(base);
@@ -1529,8 +1535,8 @@ function staticText(node: SyntaxNode): string | undefined {
 function createRequireBases(
   text: string,
   parent: string,
-): Map<string, Set<string>> {
-  const requests = new Map<string, Set<string>>();
+): Map<string, RequireBase[]> {
+  const requests = new Map<string, RequireBase[]>();
   const program = parseProgram(text);
   if (program === undefined) return requests;
   const property = (node: SyntaxNode) => {
@@ -1551,16 +1557,22 @@ function createRequireBases(
     )
       creators.add(local?.name);
   });
-  // The string or URL an expression evaluates to from this module alone.
+  // The string or URL an expression evaluates to from this module alone, and
+  // whether evaluating it used the module's own location.
+  let located = false;
   const evaluate = (node: SyntaxNode | undefined): string | undefined => {
     if (!node) return undefined;
     const value = staticText(node);
     if (value !== undefined) return value;
+    const here = (value: string) => {
+      located = true;
+      return value;
+    };
     if (node.type === "Identifier")
       return node.name === "__filename"
-        ? parent
+        ? here(parent)
         : node.name === "__dirname"
-          ? dirname(parent)
+          ? here(dirname(parent))
           : undefined;
     if (node.type === "MemberExpression") {
       const object = node.object as SyntaxNode;
@@ -1568,11 +1580,11 @@ function createRequireBases(
       if (object.type !== "MetaProperty")
         return name === "href" ? evaluate(object) : undefined;
       return name === "url"
-        ? pathToFileURL(parent).href
+        ? here(pathToFileURL(parent).href)
         : name === "filename"
-          ? parent
+          ? here(parent)
           : name === "dirname"
-            ? dirname(parent)
+            ? here(dirname(parent))
             : undefined;
     }
     const parts = ((node.arguments ?? []) as SyntaxNode[]).map(evaluate);
@@ -1626,7 +1638,7 @@ function createRequireBases(
     );
   };
   // Each createRequire result's base, by the declaration that names it.
-  const bindings = new Map<SyntaxNode, string>();
+  const bindings = new Map<SyntaxNode, RequireBase>();
   walk(program, (node) => {
     const id = node.id as SyntaxNode | undefined;
     const init = node.init as SyntaxNode | undefined;
@@ -1637,16 +1649,19 @@ function createRequireBases(
       !isCreator(init.callee as SyntaxNode)
     )
       return;
-    let base = evaluate((init.arguments as SyntaxNode[])[0]) ?? parent;
+    located = false;
+    const evaluated = evaluate((init.arguments as SyntaxNode[])[0]);
+    let base = evaluated ?? parent;
     try {
       if (/^file:/i.test(base)) base = fileURLToPath(base);
     } catch {
       base = parent;
     }
+    const fixed = evaluated !== undefined && !located && isAbsolute(base);
     if (!isAbsolute(base)) base = parent;
     // Node looks up from a folder given with a trailing separator itself.
     if (/[\\/]$/.test(base)) base = join(base, "noop.js");
-    bindings.set(node, base);
+    bindings.set(node, { base, fixed });
   });
   walk(program, (node) => {
     if (node.type !== "CallExpression") return;
@@ -1658,13 +1673,17 @@ function createRequireBases(
     const bases = found
       ? [...found].flatMap((declaration) => bindings.get(declaration) ?? [])
       : callee.name === "require"
-        ? [parent]
+        ? [{ base: parent, fixed: false }]
         : [];
-    if (bases.length)
-      requests.set(
-        specifier,
-        new Set([...(requests.get(specifier) ?? []), ...bases]),
-      );
+    const known = requests.get(specifier) ?? [];
+    for (const added of bases)
+      if (
+        !known.some(
+          ({ base, fixed }) => base === added.base && fixed === added.fixed,
+        )
+      )
+        known.push(added);
+    if (known.length) requests.set(specifier, known);
   });
   return requests;
 }
@@ -1823,6 +1842,25 @@ function missing(cause: unknown): boolean {
   return ["ENOENT", "ENOTDIR"].includes(
     (cause as NodeJS.ErrnoException).code ?? "",
   );
+}
+
+/**
+ * Package exports as a map of subpaths, or undefined where Node 22.12 rejects
+ * them for mixing subpaths and conditions. A string, an array or a map of
+ * conditions names the package root alone.
+ */
+function exportsMap(exports: unknown): unknown {
+  if (!exports || typeof exports !== "object" || Array.isArray(exports))
+    return { ".": exports };
+  const keys = Object.keys(exports);
+  const subpaths = keys.filter((key) => key.startsWith(".")).length;
+  if (subpaths === 0 && keys.length > 0) return { ".": exports };
+  return subpaths === keys.length ? exports : undefined;
+}
+
+/** Whether a specifier names a path: ".", "..", "./x", "../x" or "/x". */
+function isPathRequest(specifier: string): boolean {
+  return /^(?:\.{1,2}$|\.{0,2}\/)/.test(specifier);
 }
 
 /** Node reads a request ending in "/", "/." or "/.." as a folder. */

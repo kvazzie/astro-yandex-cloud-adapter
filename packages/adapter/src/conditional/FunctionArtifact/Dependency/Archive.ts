@@ -17,7 +17,7 @@ import ssri from "ssri";
 import type { PlannedFile } from "../.types.ts";
 import type { ResolvedRuntimeDependency } from "./Metadata.ts";
 import type { ModuleRequest, RuntimeTrace } from "./Trace.ts";
-import { stripJsonBom } from "./Source.ts";
+import { readFileText, stripJsonBom } from "./Source.ts";
 import {
 	satisfiesRequirement,
 	type RegistryVersionMetadata,
@@ -236,6 +236,9 @@ function extractedFiles(entries: [string, Buffer][]): {
 			entry = name.replace(/\.gitignore$/, ".npmignore");
 			if (ignores.has(entry)) continue;
 		}
+		// node-tar 6.2.1 skips a path over 1,024 components before it
+		// normalizes any of them away.
+		if (entry.split("/").length - 1 > 1024) continue;
 		const stripped = strippedName(entry);
 		if (stripped.split(segmentSeparator).includes(".."))
 			escapes = true;
@@ -382,6 +385,12 @@ export function externalBundledPeers(
 		for (const [name, range] of Object.entries(
 			metadata.peerDependencies ?? {},
 		)) {
+			// npm replaces a peer edge with an ordinary one of the same name.
+			if (
+				Object.hasOwn(metadata.dependencies ?? {}, name) ||
+				Object.hasOwn(metadata.optionalDependencies ?? {}, name)
+			)
+				continue;
 			let scope = child;
 			let provider: RegistryVersionMetadata | undefined;
 			while (true) {
@@ -635,12 +644,15 @@ async function verifyTracedFilesArePacked(
 	// the loader, through folder names the source path may not share, such as a
 	// linked package's source folder. A request without the extension or index
 	// that Node adds still names the file.
-	const reachesFrom = (
+	const reachesFrom = async (
 		parent: string,
 		request: { path: string; relative?: string },
 		from: string,
 		expected: string,
-	) => {
+		// The package.json of a folder the artifact holds, if the package that
+		// delivers the expected file holds it.
+		manifestIn: (folder: string) => Promise<string | undefined>,
+	): Promise<boolean> => {
 		const requested =
 			request.relative === undefined
 				? posix.join(
@@ -672,23 +684,14 @@ async function verifyTracedFilesArePacked(
 				: expected.startsWith(`${reached}/`) && names(reached)
 		)
 			return true;
-		// require loads a folder through its own package.json main first, as
-		// this package's archive packs it.
-		const folder = posix.relative(from, reached);
-		if (
-			!expected.startsWith(`${reached}/`) ||
-			folder === ".." ||
-			folder.startsWith("../")
-		)
-			return false;
-		const manifest = archived.get(
-			folder === "" ? "package.json" : `${folder}/package.json`,
-		);
-		if (!manifest) return false;
+		// require loads a folder through its own package.json main first.
+		if (!expected.startsWith(`${reached}/`)) return false;
+		const manifest = await manifestIn(reached);
+		if (manifest === undefined) return false;
 		try {
-			const { main } = JSON.parse(
-				stripJsonBom(manifest.toString("utf8")),
-			) as { main?: unknown };
+			const { main } = JSON.parse(stripJsonBom(manifest)) as {
+				main?: unknown;
+			};
 			return (
 				typeof main === "string" &&
 				main !== "" &&
@@ -698,6 +701,34 @@ async function verifyTracedFilesArePacked(
 			return false;
 		}
 	};
+	// A package's own folders are as its archive packs them.
+	const packedManifest = (from: string) => (folder: string) => {
+		const inner = posix.relative(from, folder);
+		return Promise.resolve(
+			inner === ".." || inner.startsWith("../")
+				? undefined
+				: archived
+						.get(
+							inner === ""
+								? "package.json"
+								: `${inner}/package.json`,
+						)
+						?.toString("utf8"),
+		);
+	};
+	// Another package's are as it is installed.
+	const deliveredManifest =
+		(owner: Owner) => (folder: string) => {
+			const inner = posix.relative(owner.location, folder);
+			return inner === ".." || inner.startsWith("../")
+				? Promise.resolve(undefined)
+				: readFileText(
+						join(owner.root, inner, "package.json"),
+					).catch(() => undefined);
+		};
+	const everyLocation = async (
+		check: (from: string) => Promise<boolean>,
+	) => (await Promise.all(emittedAt.map(check))).every(Boolean);
 	const leavingPathLoad = (file: string) =>
 		new Error(
 			`The local runtime package at ${directory} loads ${file} through a relative path that leaves the package, and the installed package does not reach it that way. Load it by a path inside the package.`,
@@ -723,14 +754,15 @@ async function verifyTracedFilesArePacked(
 					if (!("path" in request)) continue;
 					if (request.fixed) throw fixedPathLoad(file);
 					if (
-						!emittedAt.every((from) =>
+						!(await everyLocation((from) =>
 							reachesFrom(
 								parent,
 								request,
 								from,
 								posix.join(from, archivedPath),
+								packedManifest(from),
 							),
-						)
+						))
 					)
 						throw leavingPathLoad(file);
 				}
@@ -788,6 +820,9 @@ async function verifyTracedFilesArePacked(
 					`The npm archive of the local runtime package at ${directory} omits ${toPosix(relative(directory, file))}, which a package it bundles holds. Include this file in that package.`,
 				);
 			for (const request of checks) {
+				// The artifact relocates the package, so a load that names the
+				// build machine's path cannot reach the file after deployment.
+				if (request.fixed) throw fixedPathLoad(file);
 				if ("name" in request) {
 					// A self-reference loads the file from this package's archive,
 					// which must hold it.
@@ -826,12 +861,7 @@ async function verifyTracedFilesArePacked(
 					continue;
 				}
 				const requested = request.path;
-				// The artifact relocates the package, so a load that names the
-				// build machine's path cannot reach the file after deployment.
-				if (request.fixed) throw fixedPathLoad(file);
 				const deliverers = await ownersOf(requested);
-				const reaches = (from: string, expected: string) =>
-					reachesFrom(parent, request, from, expected);
 				if (inside(requested)) {
 					// This package's archive delivers the file at the requested
 					// path, whichever package also holds it. npm pack omits links,
@@ -841,9 +871,15 @@ async function verifyTracedFilesArePacked(
 					);
 					if (archived.has(archivedPath)) {
 						if (
-							!emittedAt.every((from) =>
-								reaches(from, posix.join(from, archivedPath)),
-							)
+							!(await everyLocation((from) =>
+								reachesFrom(
+									parent,
+									request,
+									from,
+									posix.join(from, archivedPath),
+									packedManifest(from),
+								),
+							))
 						)
 							throw leavingPathLoad(file);
 						continue;
@@ -853,14 +889,21 @@ async function verifyTracedFilesArePacked(
 							`The npm archive of the local runtime package at ${directory} omits ${archivedPath}. Include this file in the package.`,
 						);
 				}
-				const kept = (from: string) =>
-					deliverers.some((owner) =>
-						reaches(
-							from,
-							posix.join(owner.location, owner.inner),
-						),
-					);
-				if (!emittedAt.every(kept))
+				const kept = async (from: string) =>
+					(
+						await Promise.all(
+							deliverers.map((owner) =>
+								reachesFrom(
+									parent,
+									request,
+									from,
+									posix.join(owner.location, owner.inner),
+									deliveredManifest(owner),
+								),
+							),
+						)
+					).some(Boolean);
+				if (!(await everyLocation(kept)))
 					throw new Error(
 						`The local runtime package at ${directory} loads ${file}, but the artifact places its package where that load cannot reach it. Depend on that package by name instead of a relative path.`,
 					);
