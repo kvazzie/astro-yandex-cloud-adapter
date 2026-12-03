@@ -393,9 +393,17 @@ async function fetchRegistryMetadata(
 				isRegistryTag(requirement) &&
 				(metadata["dist-tags"]?.[requirement] ?? observed) !==
 					observed;
+			// The pick's own row dates it: a version published after the
+			// cutoff's time read, which listed no time for it, reads again.
+			const publishedAt = metadata?.time?.[version];
+			const late =
+				before !== undefined &&
+				publishedAt !== undefined &&
+				Date.parse(publishedAt) > before.getTime();
 			if (
 				!metadata ||
 				(!moved &&
+					!late &&
 					(!ranked ||
 						(Boolean(ranked.deprecated) ===
 							Boolean(metadata.deprecated) &&
@@ -682,13 +690,22 @@ async function selectBefore(
 		(row) => row.version && publishedBy(row.version),
 	);
 	const timed = rows.map((row) => ({ ...row, time }));
+	// Without the head read, the candidates' own tags still name the
+	// configured tag's target.
+	const target =
+		configured ??
+		(name === undefined
+			? undefined
+			: rows.find((row) => row["dist-tags"])?.["dist-tags"]?.[
+					name
+				]);
 	const version = npmSelection(
 		packageName,
 		range,
 		timed,
-		configured !== undefined &&
-			rows.some((row) => row.version === configured)
-			? configured
+		target !== undefined &&
+			rows.some((row) => row.version === target)
+			? target
 			: undefined,
 		before,
 	);
