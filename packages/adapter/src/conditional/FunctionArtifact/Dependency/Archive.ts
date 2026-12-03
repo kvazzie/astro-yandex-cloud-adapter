@@ -716,7 +716,9 @@ async function verifyTracedFilesArePacked(
 						?.toString("utf8"),
 		);
 	};
-	// Another package's are as it is installed.
+	// Another package's are as it is installed: the planner pins an installed
+	// registry copy only as the registry's own contents, and delivers a local
+	// or patched package from this folder.
 	const deliveredManifest =
 		(owner: Owner) => (folder: string) => {
 			const inner = posix.relative(owner.location, folder);

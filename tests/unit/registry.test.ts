@@ -2039,6 +2039,9 @@ describe("install registry metadata", () => {
 			// earlier version below it.
 			[cutoff, "beta", "1.0.0"],
 			["null", "beta", "1.1.0"],
+			// npm 10.9.0 (probe) prints this for before=garbage, which names no
+			// date to apply.
+			["Invalid Date", "^1.0.0", "1.1.0"],
 		])(
 			"with before=%s selects child@%s as %s",
 			async (before, range, version) => {

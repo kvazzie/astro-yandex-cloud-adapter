@@ -492,7 +492,12 @@ async function configuredBefore(
 		// npm config prints a configured date as Date#toString does, and an
 		// unset one as null; any other output names no date npm would apply.
 		const printed = await read(appRoot);
-		if (new Date(printed).toString() !== printed)
+		const date = new Date(printed);
+		// npm prints a setting it cannot parse as "Invalid Date".
+		if (
+			Number.isNaN(date.getTime()) ||
+			date.toString() !== printed
+		)
 			return undefined;
 		// That form drops the milliseconds, which npm's JSON listing keeps.
 		const listed = await runNpm(
@@ -507,9 +512,7 @@ async function configuredBefore(
 					),
 			)
 			.catch(() => undefined);
-		return listed?.toString() === printed
-			? listed
-			: new Date(printed);
+		return listed?.toString() === printed ? listed : date;
 	} catch {
 		try {
 			value =
