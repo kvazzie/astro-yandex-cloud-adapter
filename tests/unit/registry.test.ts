@@ -1024,6 +1024,59 @@ describe("install registry metadata", () => {
 		).resolves.toMatchObject({ version: "1.1.0" });
 	});
 
+	it.each([
+		// The exact row lists its tags without beta: it was deleted.
+		{ tags: { latest: "1.0.0" }, reads: 2 },
+		// A row without any tags says nothing about beta.
+		{ tags: undefined, reads: 1 },
+		{ tags: { latest: "1.0.0", beta: "1.0.0" }, reads: 1 },
+	])(
+		"compares an explicit tag with the exact row's tags: $tags",
+		async ({ tags, reads }) => {
+			let exact = 0;
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args[0] === "config")
+						return Promise.resolve({
+							stdout: "latest\n",
+							stderr: "",
+						});
+					const pinned = args.includes("child@1.0.0");
+					const version =
+						pinned || exact === 0 || reads === 1
+							? "1.0.0"
+							: "1.1.0";
+					if (pinned) exact++;
+					if (args.includes("child@1.1.0")) exact++;
+					return Promise.resolve({
+						stdout: JSON.stringify({
+							version: args.includes("child@1.1.0")
+								? "1.1.0"
+								: version,
+							...(pinned
+								? { "dist-tags": tags }
+								: {
+										"dist-tags": {
+											latest: "1.0.0",
+											beta: version,
+										},
+									}),
+							dist: {
+								tarball: `https://registry.example.test/child-${version}.tgz`,
+							},
+						}),
+					});
+				},
+			);
+			await expect(
+				npmRegistry.resolve("child", "beta"),
+			).resolves.toMatchObject({
+				version: reads === 1 ? "1.0.0" : "1.1.0",
+			});
+			expect(exact).toBe(reads);
+		},
+	);
+
 	it("takes the configured tag from the stable rows when both tag reads fail", async () => {
 		const tags = { latest: "1.0.0" };
 		command.mockImplementation(

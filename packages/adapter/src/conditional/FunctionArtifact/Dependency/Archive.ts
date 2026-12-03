@@ -23,6 +23,9 @@ import {
 	type RegistryVersionMetadata,
 } from "./Registry.ts";
 
+/** node-tar 6.2.1's maxMetaEntrySize. */
+const MAX_METADATA_SIZE = 1024 * 1024;
+
 /**
  * Reads npm's tar entries in memory without extracting paths: the regular
  * files, in archive order, under their full names. npm accepts gzip-compressed
@@ -95,11 +98,19 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 						? Number.parseInt(sizeField, 8)
 						: NaN));
 		const start = offset + 512;
-		if (!Number.isSafeInteger(size) || start + size > tar.length)
+		// npm rejects an archive cut short inside a body's final block padding.
+		const end = start + Math.ceil(size / 512) * 512;
+		if (!Number.isSafeInteger(size) || end > tar.length)
 			throw new Error("Invalid npm tarball entry size.");
 		const contents = tar.subarray(start, start + size);
-		offset = start + Math.ceil(size / 512) * 512;
+		offset = end;
 		const type = header[156];
+		// node-tar skips metadata over 1 MiB; the next entry keeps its own fields.
+		if (
+			size > MAX_METADATA_SIZE &&
+			[120, 88, 103, 76, 78].includes(type!)
+		)
+			continue;
 		if (type === 120 || type === 88 || type === 103) {
 			const global = type === 103;
 			// POSIX extended metadata, for the next entry or, globally, all.
@@ -137,6 +148,8 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 			nextPath = readString(contents);
 			continue;
 		}
+		// A GNU long link target names no file, and keeps the records before it.
+		if (type === 75) continue;
 		nextSize = undefined;
 		// Only a POSIX ustar header has a filename prefix; an old GNU header
 		// keeps timestamps there.
@@ -491,12 +504,22 @@ interface PlannedPackage {
 
 /** Node's lookup of a bare package name from an emitted package location. */
 function emittedBinding(
-	locations: ReadonlySet<string>,
+	packages: readonly PlannedPackage[],
 	from: string,
 	name: string,
+	// The copies a require passed on its way to the one that held its file.
+	passed: readonly string[] = [],
 ): string | undefined {
+	const locations = new Set(
+		packages
+			.filter(
+				({ roots }) =>
+					!roots.some((root) => passed.includes(root)),
+			)
+			.map(({ location }) => location),
+	);
 	// Node probes every parent folder, skipping folders named node_modules,
-	// and takes the first slot that exists.
+	// and takes the first slot that exists and can load the request.
 	let scope = from === "." ? "" : from;
 	while (true) {
 		if (posix.basename(scope) !== "node_modules") {
@@ -551,9 +574,6 @@ async function verifyTracedFilesArePacked(
 			scope = posix.dirname(scope);
 		}
 	};
-	const locations = new Set(
-		packages.map(({ location }) => location),
-	);
 	const within = (root: string, file: string) => {
 		const path = relative(root, file);
 		return (
@@ -618,7 +638,7 @@ async function verifyTracedFilesArePacked(
 		from: string,
 		expected: string,
 	) => {
-		const reached =
+		const requested =
 			request.relative === undefined
 				? posix.join(
 						from,
@@ -641,7 +661,14 @@ async function verifyTracedFilesArePacked(
 				/^(?:\.[^/]+|\/index\.[^/]+)$/.test(
 					expected.slice(candidate.length),
 				));
-		if (names(reached)) return true;
+		// A trailing slash names the folder alone, never a sibling file.
+		const reached = requested.replace(/\/$/, "");
+		if (
+			reached === requested
+				? names(reached)
+				: expected.startsWith(`${reached}/`) && names(reached)
+		)
+			return true;
 		// require loads a folder through its own package.json main first, as
 		// this package's archive packs it.
 		const folder = posix.relative(from, reached);
@@ -778,7 +805,7 @@ async function verifyTracedFilesArePacked(
 						owners.some(
 							(owner) =>
 								emittedBinding(
-									locations,
+									packages,
 									lookup === "" ||
 										lookup === ".." ||
 										lookup.startsWith("../") ||
@@ -786,6 +813,7 @@ async function verifyTracedFilesArePacked(
 										? from
 										: posix.join(from, lookup),
 									request.name,
+									request.passed,
 								) === owner.location,
 						);
 					if (!emittedAt.every(found))
