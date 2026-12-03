@@ -147,8 +147,9 @@ function packedEntries(bytes: Buffer): [string, Buffer][] {
 			continue;
 		}
 		if (type === 76 || type === 78) {
-			// GNU long name, in its current (L) or old (N) form
-			nextPath = readString(contents);
+			// GNU long name, in its current (L) or old (N) form; node-tar never
+			// processes an empty one.
+			if (size > 0) nextPath = readString(contents);
 			continue;
 		}
 		// A GNU long link target names no file, and keeps the records before it.
@@ -649,8 +650,8 @@ async function verifyTracedFilesArePacked(
 		request: { path: string; relative?: string },
 		from: string,
 		expected: string,
-		// The package.json of a folder the artifact holds, if the package that
-		// delivers the expected file holds it.
+		// The package.json of a folder the artifact holds, if this package or
+		// the one that delivers the expected file holds it.
 		manifestIn: (folder: string) => Promise<string | undefined>,
 	): Promise<boolean> => {
 		const requested =
@@ -685,7 +686,7 @@ async function verifyTracedFilesArePacked(
 		)
 			return true;
 		// require loads a folder through its own package.json main first.
-		if (!expected.startsWith(`${reached}/`)) return false;
+		// It can name a file outside that folder.
 		const manifest = await manifestIn(reached);
 		if (manifest === undefined) return false;
 		try {
@@ -900,7 +901,9 @@ async function verifyTracedFilesArePacked(
 									request,
 									from,
 									posix.join(owner.location, owner.inner),
-									deliveredManifest(owner),
+									async (folder) =>
+										(await packedManifest(from)(folder)) ??
+										deliveredManifest(owner)(folder),
 								),
 							),
 						)

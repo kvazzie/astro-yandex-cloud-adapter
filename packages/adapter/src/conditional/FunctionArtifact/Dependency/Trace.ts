@@ -870,7 +870,7 @@ export async function traceRuntimeDependencies(
     if (
       record &&
       name &&
-      !(name === (await selfNameOf(parent)) && [resolved].flat().every(inServer))
+      !(name === (await selfNameOf(base)) && [resolved].flat().every(inServer))
     )
       imports.push({
         name,
