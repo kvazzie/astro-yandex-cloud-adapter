@@ -11,12 +11,7 @@ import {
 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { existsSync, realpathSync } from "node:fs";
-import {
-	constants,
-	open,
-	readFile,
-	realpath,
-} from "node:fs/promises";
+import { constants, open, realpath } from "node:fs/promises";
 
 import type { PackageJson } from "pkg-types";
 import npa from "npm-package-arg";
@@ -28,6 +23,7 @@ import {
 	packLocalDirectory,
 } from "./Archive.ts";
 import {
+	readFileText,
 	readInstalledSource,
 	readInstalledProvenance,
 	readInstallationManagers,
@@ -1858,10 +1854,10 @@ export async function resolvePinnedRuntimeDependencies(
 										? { integrity: pinned.integrity }
 										: {}),
 								},
-								...(pinned && pnpmDirectories
+								...(pinned
 									? {
 											pnpm: {
-												directories: pnpmDirectories,
+												directories: pinned.directories,
 												key: pinned.key,
 											},
 										}
@@ -2438,7 +2434,7 @@ async function readJsonFile<T>(
 ): Promise<T | undefined> {
 	try {
 		return JSON.parse(
-			stripJsonBom(await readFile(filePath, "utf8")),
+			stripJsonBom(await readFileText(filePath)),
 		) as T;
 	} catch (error) {
 		if (
@@ -2826,7 +2822,11 @@ async function matchesLockedInstallation(
 	}
 	return (
 		entry.version === installed.version &&
-		(!entry.name || entry.name === installed.manifest.name)
+		// npm omits a row's name where the slot already spells it.
+		(installed.manifest.name === undefined
+			? entry.name === undefined
+			: (entry.name ?? slotNameOf(installed.location)) ===
+				installed.manifest.name)
 	);
 }
 
@@ -3129,7 +3129,7 @@ async function readLocalLock(
 			const path = join(directory, filename);
 			let text: string;
 			try {
-				text = await readFile(path, "utf8");
+				text = await readFileText(path);
 			} catch (error) {
 				if (
 					["ENOENT", "ENOTDIR"].includes(

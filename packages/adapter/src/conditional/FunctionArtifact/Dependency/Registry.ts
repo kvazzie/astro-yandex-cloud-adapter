@@ -21,6 +21,8 @@ import { FUNCTION_NODE_RANGE } from "./Metadata.ts";
 const FUNCTION_NODE_VERSION = semver.minVersion(
 	FUNCTION_NODE_RANGE,
 )!.version;
+// The npm release bundled with that Node version.
+const FUNCTION_NPM_VERSION = "10.9.0";
 
 /** npm reads the `npm:` alias prefix case-insensitively. */
 export function isRegistryAlias(requirement: string): boolean {
@@ -283,6 +285,7 @@ function npmSelection(
 			{
 				defaultTag: CONFIGURED_TAG,
 				nodeVersion: FUNCTION_NODE_VERSION,
+				npmVersion: FUNCTION_NPM_VERSION,
 				...(before ? { before } : {}),
 			},
 		)?.version;
@@ -396,13 +399,14 @@ async function fetchRegistryMetadata(
 			const ranked = selected?.row;
 			// The full row repeats the tags: an explicitly requested tag must
 			// still name the target the selection observed, which under a
-			// before cutoff can be newer than the version picked.
+			// before cutoff can be newer than the version picked. A row that
+			// lists tags without the requested one shows it was deleted.
 			const observed = selected?.tagTarget ?? version;
 			const moved =
 				metadata !== undefined &&
 				isRegistryTag(requirement) &&
-				(metadata["dist-tags"]?.[requirement] ?? observed) !==
-					observed;
+				metadata["dist-tags"] !== undefined &&
+				metadata["dist-tags"][requirement] !== observed;
 			// The pick's own row dates it: a version published after the
 			// cutoff's time read, which listed no time for it, reads again.
 			const publishedAt = metadata?.time?.[version];
@@ -825,15 +829,25 @@ function usable(row: PublishedVersion): boolean {
 	return !row.deprecated && enginesAllow(row);
 }
 
-/** Whether the function runtime satisfies a version's engines.node. */
+/**
+ * Whether the function runtime's Node and bundled npm satisfy a version's
+ * engines. npm ranks versions by both, and removes an optional package that
+ * rejects either, even without engine-strict.
+ */
 export function enginesAllow(row: {
 	engines?: Record<string, string>;
 }): boolean {
-	return (
-		row.engines?.node === undefined ||
-		semver.satisfies(FUNCTION_NODE_VERSION, row.engines.node, {
+	const allows = (
+		version: string | semver.SemVer,
+		range?: string,
+	) =>
+		range === undefined ||
+		semver.satisfies(version, range, {
 			includePrerelease: true,
-		})
+		});
+	return (
+		allows(FUNCTION_NODE_VERSION, row.engines?.node) &&
+		allows(FUNCTION_NPM_VERSION, row.engines?.npm)
 	);
 }
 

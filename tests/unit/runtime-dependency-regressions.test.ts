@@ -8425,6 +8425,13 @@ describe("runtime dependency regressions", () => {
 			hostEngines: { node: ">=99" },
 			accepted: false,
 		},
+		{
+			peer: "required",
+			host: "1.0.0",
+			hostOs: undefined,
+			hostEngines: { npm: ">=999" },
+			accepted: false,
+		},
 	])(
 		"checks a bundled child's $peer peer against an optional provider (host@$host, os $hostOs)",
 		async ({ peer, host, hostOs, accepted, ...row }) => {
@@ -8495,7 +8502,11 @@ describe("runtime dependency regressions", () => {
 											resolved: `https://registry.example.test/${name}-${range}.tgz`,
 											...(hostOs ? { os: hostOs } : {}),
 											...("hostEngines" in row
-												? { engines: row.hostEngines }
+												? {
+														engines: {
+															...row.hostEngines,
+														} as Record<string, string>,
+													}
 												: {}),
 										},
 							),
@@ -14007,6 +14018,9 @@ describe("runtime dependency regressions", () => {
 		{ request: "./helper", accepted: true },
 		// require loads a folder through its own package.json main.
 		{ request: "./helpers", accepted: true },
+		// A trailing slash names the folder, not the helpers.js beside it.
+		{ request: "./helpers/", accepted: true },
+		{ request: "./indexed/", accepted: true },
 		// Node resolves this from the linked source folder's real path; the
 		// installed package is named widget, so it then looks for widget-src.
 		{ request: "../widget-src/helper.cjs", accepted: false },
@@ -14047,6 +14061,17 @@ describe("runtime dependency regressions", () => {
 					join(source, "helpers/entry.cjs"),
 					"module.exports = 1;",
 				);
+				if (request.endsWith("/")) {
+					await writeFile(
+						join(source, "helpers.js"),
+						"module.exports = 1;",
+					);
+					await mkdir(join(source, "indexed"));
+					await writeFile(
+						join(source, "indexed/index.js"),
+						"module.exports = 1;",
+					);
+				}
 				await mkdir(join(root, "node_modules"));
 				await symlink(
 					source,
@@ -16446,17 +16471,100 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
-	it("reads an archive entry whose final block padding is cut short, as npm extracts it", () => {
-		// node-tar 6.2.1 warns TAR_BAD_ARCHIVE but still emits the entry, and
-		// pacote only logs tar warnings.
+	it("reads an archive only up to a complete final block, as npm extracts it", () => {
 		const manifest = '{"name":"leaf","version":"1.0.0"}';
 		const archive = tarball(
 			[["package/package.json", manifest]],
 			false,
-		).subarray(0, 512 + manifest.length);
-		expect(readPackedManifest(archive)).toMatchObject({
-			name: "leaf",
-		});
+		);
+		// npm 10.9.0 (probe) needs no zero blocks after a complete entry, but
+		// rejects one without its padding as truncated (TAR_BAD_ARCHIVE).
+		expect(
+			readPackedManifest(archive.subarray(0, 1024)),
+		).toMatchObject({ name: "leaf" });
+		expect(
+			readPackedManifest(
+				archive.subarray(0, 512 + manifest.length),
+			),
+		).toBeUndefined();
+	});
+
+	// npm 10.9.0 (probe) applies a header of exactly 1 MiB and skips a larger
+	// one, so the next entry keeps its own name.
+	it.each([
+		{ type: "x", size: 1024 * 1024, name: "renamed" },
+		{ type: "x", size: 1024 * 1024 + 1, name: "leaf" },
+		{ type: "L", size: 1024 * 1024, name: "renamed" },
+		{ type: "L", size: 1024 * 1024 + 1, name: "leaf" },
+	])(
+		"reads a $size byte $type header as npm extracts it",
+		({ type, size, name }) => {
+			const path = "package/package.json";
+			const other = "package/other.json";
+			const record = `${" path=".length + path.length + 3} path=${path}\n`;
+			expect(Buffer.byteLength(record)).toBe(
+				Number.parseInt(record, 10),
+			);
+			const metadata = tarball(
+				[
+					[
+						"header",
+						(type === "x" ? record : path).padEnd(size, "\0"),
+					],
+				],
+				false,
+			).subarray(0, -1024);
+			metadata.write(type, 156);
+			metadata.fill(" ", 148, 156);
+			let sum = 0;
+			for (const byte of metadata.subarray(0, 512)) sum += byte;
+			metadata.write(
+				`${sum.toString(8).padStart(6, "0")}\0 `,
+				148,
+			);
+			expect(
+				readPackedManifest(
+					Buffer.concat([
+						tarball(
+							[[path, '{"name":"leaf","version":"1.0.0"}']],
+							false,
+						).subarray(0, -1024),
+						metadata,
+						tarball(
+							[[other, '{"name":"renamed","version":"1.0.0"}']],
+							false,
+						),
+					]),
+				),
+			).toMatchObject({ name });
+		},
+	);
+
+	it("keeps a GNU long name across a long link target, as npm extracts it", () => {
+		const metadata = (type: string, contents: string) => {
+			const header = tarball(
+				[["././@LongLink", contents]],
+				false,
+			).subarray(0, -1024);
+			header.write(type, 156);
+			header.fill(" ", 148, 156);
+			let sum = 0;
+			for (const byte of header.subarray(0, 512)) sum += byte;
+			header.write(
+				`${sum.toString(8).padStart(6, "0")}\0 `,
+				148,
+			);
+			return header;
+		};
+		expect(
+			readPackedManifest(
+				Buffer.concat([
+					metadata("L", "package/package.json\0"),
+					metadata("K", "target\0"),
+					tarball([["package/short", '{"name":"leaf"}']], false),
+				]),
+			),
+		).toMatchObject({ name: "leaf" });
 	});
 
 	it("stops an ES module import at a nearer package folder whose manifest names no entry", async () => {
@@ -20409,4 +20517,484 @@ try {
 			await rm(root, { recursive: true, force: true });
 		}
 	});
+
+	it.each([
+		// Node 22.12 tries index.js, never a bare index.
+		{
+			request: "./feature",
+			folder: ["index", "index.js"],
+			loaded: "feature/index.js",
+		},
+		// The file comes before the folder, which a trailing slash names.
+		{
+			request: "./feature",
+			folder: ["index.js", "../feature.js"],
+			loaded: "feature.js",
+		},
+		{
+			request: "./feature/",
+			folder: ["index.js", "../feature.js"],
+			loaded: "feature/index.js",
+		},
+		{
+			request: "./feature/.",
+			folder: ["index.js", "../feature.js"],
+			loaded: "feature/index.js",
+		},
+		{
+			request: "./feature",
+			folder: ["index"],
+			loaded: undefined,
+		},
+		{
+			request: "./feature",
+			folder: ["index", "main.js"],
+			main: "./main",
+			loaded: "feature/main.js",
+		},
+	])(
+		"follows Node's require for $request with $folder",
+		async ({ request, folder, loaded, ...row }) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-relative-folder-")),
+			);
+			try {
+				const local = join(root, "node_modules/local");
+				await writeManifests(root, {
+					"node_modules/local": {
+						name: "local",
+						version: "1.0.0",
+						main: "index.cjs",
+					},
+				});
+				await mkdir(join(local, "feature"));
+				await writeFile(
+					join(local, "index.cjs"),
+					`require(${JSON.stringify(request)});`,
+				);
+				for (const file of folder)
+					await writeFile(join(local, "feature", file), "");
+				if ("main" in row)
+					await writeFile(
+						join(local, "feature/package.json"),
+						JSON.stringify({ main: row.main }),
+					);
+				const output = join(root, "server");
+				await mkdir(output);
+				const trace = await traceRuntimeDependencies(
+					[{ path: "index.cjs", contents: "require('local');" }],
+					pathToFileURL(`${output}/`),
+				);
+				expect(
+					[...trace.files]
+						.map((file) =>
+							relative(local, file).replaceAll("\\", "/"),
+						)
+						.filter((file) => file.startsWith("feature"))
+						.sort(),
+				).toEqual(
+					[
+						...(loaded ? [loaded] : []),
+						...("main" in row ? ["feature/package.json"] : []),
+					].sort(),
+				);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each([
+		// shared@2 has no feature.cjs, so Node's require goes on to shared@1.
+		{ nested: {}, accepted: true },
+		// The build's own lookup never passed this copy, but the artifact's would.
+		{ nested: undefined, accepted: false },
+	])(
+		"accepts a farther copy that require reaches past a nearer one (nearer installed: $accepted)",
+		async ({ nested, accepted }) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-passed-copy-")),
+			);
+			try {
+				const source = join(root, "packages/widget");
+				const nearer = join(source, "node_modules/shared");
+				const elsewhere = join(root, "elsewhere/shared");
+				await writeManifests(root, {
+					"packages/widget": {
+						name: "widget",
+						version: "1.0.0",
+						main: "index.cjs",
+						dependencies: { shared: "2.0.0" },
+					},
+					"node_modules/shared": {
+						name: "shared",
+						version: "1.0.0",
+					},
+					[nested
+						? "packages/widget/node_modules/shared"
+						: "elsewhere/shared"]: {
+						name: "shared",
+						version: "2.0.0",
+					},
+				});
+				await writeFile(
+					join(source, "index.cjs"),
+					"require('shared/feature.cjs');",
+				);
+				await writeFile(
+					join(root, "node_modules/shared/feature.cjs"),
+					"",
+				);
+				await symlink(
+					source,
+					join(root, "node_modules/widget"),
+					"dir",
+				);
+				const output = join(root, "server");
+				await mkdir(output);
+				const trace = await traceRuntimeDependencies(
+					[
+						{
+							path: "index.cjs",
+							contents: "require('widget');",
+						},
+					],
+					pathToFileURL(`${output}/`),
+				);
+				expect(trace.files).toContain(
+					join(root, "node_modules/shared/feature.cjs"),
+				);
+				const planning = planLocalArchives(
+					[
+						{
+							name: "shared",
+							version: "1.0.0",
+							location: "node_modules/shared",
+							installedDirectory: join(
+								root,
+								"node_modules/shared",
+							),
+						},
+						{
+							name: "shared",
+							version: "2.0.0",
+							location:
+								"node_modules/widget/node_modules/shared",
+							installedDirectory: nested ? nearer : elsewhere,
+						},
+						{
+							name: "widget",
+							version: "1.0.0",
+							location: "node_modules/widget",
+							localDirectory: source,
+						},
+					],
+					trace,
+				);
+				if (accepted)
+					await expect(planning).resolves.toBeDefined();
+				else
+					await expect(planning).rejects.toThrow(
+						/where that import cannot reach it/,
+					);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each([
+		{ nearer: true, binding: null },
+		{ nearer: false, binding: undefined },
+	])(
+		"compares an imports-map package target with a bare import's copy (nearer copy: $nearer)",
+		async ({ nearer, binding }) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-mapped-copy-")),
+			);
+			try {
+				await writeManifests(root, {
+					"": { name: "app", dependencies: { plugin: "1.0.0" } },
+					"node_modules/plugin": {
+						name: "plugin",
+						version: "1.0.0",
+					},
+					...(nearer
+						? {
+								"server/routes/node_modules/plugin": {
+									name: "plugin",
+									version: "2.0.0",
+								},
+							}
+						: {}),
+				});
+				for (const folder of [
+					"node_modules/plugin",
+					...(nearer
+						? ["server/routes/node_modules/plugin"]
+						: []),
+				])
+					await writeFile(join(root, folder, "index.js"), "");
+				await mkdir(join(root, "server"), { recursive: true });
+				const trace = await traceRuntimeDependencies(
+					[
+						{
+							path: "package.json",
+							contents: JSON.stringify({
+								type: "module",
+								imports: { "#plugin": "plugin" },
+							}),
+						},
+						{
+							path: "routes/page.mjs",
+							contents: "import 'plugin'; import '#plugin';",
+						},
+					],
+					pathToFileURL(`${join(root, "server")}/`),
+				);
+				expect(trace.packages).toEqual(new Set(["plugin"]));
+				expect(trace.bindings.get("plugin")).toBe(binding);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("takes a skipped variant's own pins from the installation that locked its owner", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-pnpm-shared-store-pins-"),
+			),
+		);
+		try {
+			const links = join(root, "store/v10/links/@");
+			await writeManifests(root, {
+				app: { name: "app", dependencies: { near: "1.0.0" } },
+			});
+			// Both installations link their packages from one global virtual
+			// store and skipped native, each with its own helper.
+			for (const [project, owner, helper] of [
+				["app", "near", "1.1.0"],
+				["", "far", "1.2.0"],
+			] as const) {
+				const installed = join(
+					links,
+					`${owner}/1.0.0/${owner}hash/node_modules/${owner}`,
+				);
+				await mkdir(installed, { recursive: true });
+				await writeFile(
+					join(installed, "package.json"),
+					JSON.stringify({
+						name: owner,
+						version: "1.0.0",
+						dependencies: { [`${owner}-child`]: "1.0.0" },
+					}),
+				);
+				// A package found inside the store belongs to either one.
+				const child = join(
+					links,
+					`${owner}-child/1.0.0/hash/node_modules/${owner}-child`,
+				);
+				await mkdir(child, { recursive: true });
+				await writeFile(
+					join(child, "package.json"),
+					JSON.stringify({
+						name: `${owner}-child`,
+						version: "1.0.0",
+						optionalDependencies: { native: "^1.0.0" },
+					}),
+				);
+				await symlink(
+					child,
+					join(dirname(installed), `${owner}-child`),
+					"dir",
+				);
+				const modules = join(root, project, "node_modules");
+				await mkdir(join(modules, ".pnpm"), { recursive: true });
+				await symlink(installed, join(modules, owner), "dir");
+				await writeFile(
+					join(modules, ".modules.yaml"),
+					JSON.stringify({
+						nodeLinker: "isolated",
+						virtualStoreDir: relative(
+							modules,
+							join(root, "store/v10/links"),
+						),
+						virtualStoreDirMaxLength: 120,
+					}),
+				);
+				await writeFile(
+					join(modules, ".pnpm/lock.yaml"),
+					JSON.stringify({
+						lockfileVersion: "9.0",
+						importers: {
+							".": {
+								dependencies: {
+									[owner]: {
+										specifier: "1.0.0",
+										version: "1.0.0",
+									},
+								},
+							},
+						},
+						packages: {
+							[`${owner}@1.0.0`]: { resolution: {} },
+							[`${owner}-child@1.0.0`]: { resolution: {} },
+							"native@1.0.0": { resolution: {} },
+							[`helper@${helper}`]: { resolution: {} },
+						},
+						snapshots: {
+							[`${owner}@1.0.0`]: {
+								dependencies: { [`${owner}-child`]: "1.0.0" },
+							},
+							[`${owner}-child@1.0.0`]: {
+								optionalDependencies: { native: "1.0.0" },
+							},
+							"native@1.0.0": { dependencies: { helper } },
+							[`helper@${helper}`]: {},
+						},
+					}),
+				);
+			}
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/app/`),
+				new Set(["near", "far"]),
+				{
+					resolve: (name, version) =>
+						Promise.resolve({
+							name,
+							version,
+							...(name === "native"
+								? { dependencies: { helper: "^1.0.0" } }
+								: {}),
+						}),
+				},
+			);
+			expect(
+				graph
+					.filter(({ name }) => name === "helper")
+					.map(({ version }) => version)
+					.sort(),
+			).toEqual(["1.1.0", "1.2.0"]);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("ignores an old npm lock row for another package in an alias's slot", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-lock-slot-name-")),
+		);
+		try {
+			await writeManifests(root, {
+				"": {
+					name: "app",
+					dependencies: { leaf: "npm:other@1.0.0" },
+				},
+				"node_modules/leaf": { name: "other", version: "1.0.0" },
+			});
+			// npm omits a row's name where it is the slot's own: this one is
+			// for leaf, whose archive is gone.
+			await writeFile(
+				join(root, "package-lock.json"),
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: {
+						"": { name: "app" },
+						"node_modules/leaf": {
+							version: "1.0.0",
+							resolved: "file:old.tgz",
+						},
+					},
+				}),
+			);
+			const [leaf] = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/`),
+				new Set(["leaf"]),
+				registryStub(),
+			);
+			expect(leaf).toMatchObject({
+				location: "node_modules/leaf",
+				version: "1.0.0",
+			});
+			expect(leaf).not.toHaveProperty("localDirectory");
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it.skipIf(windows).each([
+		{ path: "package-lock.json", used: "leaf", fails: false },
+		// The manifest of a development package the artifact does not use.
+		{
+			path: "node_modules/tool/package.json",
+			used: "leaf",
+			fails: false,
+		},
+		{
+			path: "node_modules/tool/package.json",
+			used: "tool",
+			fails: true,
+		},
+	])(
+		"does not wait on a pipe at $path when planning $used",
+		async ({ path, used, fails }) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-planner-pipe-")),
+			);
+			try {
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						dependencies: { leaf: "1.0.0" },
+						devDependencies: { tool: "1.0.0" },
+					},
+					"node_modules/leaf": {
+						name: "leaf",
+						version: "1.0.0",
+					},
+				});
+				await mkdir(join(root, "node_modules/tool"));
+				await mkdir(join(root, "node_modules/.pnpm"));
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						nodeLinker: "hoisted",
+						hoistedLocations: {
+							"leaf@1.0.0": ["node_modules/leaf"],
+						},
+					}),
+				);
+				await writeFile(
+					join(root, "node_modules/.pnpm/lock.yaml"),
+					JSON.stringify({
+						lockfileVersion: "9.0",
+						packages: { "leaf@1.0.0": { resolution: {} } },
+						snapshots: { "leaf@1.0.0": {} },
+					}),
+				);
+				const pipe = join(root, path);
+				// A pipe with no writer.
+				await promisify(execFile)("mkfifo", [pipe]);
+				const planning = withoutWaitingOn(pipe, () =>
+					resolvePinnedRuntimeDependencies(
+						pathToFileURL(`${root}/`),
+						new Set([used]),
+						registryStub(),
+					),
+				);
+				if (fails)
+					await expect(planning).rejects.toThrow(
+						/Cannot read dependency metadata/,
+					);
+				else
+					await expect(planning).resolves.toMatchObject([
+						{ name: "leaf", version: "1.0.0" },
+					]);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+		10_000,
+	);
 });
