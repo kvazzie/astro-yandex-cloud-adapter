@@ -97,13 +97,30 @@ export async function resolvePinnedRuntimeDependencies(
 	directDependencyNames: Set<string>,
 	registry: Registry,
 	includeLocal = false,
-	bindings: ReadonlyMap<string, string> = new Map(),
+	bindings: ReadonlyMap<string, string | null> = new Map(),
 ): Promise<ResolvedRuntimeDependency[]> {
 	if (directDependencyNames.size === 0) return [];
 	const appDirectory = await realpath(fileURLToPath(root));
 	const appRoot = pathToFileURL(appDirectory + sep);
 	const appManifestPath = join(appDirectory, "package.json");
-	const lock = await readLocalLock(appDirectory);
+	const managedAt =
+		await readInstallationManagers(appManifestPath);
+	const lock = await readLocalLock(appDirectory).catch(
+		(cause: unknown) => {
+			// pnpm never reads an npm lockfile left beside its installation.
+			const managers = (
+				createRequire(appManifestPath).resolve.paths(
+					"package",
+				) ?? []
+			).map(
+				(modules) =>
+					managedAt(join(modules, "package"))?.manager,
+			);
+			if (managers.includes("pnpm") && !managers.includes("npm"))
+				return undefined;
+			throw cause;
+		},
+	);
 	const application = await resolvePnpmCatalogs(
 		await readJsonFile<PackageJson>(appManifestPath),
 		appManifestPath,
@@ -118,8 +135,6 @@ export async function resolvePinnedRuntimeDependencies(
 	);
 	const overrideDirectory =
 		overrideOwner?.directory ?? appDirectory;
-	const managedAt =
-		await readInstallationManagers(appManifestPath);
 	const installations = new Map<
 		string,
 		ReturnType<typeof managedAt>
@@ -1029,6 +1044,7 @@ export async function resolvePinnedRuntimeDependencies(
 		locked: LockedSelection,
 		childBase: string,
 		name: string,
+		optional: boolean,
 	): Promise<DependencySource> => {
 		const { location, metadata } = locked;
 		if (hasLocalLockOrigin(metadata)) {
@@ -1048,7 +1064,12 @@ export async function resolvePinnedRuntimeDependencies(
 			undefined,
 			provenance,
 			appRoot,
-		);
+		).catch((cause: unknown) => {
+			// The lockfile still pins an optional package whose installed copy
+			// cannot be read.
+			if (optional) return undefined;
+			throw cause;
+		});
 		if (
 			installed?.version &&
 			!installed.local &&
@@ -1089,6 +1110,8 @@ export async function resolvePinnedRuntimeDependencies(
 		name: string;
 		source: DependencySource;
 		optional: boolean;
+		/** The range a published shrinkwrap's owner keeps for its child. */
+		declared?: string;
 	};
 	// Peer checks must not depend on whether their child nodes have been queued yet.
 	const resolvedSources = new Map<
@@ -1682,7 +1705,12 @@ export async function resolvePinnedRuntimeDependencies(
 						locked = undefined;
 					let child: DependencySource | undefined =
 						locked && !requirement.local
-							? await selectLockedChild(locked, childBase, name)
+							? await selectLockedChild(
+									locked,
+									childBase,
+									name,
+									optional,
+								)
 							: installed?.version &&
 								  (!installed.local || includeLocal || inBundle)
 								? { ...installed, version: installed.version }
@@ -1758,6 +1786,7 @@ export async function resolvePinnedRuntimeDependencies(
 								locked,
 								childBase,
 								name,
+								optional,
 							);
 						// npm ci rejects a lock whose package lacks a regular dependency; only
 						// optional and peer edges may be absent from a valid lock.
@@ -1845,6 +1874,11 @@ export async function resolvePinnedRuntimeDependencies(
 						source: { ...child, overrides: override.context },
 						optional,
 						peer,
+						...(shrinkwrapped &&
+						!child.local &&
+						semver.validRange(range, { loose: true }) !== null
+							? { declared: range }
+							: {}),
 					});
 				}
 				if (
@@ -2201,6 +2235,10 @@ export async function resolvePinnedRuntimeDependencies(
 		// require can pass a nearer folder without an entry and load a farther
 		// package, which the trace then names.
 		const binding = bindings.get(name);
+		if (binding === null)
+			throw new Error(
+				`The "install" dependency strategy cannot pin the runtime package "${name}": the server loads two installed copies of it, and the Function Artifact holds one. Reinstall the application so that one copy provides every load.`,
+			);
 		const source = await findInstalledPackage(
 			binding === undefined
 				? appManifestPath
@@ -2269,6 +2307,7 @@ export async function resolvePinnedRuntimeDependencies(
 			source: child,
 			optional,
 			peer,
+			declared,
 		} of children) {
 			const childLocation = await place(
 				name,
@@ -2280,7 +2319,7 @@ export async function resolvePinnedRuntimeDependencies(
 			node.edges.push({ location: childLocation, optional });
 			if (!peer || source.directory)
 				(optional ? optionalDependencies : dependencies)[name] =
-					exactDependencyVersion(child);
+					declared ?? exactDependencyVersion(child);
 			if (peer)
 				peerDependencies[name] = exactDependencyVersion(child);
 		}
@@ -2687,12 +2726,11 @@ function canonicalPath(path: string): string {
 	}
 }
 
-/** pnpm's peer context of a skipped package, whose children depend on it. */
+/** The installation and lockfile key that pin a skipped package's children. */
 function pnpmContext(source: DependencySource): string {
-	const key = source.pnpm?.key;
-	return key === undefined
-		? ""
-		: key.slice(withoutPeers(key).length);
+	return source.pnpm
+		? JSON.stringify([source.pnpm.key, source.pnpm.directories])
+		: "";
 }
 
 /** Non-registry lock origins, including Git locators, need installed local contents. */
