@@ -1673,8 +1673,10 @@ export async function resolvePinnedRuntimeDependencies(
 										specBases,
 										// A copy that a farther folder holds can be another
 										// package's; only evidence makes it this owner's.
-										// workspace: names a project, not a source to compare.
-										!/^workspace:/.test(edgeSpec) &&
+										// The application's override asks for every copy in its
+										// reach, and workspace: names a project to link.
+										!useOverrideBase &&
+											!/^workspace:/.test(edgeSpec) &&
 											![source.location, source.directory].some(
 												(owner) =>
 													owner !== undefined &&
