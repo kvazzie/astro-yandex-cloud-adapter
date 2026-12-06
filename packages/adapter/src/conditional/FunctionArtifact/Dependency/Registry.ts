@@ -579,9 +579,11 @@ async function configuredBefore(
 			Object.fromEntries([
 				...environment,
 				...["userconfig", "globalconfig"].flatMap((key) => {
+					// npm expands the project's references itself, but cannot see
+					// the workspace variables left out here.
 					const path = inEnvironment(key)
 						? undefined
-						: npmrcValue(project, key);
+						: npmrcValue(project, key, workspace);
 					return path ? [[`npm_config_${key}`, path]] : [];
 				}),
 			]) as NodeJS.ProcessEnv,
@@ -672,6 +674,8 @@ async function projectNpmrc(
 function npmrcValue(
 	text: string | undefined,
 	key: string,
+	// The references to expand; npm expands every one in its own read.
+	only?: (name: string) => boolean,
 ): string | undefined {
 	if (text === undefined) return undefined;
 	const unquote = (raw: string): string => {
@@ -703,7 +707,7 @@ function npmrcValue(
 	}
 	return found === undefined
 		? undefined
-		: expandReferences(found, process.env);
+		: expandReferences(found, process.env, only);
 }
 
 /**
