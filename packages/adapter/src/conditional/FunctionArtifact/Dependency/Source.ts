@@ -1674,7 +1674,15 @@ async function findInstalledManifest(
 				directory: await realpath(location),
 			};
 		// Node loads a nearer folder's index without a manifest before any ancestor.
-		if (await hasDirectoryIndex(location)) {
+		let indexed: boolean;
+		try {
+			indexed = await hasDirectoryIndex(location);
+		} catch (cause) {
+			// As above, an unused package's unreadable index stops the lookup.
+			if (!requireManifest) return undefined;
+			throw cause;
+		}
+		if (indexed) {
 			if (!requireManifest) return undefined;
 			throw new Error(
 				`The installed runtime package "${name}" at ${location} has no package.json, so its exact version cannot be pinned. Reinstall the package.`,
