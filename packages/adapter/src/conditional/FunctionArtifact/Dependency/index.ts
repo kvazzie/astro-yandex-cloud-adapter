@@ -2618,7 +2618,13 @@ function lockedRange(
 	);
 	if (semver.valid(locked)) return locked;
 	const at = locked.lastIndexOf("@");
-	return at > 0 && semver.valid(locked.slice(at + 1))
+	// An alias names a registry package; link: and file: references can end
+	// in a version too.
+	return at > 0 &&
+		/^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/.test(
+			locked.slice(0, at),
+		) &&
+		semver.valid(locked.slice(at + 1))
 		? `npm:${locked}`
 		: undefined;
 }

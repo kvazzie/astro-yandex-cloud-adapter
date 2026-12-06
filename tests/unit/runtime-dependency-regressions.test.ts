@@ -24760,4 +24760,75 @@ try {
 			await rm(root, { recursive: true, force: true });
 		}
 	});
+
+	it.each([
+		{ reference: "link:../helper@1.2.0", planned: false },
+		{ reference: "@scope/real-helper@1.2.0", planned: true },
+	])(
+		"reads an extension edge locked as $reference as an alias only for a package name",
+		async ({ reference, planned }) => {
+			const root = await realpath(
+				await mkdtemp(join(tmpdir(), "yandex-pnpm-alias-name-")),
+			);
+			try {
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						dependencies: { carrier: "1.0.0" },
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+					},
+				});
+				await mkdir(join(root, "node_modules/.pnpm"));
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						nodeLinker: "hoisted",
+						hoistedLocations: {
+							"carrier@1.0.0": ["node_modules/carrier"],
+						},
+					}),
+				);
+				await writeFile(
+					join(root, "node_modules/.pnpm/lock.yaml"),
+					JSON.stringify({
+						lockfileVersion: "9.0",
+						packages: {
+							"carrier@1.0.0": { resolution: {} },
+							[reference]: { resolution: {}, os: ["darwin"] },
+						},
+						snapshots: {
+							"carrier@1.0.0": {
+								optionalDependencies: { helper: reference },
+							},
+							[reference]: { optional: true },
+						},
+					}),
+				);
+				const graph = await resolvePinnedRuntimeDependencies(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					{
+						resolve: (name, version) =>
+							Promise.resolve({ name, version }),
+					},
+				);
+				const carrier = graph.find(
+					({ name }) => name === "carrier",
+				);
+				if (planned)
+					expect(carrier?.optionalDependencies).toEqual({
+						helper: "npm:@scope/real-helper@1.2.0",
+					});
+				else
+					expect(carrier).not.toHaveProperty(
+						"optionalDependencies",
+					);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 });
