@@ -26,6 +26,7 @@ import { parse as parseYaml } from "yaml";
 import {
 	type ApplicationOverrides,
 	applicationDependencyRequirement,
+	declared,
 } from "./.overrides.ts";
 import {
 	isRegistryAlias,
@@ -1096,9 +1097,10 @@ async function readPnpmLocalBindingsOnce(
 	};
 	/**
 	 * The Git source pnpm recorded for an installed folder, as a resolved
-	 * specifier: a commit of a Git repository, or a GitHub codeload tarball,
-	 * as pnpm 10.34.9 records a hosted dependency. pnpm treats a codeload URL
-	 * as Git whether or not an older lockfile flags it gitHosted.
+	 * specifier: a commit of a Git repository, or a hosted repository's
+	 * commit tarball, as pnpm 10.34.9 records a hosted dependency. pnpm treats
+	 * a GitHub codeload URL as Git whether or not an older lockfile flags it
+	 * gitHosted; Bitbucket and GitLab tarballs count only with the flag.
 	 */
 	const gitOrigin = (
 		directory: string,
@@ -1140,18 +1142,35 @@ async function readPnpmLocalBindingsOnce(
 			return resolution.repo.startsWith("git://")
 				? `${resolution.repo}#${resolution.commit}${subdirectory}`
 				: `git+${resolution.repo.replace(/^git\+/, "")}#${resolution.commit}${subdirectory}`;
+		if (typeof resolution?.tarball !== "string")
+			return undefined;
 		const hosted =
-			typeof resolution?.tarball === "string"
-				? /^https:\/\/codeload\.github\.com\/([^/]+)\/([^/]+)\/tar\.gz\/([0-9a-f]{40})$/i.exec(
-						resolution.tarball,
-					)
-				: null;
+			/^https:\/\/codeload\.github\.com\/([^/]+)\/([^/]+)\/tar\.gz\/([0-9a-f]{40})$/i.exec(
+				resolution.tarball,
+			);
 		// GitHub serves a Gist's tarball under codeload.github.com/gist.
-		return hosted
-			? hosted[1]!.toLowerCase() === "gist"
+		if (hosted)
+			return hosted[1]!.toLowerCase() === "gist"
 				? `gist:${hosted[2]}#${hosted[3]}${subdirectory}`
-				: `github:${hosted[1]}/${hosted[2]}#${hosted[3]}${subdirectory}`
-			: undefined;
+				: `github:${hosted[1]}/${hosted[2]}#${hosted[3]}${subdirectory}`;
+		// pnpm 10.34.9 records a public Bitbucket or GitLab repository by the
+		// tarball its hosted-git-info builds for the commit, marked gitHosted.
+		if (resolution.gitHosted !== true) return undefined;
+		for (const [host, pattern] of [
+			[
+				"bitbucket",
+				/^https:\/\/bitbucket\.org\/([^/]+)\/([^/]+)\/get\/([0-9a-f]{40})\.tar\.gz$/i,
+			],
+			[
+				"gitlab",
+				/^https:\/\/gitlab\.com\/api\/v4\/projects\/([^/%]+)%2F([^/?]+)\/repository\/archive\.tar\.gz\?sha=([0-9a-f]{40})$/i,
+			],
+		] as const) {
+			const match = pattern.exec(resolution.tarball);
+			if (match)
+				return `${host}:${match[1]}/${match[2]}#${match[3]}${subdirectory}`;
+		}
+		return undefined;
 	};
 	/**
 	 * The remote tarball URL pnpm recorded for an installed folder, while the
@@ -1973,10 +1992,10 @@ export async function inspectInstalledSource(
 		ownerPath ===
 			fileURLToPath(new URL("package.json", applicationRoot));
 	const requirement =
-		owner?.optionalDependencies?.[name] ??
-		owner?.dependencies?.[name] ??
-		owner?.devDependencies?.[name] ??
-		owner?.peerDependencies?.[name];
+		declared(owner?.optionalDependencies, name) ??
+		declared(owner?.dependencies, name) ??
+		declared(owner?.devDependencies, name) ??
+		declared(owner?.peerDependencies, name);
 	const installed = await findInstalledManifest(base, name);
 	if (!installed) return undefined;
 	const { location, manifest, directory } = installed;
