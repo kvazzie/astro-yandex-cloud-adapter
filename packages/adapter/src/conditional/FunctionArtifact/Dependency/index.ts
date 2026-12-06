@@ -1364,6 +1364,39 @@ export async function resolvePinnedRuntimeDependencies(
 						metadata.optionalDependencies,
 					);
 
+				// pnpm's packageExtensions can add peers, which only its lockfile
+				// records. A peer that the manifest's own peerDependenciesMeta alone
+				// names stays out, as npm reads no edge there.
+				if (pnpmDirectories) {
+					const locked = (
+						await pnpmLocalBindings(pnpmDirectories)
+					).lockedPeers(pnpmOwner);
+					const added = Object.entries(
+						locked.peerDependencies,
+					).filter(
+						([name]) =>
+							metadata.peerDependencies?.[name] === undefined &&
+							metadata.peerDependenciesMeta?.[name] ===
+								undefined,
+					);
+					if (added.length > 0) {
+						metadata.peerDependencies = {
+							...metadata.peerDependencies,
+							...Object.fromEntries(added),
+						};
+						metadata.peerDependenciesMeta = {
+							...metadata.peerDependenciesMeta,
+							...Object.fromEntries(
+								added.flatMap(([name]) =>
+									locked.peerDependenciesMeta[name]
+										? [[name, locked.peerDependenciesMeta[name]]]
+										: [],
+								),
+							),
+						};
+					}
+				}
+
 				const children: Child[] = [];
 				const externalPeers: ReturnType<
 					typeof externalBundledPeers
@@ -1903,17 +1936,22 @@ export async function resolvePinnedRuntimeDependencies(
 								!compatible({
 									version,
 									registryName:
-										childMetadata.name ?? requirement.name,
+										childMetadata.name ??
+										pinned?.name ??
+										requirement.name,
 								})
 							)
 								throw unresolved(name, packageName, range);
 							child = {
 								version,
-								...((childMetadata.name ?? requirement.name) !==
-								name
+								...((childMetadata.name ??
+									pinned?.name ??
+									requirement.name) !== name
 									? {
 											registryName:
-												childMetadata.name ?? requirement.name,
+												childMetadata.name ??
+												pinned?.name ??
+												requirement.name,
 										}
 									: {}),
 								// The registry must serve the bytes pnpm locked.

@@ -787,6 +787,11 @@ export async function readPnpmLocalBindings(modules: string) {
 					commit?: string;
 					path?: string;
 				};
+				peerDependencies?: Record<string, string>;
+				peerDependenciesMeta?: Record<
+					string,
+					{ optional?: boolean }
+				>;
 			}
 		>;
 		importers?: Record<string, Edges>;
@@ -1410,6 +1415,31 @@ export async function readPnpmLocalBindings(modules: string) {
 			),
 		]);
 	};
+	/** The peers pnpm resolved a package with, packageExtensions included. */
+	const lockedPeers = (
+		owner: PnpmOwner,
+	): {
+		peerDependencies: Record<string, string>;
+		peerDependenciesMeta: Record<string, { optional?: boolean }>;
+	} => {
+		const key =
+			owner.key ??
+			(owner.directory === undefined
+				? undefined
+				: locator(
+						owner.directory,
+						owner.location ?? owner.directory,
+					));
+		// The edges' own identity check covers the package's row too.
+		const row =
+			key === undefined || lockedEdges(owner) === undefined
+				? undefined
+				: lock?.packages?.[withoutPeers(key)];
+		return {
+			peerDependencies: row?.peerDependencies ?? {},
+			peerDependenciesMeta: row?.peerDependenciesMeta ?? {},
+		};
+	};
 	/**
 	 * The registry version pnpm locked for an owner's dependency. pnpm
 	 * 10.33.2 keeps it for an optional package it skipped on this platform.
@@ -1447,6 +1477,7 @@ export async function readPnpmLocalBindings(modules: string) {
 	return Object.assign(binding, {
 		lockedEdges,
 		lockedNames,
+		lockedPeers,
 		registryPin,
 		gitOrigin,
 		remoteOrigin,
@@ -1507,6 +1538,12 @@ export async function readPnpmInstallationBindings(
 					pin && { ...pin, directories: [directories[index]!] }
 				);
 			},
+			lockedPeers: (owner: PnpmOwner) =>
+				(
+					readers.find(
+						(reader) => reader.lockedEdges(owner) !== undefined,
+					) ?? first
+				).lockedPeers(owner),
 			lockedNames: (owner: PnpmOwner) =>
 				readers
 					.find(

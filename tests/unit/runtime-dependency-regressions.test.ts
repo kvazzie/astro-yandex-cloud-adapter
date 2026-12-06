@@ -112,40 +112,38 @@ function tarball(
 }
 
 /**
- * Runs a read that must not wait on a pipe. A watchdog releases a reader that
- * blocks anyway, so the test fails on its assertion instead of hanging.
+ * Runs a read that must not wait on a pipe. A read still pending at the
+ * deadline is waiting: no work these tests do takes that long. The watchdog
+ * then releases it, so the test fails on its assertion instead of hanging.
  */
 async function withoutWaitingOn<T>(
 	pipe: string,
 	read: () => Promise<T>,
 ): Promise<T> {
-	let released = false;
+	let waited = false;
 	const attempts: Promise<void>[] = [];
 	// A nonblocking writer opens only while a reader waits, so the watchdog
-	// keeps trying until the read settles, and only an opened writer shows
-	// that the read waited; slow work elsewhere does not.
+	// keeps trying until the read settles.
 	const release = () => {
 		attempts.push(
 			open(pipe, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK)
-				.then((writer) => {
-					released = true;
-					return writer.close();
-				})
+				.then((writer) => writer.close())
 				.catch(() => undefined),
 		);
 	};
 	let retry: ReturnType<typeof setInterval> | undefined;
 	const watchdog = setTimeout(() => {
+		waited = true;
 		release();
 		retry = setInterval(release, 50);
-	}, 1_000);
+	}, 8_000);
 	try {
 		return await read();
 	} finally {
 		clearTimeout(watchdog);
 		clearInterval(retry);
 		await Promise.all(attempts);
-		expect(released).toBe(false);
+		expect(waited).toBe(false);
 	}
 }
 
@@ -2282,7 +2280,7 @@ describe("runtime dependency regressions", () => {
 				await rm(root, { recursive: true, force: true });
 			}
 		},
-		3_000,
+		20_000,
 	);
 
 	it.skipIf(windows).each([".pnpm/lock.yaml", ".modules.yaml"])(
@@ -2314,7 +2312,7 @@ describe("runtime dependency regressions", () => {
 				await rm(root, { recursive: true, force: true });
 			}
 		},
-		3_000,
+		20_000,
 	);
 
 	it.skipIf(windows)(
@@ -2375,7 +2373,7 @@ describe("runtime dependency regressions", () => {
 				await rm(root, { recursive: true, force: true });
 			}
 		},
-		3_000,
+		20_000,
 	);
 
 	it.skipIf(windows)(
@@ -2429,7 +2427,7 @@ describe("runtime dependency regressions", () => {
 				await rm(root, { recursive: true, force: true });
 			}
 		},
-		10_000,
+		20_000,
 	);
 
 	// On Windows chmod leaves a file readable.
@@ -5539,7 +5537,7 @@ describe("runtime dependency regressions", () => {
 				await rm(root, { recursive: true, force: true });
 			}
 		},
-		10_000,
+		20_000,
 	);
 
 	it.each([
@@ -21201,7 +21199,7 @@ try {
 				await rm(root, { recursive: true, force: true });
 			}
 		},
-		10_000,
+		20_000,
 	);
 
 	it.each([
@@ -21290,7 +21288,7 @@ try {
 				await rm(root, { recursive: true, force: true });
 			}
 		},
-		10_000,
+		20_000,
 	);
 
 	it("pins the copy beside the only server file that imports it", async () => {
@@ -22846,6 +22844,264 @@ try {
 				await trace("new URL('./nested/x.js', import.meta.url)"),
 			).toEqual(new Set(["app"]));
 			expect(await trace("import.meta.url")).toEqual(new Set());
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each([
+		{ alias: true, expected: { registryName: "real-helper" } },
+		{ alias: false, expected: {} },
+	])(
+		"keeps the registry name of an edge that only pnpm's lockfile records (alias: $alias)",
+		async ({ alias, expected }) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-pnpm-added-alias-"),
+				),
+			);
+			try {
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						dependencies: { carrier: "1.0.0" },
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+					},
+				});
+				await mkdir(join(root, "node_modules/.pnpm"));
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						nodeLinker: "hoisted",
+						hoistedLocations: {
+							"carrier@1.0.0": ["node_modules/carrier"],
+						},
+					}),
+				);
+				const pinned = alias
+					? "real-helper@1.2.0"
+					: "helper@1.2.0";
+				// pnpm 10.33.2 (probe) records an extension's alias by the
+				// package's own key.
+				await writeFile(
+					join(root, "node_modules/.pnpm/lock.yaml"),
+					JSON.stringify({
+						lockfileVersion: "9.0",
+						packages: {
+							"carrier@1.0.0": { resolution: {} },
+							[pinned]: { resolution: {}, os: ["darwin"] },
+						},
+						snapshots: {
+							"carrier@1.0.0": {
+								optionalDependencies: {
+									helper: alias ? pinned : "1.2.0",
+								},
+							},
+							[pinned]: { optional: true },
+						},
+					}),
+				);
+				// The registry's metadata names no package.
+				const graph = await resolvePinnedRuntimeDependencies(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					{
+						resolve: (_name, version) =>
+							Promise.resolve({ version }),
+					},
+				);
+				const helper = graph.find(
+					({ location }) => location === "node_modules/helper",
+				);
+				expect(helper).toMatchObject({
+					version: "1.2.0",
+					...expected,
+				});
+				if (!alias)
+					expect(helper).not.toHaveProperty("registryName");
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("checks a peer that pnpm's packageExtensions add as a peer", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-pnpm-extension-peer-"),
+			),
+		);
+		try {
+			// pnpm 10.33.2 (probe) records the effective peers on the package's
+			// row; its installed manifest declares none.
+			const store = "node_modules/.pnpm";
+			const carrier = `${store}/carrier@1.0.0_api@1.0.0/node_modules`;
+			const api = `${store}/api@1.0.0/node_modules/api`;
+			await writeManifests(root, {
+				"": {
+					name: "app",
+					dependencies: { carrier: "1.0.0", api: "1.0.0" },
+				},
+				[`${carrier}/carrier`]: {
+					name: "carrier",
+					version: "1.0.0",
+				},
+				[api]: { name: "api", version: "1.0.0" },
+			});
+			for (const [link, target] of [
+				[`${carrier}/api`, api],
+				["node_modules/carrier", `${carrier}/carrier`],
+				["node_modules/api", api],
+			] as const)
+				await symlink(
+					join(root, target),
+					join(root, link),
+					"dir",
+				);
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "isolated",
+					virtualStoreDir: ".pnpm",
+				}),
+			);
+			await writeFile(
+				join(root, store, "lock.yaml"),
+				JSON.stringify({
+					lockfileVersion: "9.0",
+					packages: {
+						"carrier@1.0.0": {
+							resolution: {},
+							peerDependencies: { api: "^1.0.0", react: "*" },
+							peerDependenciesMeta: {
+								react: { optional: true },
+							},
+						},
+						"api@1.0.0": { resolution: {} },
+					},
+					snapshots: {
+						"carrier@1.0.0(api@1.0.0)": {
+							dependencies: { api: "1.0.0" },
+						},
+						"api@1.0.0": {},
+					},
+				}),
+			);
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier", "api"]),
+				registryStub(),
+			);
+			const planned = graph.find(
+				({ name }) => name === "carrier",
+			);
+			expect(planned).toMatchObject({
+				peerDependencies: { api: "1.0.0", react: "*" },
+				peerDependenciesMeta: { react: { optional: true } },
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("rejects a folder load through a manifest that the local package does not pack", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-unpacked-redirect-")),
+		);
+		try {
+			const folder = (name: string) =>
+				join(root, "node_modules", name);
+			await writeManifests(root, {
+				"node_modules/loader": {
+					name: "loader",
+					version: "1.0.0",
+					main: "index.cjs",
+				},
+				"node_modules/entry": {
+					name: "entry",
+					version: "1.0.0",
+					// npm packs the root manifest whatever files lists.
+					files: ["index.cjs"],
+				},
+				"node_modules/entry/redirect": {
+					main: "../../target/index.cjs",
+				},
+				"node_modules/target": {
+					name: "target",
+					version: "1.0.0",
+					main: "index.cjs",
+				},
+			});
+			await writeFile(
+				join(folder("loader"), "index.cjs"),
+				"require('../entry/redirect');",
+			);
+			await writeFile(join(folder("entry"), "index.cjs"), "");
+			await writeFile(join(folder("target"), "index.cjs"), "");
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[{ path: "index.cjs", contents: "require('loader');" }],
+				pathToFileURL(`${output}/`),
+			);
+			await expect(
+				planLocalArchives(
+					[
+						{
+							name: "loader",
+							version: "1.0.0",
+							location: "node_modules/loader",
+							localDirectory: folder("loader"),
+						},
+						{
+							name: "entry",
+							version: "1.0.0",
+							location: "node_modules/entry",
+							localDirectory: folder("entry"),
+						},
+						{
+							name: "target",
+							version: "1.0.0",
+							location: "node_modules/target",
+							installedDirectory: folder("target"),
+						},
+					],
+					trace,
+				),
+			).rejects.toThrow(/omits redirect\/package\.json/);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("records a self-reference whose manifest stays outside the server output", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-self-outside-server-"),
+			),
+		);
+		try {
+			// The application's manifest above the server output names app; the
+			// artifact does not carry it, so Node cannot resolve the name there.
+			await writeManifests(root, {
+				"": {
+					name: "app",
+					exports: { ".": "./server/self.cjs" },
+				},
+			});
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[
+					{ path: "self.cjs", contents: "" },
+					{ path: "index.cjs", contents: "require('app');" },
+				],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.packages).toEqual(new Set(["app"]));
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}

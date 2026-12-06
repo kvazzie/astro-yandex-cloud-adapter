@@ -9,8 +9,8 @@ import {
 } from "node:path";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { glob } from "tinyglobby";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { homedir, tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
+import { tmpdir } from "node:os";
 
 import pickManifest from "npm-pick-manifest";
 import semver from "semver";
@@ -179,7 +179,11 @@ export const npmRegistry = {
 
 const runCommand = promisify(execFile);
 
-function runNpm(args: string[], appRoot?: URL) {
+function runNpm(
+	args: string[],
+	appRoot?: URL,
+	env?: NodeJS.ProcessEnv,
+) {
 	const npmCli = process.env.npm_execpath;
 	const windowsCli =
 		npmCli && basename(npmCli) === "npm-cli.js"
@@ -199,6 +203,7 @@ function runNpm(args: string[], appRoot?: URL) {
 			timeout: 30_000,
 			maxBuffer: 10 * 1024 * 1024,
 			encoding: "utf8",
+			...(env ? { env } : {}),
 		},
 	);
 }
@@ -477,22 +482,25 @@ class RegistryChanged extends Error {}
 /**
  * npm's before setting, as npm config reports it for the project: npm
  * install then picks only versions published by that time. npm config refuses
- * to run while a workspace is configured (ENOWORKSPACES); the layers npm
- * would merge are then read in its order: the environment, the project's
- * .npmrc, and user and global config read outside the project. A setting
+ * to run while a workspace is configured (ENOWORKSPACES); npm then reads every
+ * layer but the project's .npmrc, which is read here in its place. A setting
  * that no layer can be read for stops the selection.
  */
 async function configuredBefore(
 	appRoot?: URL,
 ): Promise<Date | undefined> {
 	const read = async (
-		cwd?: URL,
 		flags: string[] = [],
+		env?: NodeJS.ProcessEnv,
 	): Promise<Date | undefined> => {
 		// npm config prints a configured date as Date#toString does, and an
 		// unset one as null; any other output names no date npm would apply.
 		const printed = (
-			await runNpm(["config", "get", "before", ...flags], cwd)
+			await runNpm(
+				["config", "get", "before", ...flags],
+				appRoot,
+				env,
+			)
 		).stdout.trim();
 		const date = new Date(printed);
 		// npm prints a setting it cannot parse as "Invalid Date".
@@ -504,7 +512,8 @@ async function configuredBefore(
 		// That form drops the milliseconds, which npm's JSON listing keeps.
 		const listed = await runNpm(
 			["config", "list", "--json", ...flags],
-			cwd,
+			appRoot,
+			env,
 		)
 			.then(
 				({ stdout }) =>
@@ -517,12 +526,24 @@ async function configuredBefore(
 		return listed?.toString() === printed ? listed : date;
 	};
 	try {
-		return await read(appRoot);
+		return await read();
 	} catch {
 		const project = await projectNpmrc(appRoot);
-		const setting = (key: string) =>
-			environmentSetting(key) ?? npmrcValue(project, key);
-		const value = setting("before");
+		const environment = Object.entries(process.env).filter(
+			([name, value]) =>
+				value !== undefined &&
+				!/^npm_config_workspaces?$/i.test(name),
+		);
+		// npm skips an empty environment value.
+		const inEnvironment = (key: string) =>
+			environment.some(
+				([name, value]) =>
+					value !== "" &&
+					name.toLowerCase() === `npm_config_${key}`,
+			);
+		const value = inEnvironment("before")
+			? undefined
+			: npmrcValue(project, "before");
 		if (value !== undefined) {
 			// npm parses the raw setting as a date; one that is no date applies
 			// none.
@@ -533,40 +554,26 @@ async function configuredBefore(
 				? undefined
 				: date;
 		}
-		// The environment or the project can name the user and global config
-		// files, which npm resolves from the folder it runs in.
-		const app = appRoot ? fileURLToPath(appRoot) : process.cwd();
-		const flags = ["userconfig", "globalconfig"].flatMap(
-			(key) => {
-				const path = setting(key);
-				return path
-					? [
-							`--${key}=${resolve(app, path.replace(/^~(?=[\\/])/, homedir()))}`,
-						]
-					: [];
-			},
-		);
-		return read(pathToFileURL(`${tmpdir()}/`), flags).catch(
-			() => {
-				throw new Error(
-					'The "install" dependency strategy cannot read npm\'s before setting. Check the npm configuration and try again.',
-				);
-			},
-		);
+		// npm's global mode ignores the project's .npmrc, and with it the
+		// workspace; without inherited workspace variables npm then reads the
+		// environment and the config files the project names by its own rules.
+		return read(
+			["--global"],
+			Object.fromEntries([
+				...environment,
+				...["userconfig", "globalconfig"].flatMap((key) => {
+					const path = inEnvironment(key)
+						? undefined
+						: npmrcValue(project, key);
+					return path ? [[`npm_config_${key}`, path]] : [];
+				}),
+			]) as NodeJS.ProcessEnv,
+		).catch(() => {
+			throw new Error(
+				'The "install" dependency strategy cannot read npm\'s before setting. Check the npm configuration and try again.',
+			);
+		});
 	}
-}
-
-/**
- * An npm setting from the environment: npm reads the key in any case, takes
- * the last one and skips an empty value.
- */
-function environmentSetting(key: string): string | undefined {
-	return Object.entries(process.env)
-		.filter(
-			([name, value]) =>
-				name.toLowerCase() === `npm_config_${key}` && value,
-		)
-		.at(-1)?.[1];
 }
 
 /**
