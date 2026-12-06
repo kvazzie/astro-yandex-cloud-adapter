@@ -4211,7 +4211,10 @@ describe("runtime dependency regressions", () => {
 				if (recorded === "leaf.tgz")
 					expect(
 						(await planning).find(({ name }) => name === "leaf"),
-					).toMatchObject({ version: "1.0.0" });
+					).toMatchObject({
+						version: "1.0.0",
+						localDirectory: join(root, leaf),
+					});
 				else await expect(planning).rejects.toThrow(/"leaf"/);
 			} finally {
 				await rm(root, { recursive: true, force: true });
@@ -24727,6 +24730,7 @@ try {
 			const carrier = graph.find(
 				({ name }) => name === "carrier",
 			);
+			expect(carrier).toBeDefined();
 			expect(carrier?.dependencies?.helper).toBeUndefined();
 			expect(
 				carrier?.optionalDependencies?.helper,
@@ -25123,70 +25127,80 @@ try {
 		}
 	});
 
-	it("leaves an npm override that cannot apply out of a pnpm installation's scan", async () => {
-		const root = await realpath(
-			await mkdtemp(join(tmpdir(), "yandex-pnpm-npm-override-")),
-		);
-		try {
-			// The npm-only rule names a value the manifest does not set; the
-			// runtime does not import leaf.
-			await writeManifests(root, {
-				"": {
-					name: "app",
-					dependencies: { carrier: "1.0.0" },
-					devDependencies: { tool: "1.0.0" },
-					overrides: { leaf: "$missing" },
-				},
-				"node_modules/carrier": {
-					name: "carrier",
-					version: "1.0.0",
-				},
-				"node_modules/tool": {
-					name: "tool",
-					version: "1.0.0",
-					dependencies: { leaf: "^1.0.0" },
-				},
-				"node_modules/leaf": { name: "leaf", version: "1.0.0" },
-			});
-			await mkdir(join(root, "node_modules/.pnpm"));
-			await writeFile(
-				join(root, "node_modules/.modules.yaml"),
-				JSON.stringify({
-					nodeLinker: "hoisted",
-					hoistedLocations: {
-						"carrier@1.0.0": ["node_modules/carrier"],
-						"tool@1.0.0": ["node_modules/tool"],
-						"leaf@1.0.0": ["node_modules/leaf"],
-					},
-				}),
-			);
-			await writeFile(
-				join(root, "node_modules/.pnpm/lock.yaml"),
-				JSON.stringify({
-					lockfileVersion: "9.0",
-					packages: {
-						"carrier@1.0.0": { resolution: {} },
-						"tool@1.0.0": { resolution: {} },
-						"leaf@1.0.0": { resolution: {} },
-					},
-					snapshots: {
-						"carrier@1.0.0": {},
-						"tool@1.0.0": { dependencies: { leaf: "1.0.0" } },
-						"leaf@1.0.0": {},
-					},
-				}),
-			);
-			await expect(
-				resolvePinnedRuntimeDependencies(
-					pathToFileURL(`${root}/`),
-					new Set(["carrier"]),
-					registryStub(),
+	it.each(["carrier", "leaf"])(
+		"leaves an npm override that cannot apply out of a pnpm installation's scan (imports %s)",
+		async (imported) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-pnpm-npm-override-"),
 				),
-			).resolves.toMatchObject([{ name: "carrier" }]);
-		} finally {
-			await rm(root, { recursive: true, force: true });
-		}
-	});
+			);
+			try {
+				// The npm-only rule names a value the manifest does not set, for leaf
+				// whether or not the runtime imports it.
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						dependencies: { carrier: "1.0.0" },
+						devDependencies: { tool: "1.0.0" },
+						overrides: { leaf: "$missing" },
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+					},
+					"node_modules/tool": {
+						name: "tool",
+						version: "1.0.0",
+						dependencies: { leaf: "^1.0.0" },
+					},
+					"node_modules/leaf": {
+						name: "leaf",
+						version: "1.0.0",
+					},
+				});
+				await mkdir(join(root, "node_modules/.pnpm"));
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						nodeLinker: "hoisted",
+						hoistedLocations: {
+							"carrier@1.0.0": ["node_modules/carrier"],
+							"tool@1.0.0": ["node_modules/tool"],
+							"leaf@1.0.0": ["node_modules/leaf"],
+						},
+					}),
+				);
+				await writeFile(
+					join(root, "node_modules/.pnpm/lock.yaml"),
+					JSON.stringify({
+						lockfileVersion: "9.0",
+						packages: {
+							"carrier@1.0.0": { resolution: {} },
+							"tool@1.0.0": { resolution: {} },
+							"leaf@1.0.0": { resolution: {} },
+						},
+						snapshots: {
+							"carrier@1.0.0": {},
+							"tool@1.0.0": { dependencies: { leaf: "1.0.0" } },
+							"leaf@1.0.0": {},
+						},
+					}),
+				);
+				await expect(
+					resolvePinnedRuntimeDependencies(
+						pathToFileURL(`${root}/`),
+						new Set([imported]),
+						registryStub(),
+					),
+				).resolves.toMatchObject([
+					{ name: imported, version: "1.0.0" },
+				]);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("reads a padded registry alias as a registry request", async () => {
 		const root = await realpath(

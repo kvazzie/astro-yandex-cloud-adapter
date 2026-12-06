@@ -2194,6 +2194,38 @@ describe("install registry metadata", () => {
 				stderr: "",
 			});
 
+		it("dates candidates from npm 12's array-wrapped time read", async () => {
+			const rows = ["1.0.0", "1.1.0"].map((version) => ({
+				version,
+				"dist-tags": { latest: "1.1.0" },
+			}));
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args[0] === "config")
+						return Promise.resolve({
+							stdout: `${args[2] === "before" ? cutoff.toString() : "latest"}\n`,
+							stderr: "",
+						});
+					const separator = args.indexOf("--");
+					const version = viewed(args[separator + 1]!);
+					// The head read times out, so the times are read alone.
+					if (version === "*")
+						return Promise.reject(new Error("ETIMEDOUT"));
+					// npm 12 wraps even one version's answer in an array.
+					if (args[separator + 2] === "time")
+						return reply([time]);
+					return reply(
+						version === ">=0.0.0"
+							? rows
+							: rows.find((row) => row.version === version),
+					);
+				},
+			);
+			await expect(
+				npmRegistry.resolve("child", "*"),
+			).resolves.toMatchObject({ version: "1.0.0" });
+		});
+
 		it("selects a release from a registry that lists no publication times", async () => {
 			const row = {
 				version: "1.0.0",
