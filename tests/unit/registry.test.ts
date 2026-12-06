@@ -8,7 +8,7 @@ import {
 	it,
 	vi,
 } from "vitest";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 import {
 	mkdir,
 	mkdtemp,
@@ -17,57 +17,17 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
+
+import type * as ChildProcess from "node:child_process";
 
 const command = vi.hoisted(() => vi.fn());
-vi.mock("node:child_process", () => {
+vi.mock("node:child_process", async (original) => {
+	const actual = await original<typeof ChildProcess>();
+	const { promisify } = await import("node:util");
 	const execFile = () => {};
-	// npm config read in global mode, as for the user and global settings
-	// where a workspace setting makes npm reject it in the project. Like npm
-	// 10.9.0 (probe), it rejects an inherited workspace selection, and reads
-	// and expands the environment's cutoff; a test answers for a user config
-	// it names.
-	const globalConfig = (
-		args: string[],
-		env: NodeJS.ProcessEnv,
-	) => {
-		if (
-			Object.keys(env).some((name) =>
-				/^npm_config_workspaces?$/i.test(name),
-			)
-		)
-			return Promise.reject(
-				new Error(
-					"Workspaces not supported for global packages",
-				),
-			);
-		const raw = Object.entries(env)
-			.filter(
-				([name, value]) =>
-					name.toLowerCase() === "npm_config_before" && value,
-			)
-			.at(-1)?.[1];
-		const date =
-			raw === undefined
-				? undefined
-				: new Date(
-						raw.replace(
-							/\$\{(\w+)\}/g,
-							(_match, name: string) => env[name] ?? "",
-						),
-					);
-		return Promise.resolve({
-			stdout: args.includes("list")
-				? JSON.stringify({
-						before:
-							date && !Number.isNaN(date.getTime())
-								? date.toISOString()
-								: null,
-					})
-				: `${date?.toString() ?? "null"}\n`,
-			stderr: "",
-		});
-	};
+	// npm's own config loader, which the planner runs with Node where npm
+	// config refuses a workspace, runs for real against each test's files.
 	Object.defineProperty(
 		execFile,
 		Symbol.for("nodejs.util.promisify.custom"),
@@ -75,15 +35,14 @@ vi.mock("node:child_process", () => {
 			value: (
 				file: string,
 				args: string[],
-				options?: { cwd?: unknown; env?: NodeJS.ProcessEnv },
+				options?: unknown,
 			) =>
-				args.includes("config") &&
-				args.includes("--global") &&
-				!Object.keys(options?.env ?? {}).some(
-					(name) =>
-						name.toLowerCase() === "npm_config_userconfig",
-				)
-					? globalConfig(args, options?.env ?? process.env)
+				file === process.execPath && args[0] === "-e"
+					? promisify(actual.execFile)(
+							file,
+							args,
+							options as Parameters<typeof actual.execFile>[2],
+						)
 					: (command(file, args, options) as Promise<unknown>),
 		},
 	);
@@ -126,15 +85,19 @@ afterAll(() => rm(project, { recursive: true, force: true }));
 beforeEach(() => {
 	vi.spyOn(process, "cwd").mockReturnValue(project);
 	Object.defineProperty(process, "platform", { value: "linux" });
-	// An inherited npm cutoff or config file would reach the selection before
-	// the mocked npm config does; each cutoff test sets its own.
+	// An inherited npm setting or config file would reach npm's own config
+	// loader; each test sets its own, and the user's and global config files
+	// are empty ones here.
 	for (const name of Object.keys(process.env))
-		if (
-			/^npm_config_(?:before|userconfig|globalconfig)$/i.test(
-				name,
-			)
-		)
-			vi.stubEnv(name, undefined);
+		if (/^npm_config_/i.test(name)) vi.stubEnv(name, undefined);
+	vi.stubEnv(
+		"npm_config_userconfig",
+		join(project, "user.npmrc"),
+	);
+	vi.stubEnv(
+		"npm_config_globalconfig",
+		join(project, "global.npmrc"),
+	);
 });
 
 afterEach(() => {
@@ -1788,7 +1751,7 @@ describe("install registry metadata", () => {
 	])(
 		"reads the configured tag's version through npm view in the project ($answer)",
 		async ({ answer, version }) => {
-			const member = pathToFileURL("/workspace/packages/app/");
+			const member = pathToFileURL(`${project}/`);
 			command.mockImplementation(
 				(_file: string, args: string[]) => {
 					// npm 10.9.0 rejects npm config in a workspace member.
@@ -2989,6 +2952,67 @@ describe("install registry metadata", () => {
 			},
 		);
 
+		it("reads the cutoff from the global config under the prefix that a workspace names", async () => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-npm-before-prefix-"),
+				),
+			);
+			try {
+				// npm 10.9.0 (probe) derives the global config from the prefix.
+				vi.stubEnv("npm_config_globalconfig", undefined);
+				const app = join(root, "app");
+				await mkdir(join(app, "toolchain/etc"), {
+					recursive: true,
+				});
+				await writeFile(
+					join(root, "package.json"),
+					JSON.stringify({ name: "root", workspaces: ["app"] }),
+				);
+				await writeFile(join(app, "package.json"), "{}");
+				await writeFile(
+					join(root, ".npmrc"),
+					"workspace=app\nprefix=./toolchain\n",
+				);
+				await writeFile(
+					join(app, "toolchain/etc/npmrc"),
+					"before=2020-06-01\n",
+				);
+				const rows = ["1.0.0", "1.1.0"].map((version) => ({
+					version,
+					"dist-tags": { latest: "1.1.0" },
+					time,
+					dist: {
+						tarball: "https://registry.example.test/child.tgz",
+					},
+				}));
+				command.mockImplementation(
+					(_file: string, args: string[]) => {
+						if (args[0] === "config")
+							return Promise.reject(new Error("ENOWORKSPACES"));
+						const request = viewed(
+							args[args.indexOf("--") + 1]!,
+						);
+						return reply(
+							request === "*"
+								? rows[1]
+								: (rows.find((row) => row.version === request) ??
+										rows),
+						);
+					},
+				);
+				await expect(
+					npmRegistry.resolve(
+						"child",
+						"^1.0.0",
+						pathToFileURL(`${app}/`),
+					),
+				).resolves.toMatchObject({ version: "1.0.0" });
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		});
+
 		it("passes over an ancestor manifest npm cannot parse while finding the workspace root", async () => {
 			const root = await realpath(
 				await mkdtemp(
@@ -3218,8 +3242,8 @@ describe("install registry metadata", () => {
 						variables ?? {},
 					))
 						if (value !== undefined) vi.stubEnv(name, value);
+					vi.stubEnv("npm_config_userconfig", environment);
 					if (environment) {
-						vi.stubEnv("NPM_CONFIG_USERCONFIG", environment);
 						vi.stubEnv(
 							"NPM_CONFIG_WORKSPACE",
 							variables?.WORKSPACE_VALUE ?? "config",
@@ -3255,62 +3279,18 @@ describe("install registry metadata", () => {
 							tarball: "https://registry.example.test/child.tgz",
 						},
 					}));
+					// npm config meets the workspace; npm's own loader reads the files.
+					await mkdir(join(app, "config"));
+					await writeFile(
+						join(app, "config/rc"),
+						"before=2020-06-01T00:00:00.500Z\n",
+					);
 					command.mockImplementation(
-						(
-							_file: string,
-							args: string[],
-							options?: { cwd?: unknown; env?: unknown },
-						) => {
-							if (args[0] === "config") {
-								if (!args.includes("--global"))
-									return Promise.reject(
-										new Error("ENOWORKSPACES"),
-									);
-								// npm resolves the user config from the folder it runs in.
-								const env =
-									(options as { env?: NodeJS.ProcessEnv }).env ??
-									{};
-								// Global mode rejects a workspace selection.
-								if (
-									Object.keys(env).some((name) =>
-										/^npm_config_workspaces?$/i.test(name),
-									)
-								)
-									return Promise.reject(
-										new Error("Workspaces not supported"),
-									);
-								// npm expands the environment's references itself.
-								const named = Object.entries(env)
-									.find(
-										([name]) =>
-											name.toLowerCase() ===
-											"npm_config_userconfig",
-									)?.[1]
-									?.replace(
-										/(?<!\\)(\\*)\$\{([^${}]+)\}/g,
-										(written, escapes: string, name: string) =>
-											escapes.length % 2
-												? written.slice((escapes.length + 1) / 2)
-												: escapes.slice(escapes.length / 2) +
-													(env[name] ?? written),
-									);
-								const set =
-									named !== undefined &&
-									resolve(
-										fileURLToPath(String(options?.cwd)),
-										named,
-									) === join(app, "config/rc");
-								if (args[1] === "list")
-									return reply({
-										before: set
-											? "2020-06-01T00:00:00.500Z"
-											: null,
-									});
-								return Promise.resolve({
-									stdout: `${set ? cutoff.toString() : "null"}\n`,
-									stderr: "",
-								});
-							}
+						(_file: string, args: string[]) => {
+							if (args[0] === "config")
+								return Promise.reject(
+									new Error("ENOWORKSPACES"),
+								);
 							const request = viewed(
 								args[args.indexOf("--") + 1]!,
 							);

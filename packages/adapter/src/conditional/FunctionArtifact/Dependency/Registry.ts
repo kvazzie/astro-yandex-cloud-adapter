@@ -2,14 +2,18 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
 	basename,
+	delimiter,
 	dirname,
 	join,
 	posix,
-	resolve,
 } from "node:path";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
-import { glob } from "tinyglobby";
-import { fileURLToPath } from "node:url";
+import {
+	mkdtemp,
+	readFile,
+	realpath,
+	rm,
+	stat,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 
 import pickManifest from "npm-pick-manifest";
@@ -482,25 +486,18 @@ class RegistryChanged extends Error {}
 /**
  * npm's before setting, as npm config reports it for the project: npm
  * install then picks only versions published by that time. npm config refuses
- * to run while a workspace is configured (ENOWORKSPACES); npm then reads every
- * layer but the project's .npmrc, which is read here in its place. A setting
- * that no layer can be read for stops the selection.
+ * to run while a workspace is configured (ENOWORKSPACES); npm's own config
+ * loader, which npm runs before that check, then reads every layer by npm's
+ * rules. A setting that cannot be read stops the selection.
  */
 async function configuredBefore(
 	appRoot?: URL,
 ): Promise<Date | undefined> {
-	const read = async (
-		flags: string[] = [],
-		env?: NodeJS.ProcessEnv,
-	): Promise<Date | undefined> => {
+	try {
 		// npm config prints a configured date as Date#toString does, and an
 		// unset one as null; any other output names no date npm would apply.
 		const printed = (
-			await runNpm(
-				["config", "get", "before", ...flags],
-				appRoot,
-				env,
-			)
+			await runNpm(["config", "get", "before"], appRoot)
 		).stdout.trim();
 		const date = new Date(printed);
 		// npm prints a setting it cannot parse as "Invalid Date".
@@ -511,9 +508,8 @@ async function configuredBefore(
 			return undefined;
 		// That form drops the milliseconds, which npm's JSON listing keeps.
 		const listed = await runNpm(
-			["config", "list", "--json", ...flags],
+			["config", "list", "--json"],
 			appRoot,
-			env,
 		)
 			.then(
 				({ stdout }) =>
@@ -524,229 +520,101 @@ async function configuredBefore(
 			)
 			.catch(() => undefined);
 		return listed?.toString() === printed ? listed : date;
-	};
-	try {
-		return await read();
 	} catch {
-		const project = await projectNpmrc(appRoot);
-		// npm expands references in its environment settings. Those that name
-		// a workspace variable, which is left out below, expand here first;
-		// npm expands the rest itself.
-		const workspace = (name: string) =>
-			/^npm_config_workspaces?$/i.test(name);
-		const environment = Object.entries(process.env).flatMap(
-			([name, value]): [string, string][] =>
-				value === undefined || workspace(name)
-					? []
-					: [
-							[
-								name,
-								/^npm_config_/i.test(name)
-									? expandReferences(
-											value,
-											process.env,
-											workspace,
-											true,
-										)
-									: value,
-							],
-						],
-		);
-		// npm skips an empty environment value.
-		const inEnvironment = (key: string) =>
-			environment.some(
-				([name, value]) =>
-					value !== "" &&
-					name.toLowerCase() === `npm_config_${key}`,
-			);
-		const value = inEnvironment("before")
-			? undefined
-			: npmrcValue(project, "before");
-		if (value !== undefined) {
-			// npm parses the raw setting as a date; one that is no date applies
-			// none.
-			const date = new Date(value);
-			return value === "" ||
-				value === "null" ||
-				Number.isNaN(date.getTime())
-				? undefined
-				: date;
-		}
-		// npm's global mode ignores the project's .npmrc, and with it the
-		// workspace; without inherited workspace variables npm then reads the
-		// environment and the config files the project names by its own rules.
-		return read(
-			["--global"],
-			Object.fromEntries([
-				...environment,
-				...["userconfig", "globalconfig"].flatMap((key) => {
-					// npm expands the project's references itself, but cannot see
-					// the workspace variables left out here.
-					const path = inEnvironment(key)
-						? undefined
-						: npmrcValue(project, key, workspace, true);
-					return path ? [[`npm_config_${key}`, path]] : [];
-				}),
-			]) as NodeJS.ProcessEnv,
-		).catch(() => {
+		const value = await loadNpmBefore(appRoot).catch(() => {
 			throw new Error(
 				'The "install" dependency strategy cannot read npm\'s before setting. Check the npm configuration and try again.',
 			);
 		});
+		return value === null ? undefined : new Date(value);
 	}
 }
 
 /**
- * The project's .npmrc: npm 10.9.0 reads it only
- * at the local prefix, the nearest folder with a package.json or
- * node_modules, or at the workspace root that lists that folder, and ignores
- * a workspace member's own .npmrc.
+ * Loads npm's configuration with npm's own loader (@npmcli/config), as npm
+ * does before it dispatches a command, and reports the before setting as an
+ * ISO time, or null when it is unset or no date.
  */
-async function projectNpmrc(
+const LOAD_NPM_BEFORE = `
+const root = process.argv[1];
+const Config = require(root + "/node_modules/@npmcli/config");
+const { definitions, flatten, shorthands, nerfDarts } = require(
+	root + "/node_modules/@npmcli/config/lib/definitions",
+);
+const config = new Config({
+	npmPath: root,
+	definitions,
+	flatten,
+	shorthands,
+	nerfDarts,
+	argv: [process.execPath, "npm"],
+	cwd: process.cwd(),
+	env: process.env,
+	execPath: process.execPath,
+	platform: process.platform,
+});
+config.load().then(() => {
+	const before = config.get("before");
+	process.stdout.write(
+		JSON.stringify(
+			before instanceof Date && !Number.isNaN(before.getTime())
+				? before.toISOString()
+				: null,
+		),
+	);
+});
+`;
+
+async function loadNpmBefore(
 	appRoot?: URL,
-): Promise<string | undefined> {
-	const exists = (path: string) =>
-		stat(path).then(
-			() => true,
-			() => false,
+): Promise<string | null> {
+	const root = await npmRoot();
+	if (root === undefined) throw new Error("npm was not found.");
+	const { stdout } = await runCommand(
+		process.execPath,
+		["-e", LOAD_NPM_BEFORE, root],
+		{
+			cwd: appRoot ?? process.cwd(),
+			timeout: 30_000,
+			encoding: "utf8",
+		},
+	);
+	const value = JSON.parse(stdout) as unknown;
+	if (value !== null && typeof value !== "string")
+		throw new Error("Unexpected npm configuration.");
+	return value;
+}
+
+/** The folder of the npm that runNpm runs, which holds npm's own modules. */
+async function npmRoot(): Promise<string | undefined> {
+	const candidates =
+		process.platform === "win32"
+			? [join(dirname(process.execPath), "node_modules", "npm")]
+			: (process.env.PATH ?? "")
+					.split(delimiter)
+					.filter(Boolean)
+					.map((folder) => join(folder, "npm"));
+	for (const candidate of candidates) {
+		const real = await realpath(candidate).catch(
+			() => undefined,
 		);
-	let prefix: string | undefined;
-	for (
-		let directory = resolve(
-			appRoot ? fileURLToPath(appRoot) : process.cwd(),
-		);
-		;
-		directory = dirname(directory)
-	) {
-		const manifest = join(directory, "package.json");
-		if (prefix === undefined) {
-			if (
-				(await exists(manifest)) ||
-				(await exists(join(directory, "node_modules")))
+		if (real === undefined) continue;
+		// The npm command links to npm's bin/npm-cli.js.
+		const root =
+			process.platform === "win32"
+				? real
+				: dirname(dirname(real));
+		if (
+			await stat(
+				join(root, "node_modules", "@npmcli", "config"),
+			).then(
+				() => true,
+				() => false,
 			)
-				prefix = directory;
-		} else {
-			// npm passes over a manifest it cannot read or parse.
-			const workspaces = await readFile(manifest, "utf8").then(
-				(text) => {
-					try {
-						return (JSON.parse(text) as { workspaces?: unknown })
-							.workspaces;
-					} catch {
-						return undefined;
-					}
-				},
-				() => undefined,
-			);
-			const patterns = Array.isArray(workspaces)
-				? workspaces
-				: (workspaces as { packages?: unknown } | undefined)
-						?.packages;
-			if (Array.isArray(patterns)) {
-				const members = await glob(
-					patterns
-						.filter(
-							(entry): entry is string =>
-								typeof entry === "string",
-						)
-						.map(
-							(entry) =>
-								`${entry.replace(/\/+$/, "")}/package.json`,
-						),
-					{ cwd: directory, absolute: true },
-				);
-				if (
-					members.some(
-						(member) => dirname(resolve(member)) === prefix,
-					)
-				) {
-					prefix = directory;
-					break;
-				}
-			}
-		}
-		if (dirname(directory) === directory) break;
+		)
+			return root;
 	}
-	if (prefix === undefined) return undefined;
-	return readFile(join(prefix, ".npmrc"), "utf8").catch(
-		() => undefined,
-	);
-}
-
-/**
- * A top-level setting of an .npmrc as npm 10.9.0 reads it: ini 5.0.0's rules
- * for sections, quotes and inline comments, then @npmcli/config's ${NAME}
- * replacement, which leaves an unset name as written.
- */
-function npmrcValue(
-	text: string | undefined,
-	key: string,
-	// The references to expand; npm expands every one in its own read.
-	only?: (name: string) => boolean,
-	forwarded = false,
-): string | undefined {
-	if (text === undefined) return undefined;
-	const unquote = (raw: string): string => {
-		const value = raw.trim();
-		if (/^(["'])[^]*\1$/.test(value)) {
-			const inner = value.startsWith("'")
-				? value.slice(1, -1)
-				: value;
-			try {
-				return String(JSON.parse(inner));
-			} catch {
-				return inner;
-			}
-		}
-		// An unescaped ";" or "#" starts a comment.
-		return /^(?:\\[^]|[^\\;#])*\\?/
-			.exec(value)![0]
-			.replace(/\\([\\;#])/g, "$1")
-			.trim();
-	};
-	let found: string | undefined;
-	for (const line of text.split(/[\r\n]+/)) {
-		if (/^\s*(?:[;#]|$)/.test(line)) continue;
-		// Every later key belongs to the section.
-		if (/^\[[^\]]*\]\s*$/.test(line)) break;
-		const [, name, value] = /^([^=]+)=(.*)$/.exec(line) ?? [];
-		if (name !== undefined && unquote(name) === key)
-			found = unquote(value!);
-	}
-	return found === undefined
-		? undefined
-		: expandReferences(found, process.env, only, forwarded);
-}
-
-/**
- * @npmcli/config's ${NAME} replacement, which leaves an unset name as
- * written and a backslash-escaped one without its escape.
- */
-function expandReferences(
-	value: string,
-	env: NodeJS.ProcessEnv,
-	// Expands only these names, leaving every other reference and its
-	// escapes as written.
-	only: (name: string) => boolean = () => true,
-	// The result goes to npm, which expands references again: a value
-	// substituted here keeps any reference in it literal, as npm's one pass
-	// would.
-	forwarded = false,
-): string {
-	return value.replace(
-		/(?<!\\)(\\*)\$\{([^${}]+)\}/g,
-		(written, escapes: string, name: string) =>
-			!only(name)
-				? written
-				: escapes.length % 2
-					? written.slice((escapes.length + 1) / 2)
-					: escapes.slice(escapes.length / 2) +
-						(env[name] === undefined
-							? `\${${name}}`
-							: forwarded
-								? env[name].replace(/\$\{/g, "\\${")
-								: env[name]),
-	);
+	return undefined;
 }
 
 /**
