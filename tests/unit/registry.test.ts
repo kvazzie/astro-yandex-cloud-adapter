@@ -25,6 +25,9 @@ const command = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", async (original) => {
 	const actual = await original<typeof ChildProcess>();
 	const { promisify } = await import("node:util");
+	const path = await import("node:path");
+	// Read before the tests stand in another platform.
+	const windows = process.platform === "win32";
 	const execFile = () => {};
 	// npm's own config loader, which the planner runs with Node where npm
 	// config refuses a workspace, runs for real against each test's files,
@@ -38,14 +41,32 @@ vi.mock("node:child_process", async (original) => {
 				args: string[],
 				options?: unknown,
 			) =>
-				(file === process.execPath && args[0] === "-e") ||
-				(file === "npm" && args[0] === "exec")
+				file === process.execPath && args[0] === "-e"
 					? promisify(actual.execFile)(
 							file,
 							args,
 							options as Parameters<typeof actual.execFile>[2],
 						)
-					: (command(file, args, options) as Promise<unknown>),
+					: // npm exec, as runNpm launches it on either platform, runs
+						// the host's npm.
+						(file === "npm" && args[0] === "exec") ||
+						  (file === process.execPath && args[1] === "exec")
+						? promisify(actual.execFile)(
+								windows ? process.execPath : "npm",
+								[
+									...(windows
+										? [
+												path.join(
+													path.dirname(process.execPath),
+													"node_modules/npm/bin/npm-cli.js",
+												),
+											]
+										: []),
+									...args.slice(file === "npm" ? 0 : 1),
+								],
+								options as Parameters<typeof actual.execFile>[2],
+							)
+						: (command(file, args, options) as Promise<unknown>),
 		},
 	);
 	return { execFile };
@@ -3011,6 +3032,61 @@ describe("install registry metadata", () => {
 					),
 				).resolves.toMatchObject({ version: "1.0.0" });
 			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		});
+
+		it("finds npm while the user config selects a workspace", async () => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-npm-before-user-workspace-"),
+				),
+			);
+			try {
+				// The user config selects the workspace and sets the cutoff.
+				await writeFile(
+					join(project, "user.npmrc"),
+					"workspace=app\nbefore=2020-06-01\n",
+				);
+				const app = join(root, "app");
+				await mkdir(app);
+				await writeFile(
+					join(root, "package.json"),
+					JSON.stringify({ name: "root", workspaces: ["app"] }),
+				);
+				await writeFile(join(app, "package.json"), "{}");
+				const rows = ["1.0.0", "1.1.0"].map((version) => ({
+					version,
+					"dist-tags": { latest: "1.1.0" },
+					time,
+					dist: {
+						tarball: "https://registry.example.test/child.tgz",
+					},
+				}));
+				command.mockImplementation(
+					(_file: string, args: string[]) => {
+						if (args[0] === "config")
+							return Promise.reject(new Error("ENOWORKSPACES"));
+						const request = viewed(
+							args[args.indexOf("--") + 1]!,
+						);
+						return reply(
+							request === "*"
+								? rows[1]
+								: (rows.find((row) => row.version === request) ??
+										rows),
+						);
+					},
+				);
+				await expect(
+					npmRegistry.resolve(
+						"child",
+						"^1.0.0",
+						pathToFileURL(`${app}/`),
+					),
+				).resolves.toMatchObject({ version: "1.0.0" });
+			} finally {
+				await rm(join(project, "user.npmrc"), { force: true });
 				await rm(root, { recursive: true, force: true });
 			}
 		});

@@ -1712,15 +1712,39 @@ function createRequireBases(
   // Whether a createRequire call is node:module's, as imported, required, or
   // reached through the module object.
   const fromNodeModule = (callee: SyntaxNode): boolean => {
-    const bound = (identifier: SyntaxNode) =>
-      [...(declarations(identifier.name, scopeOf.get(identifier)) ?? [])].some(
-        (declaration) => fromModule.has(declaration),
+    // Only a binding that keeps node:module's value is Node's factory.
+    const bound = (identifier: SyntaxNode) => {
+      const found = [
+        ...(declarations(identifier.name, scopeOf.get(identifier)) ?? []),
+      ];
+      return (
+        found.length > 0 &&
+        found.every(
+          (declaration) =>
+            fromModule.has(declaration) && !reassigned.has(declaration),
+        )
       );
+    };
     if (callee.type === "Identifier") return bound(callee);
     if (callee.type !== "MemberExpression") return false;
     const object = callee.object as SyntaxNode;
     return object.type === "Identifier" ? bound(object) : isModuleRequest(object);
   };
+  // Declarations that an assignment or update gives another value.
+  const reassigned = new Set<SyntaxNode>();
+  walk(program, (node) => {
+    const target = (
+      node.type === "AssignmentExpression"
+        ? node.left
+        : node.type === "UpdateExpression"
+          ? node.argument
+          : undefined
+    ) as SyntaxNode | undefined;
+    if (target?.type === "Identifier")
+      for (const declaration of declarations(target.name, scopeOf.get(target)) ??
+        [])
+        reassigned.add(declaration);
+  });
   const { root } = parse(parent);
   const elsewhere = join(root, "relocated", relative(root, parent));
   // Each createRequire result's base, by the declaration that names it.

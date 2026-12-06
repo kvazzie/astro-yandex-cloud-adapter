@@ -23450,14 +23450,16 @@ try {
 					},
 				}),
 			);
-			// The copy is pnpm's alone; another package's must not stand in.
-			await expect(
-				resolveWithLocalSources(
-					pathToFileURL(`${root}/`),
-					new Set(["carrier", "helper"]),
-					registryStub(),
-				),
-			).rejects.toThrow(/which has no registry release/);
+			// The copy is pnpm's alone; another package's must not stand in, and
+			// the optional edge stays absent, as where pnpm skipped it.
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier", "helper"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "carrier"),
+			).not.toHaveProperty("optionalDependencies");
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}
@@ -24149,6 +24151,11 @@ try {
 			code: "const load = createRequire(FIXED); try { load('missing'); } catch { require('leaf'); }",
 			rejected: false,
 		},
+		// A binding given another value is no longer node:module.
+		{
+			code: "let api = require('node:module'); api = { createRequire: () => require }; const load = api.createRequire(FIXED); load('leaf'); require('leaf');",
+			rejected: false,
+		},
 		// A local require is another function, so its factory is too.
 		{
 			code: "(function (require) { const make = require('node:module').createRequire; const load = make(FIXED); load('leaf'); })(() => ({ createRequire: () => () => {} })); require('leaf');",
@@ -24369,10 +24376,12 @@ try {
 				const carrier = graph.find(
 					({ name }) => name === "carrier",
 				);
-				expect({
-					...carrier?.dependencies,
-					...carrier?.optionalDependencies,
-				}).toEqual({ helper: version });
+				// The skipped helper is optional, the added one required.
+				const [field, other] = installed
+					? (["dependencies", "optionalDependencies"] as const)
+					: (["optionalDependencies", "dependencies"] as const);
+				expect(carrier?.[field]).toEqual({ helper: version });
+				expect(carrier?.[other]?.helper).toBeUndefined();
 			} finally {
 				await rm(root, { recursive: true, force: true });
 			}
@@ -24461,6 +24470,153 @@ try {
 				graph.find(({ name }) => name === "peer"),
 			).toMatchObject({ version: "2.0.0" });
 		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("stops at a required edge whose target pnpm's lockfile does not hold", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-pnpm-missing-target-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { carrier: "1.0.0" } },
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: { native: "^1.0.0" },
+				},
+			});
+			await mkdir(join(root, "node_modules/.pnpm"));
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: {
+						"carrier@1.0.0": ["node_modules/carrier"],
+					},
+				}),
+			);
+			// The skipped native's helper has no snapshot of its own.
+			await writeFile(
+				join(root, "node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					lockfileVersion: "9.0",
+					packages: {
+						"carrier@1.0.0": { resolution: {} },
+						"native@1.0.0": { resolution: {} },
+					},
+					snapshots: {
+						"carrier@1.0.0": {
+							optionalDependencies: { native: "1.0.0" },
+						},
+						"native@1.0.0": {
+							dependencies: { helper: "1.2.0" },
+							optional: true,
+						},
+					},
+				}),
+			);
+			await expect(
+				resolvePinnedRuntimeDependencies(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				),
+			).rejects.toThrow(
+				/cannot resolve the runtime package "helper"/,
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("reads pnpm's lockfile from the store that a link names after it moves", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-pnpm-store-link-")),
+		);
+		const modules = join(root, "node_modules");
+		const handle = await open(root);
+		const prototype = Object.getPrototypeOf(handle) as {
+			readFile: (...args: unknown[]) => Promise<unknown>;
+		};
+		await handle.close();
+		const readFile = prototype.readFile;
+		try {
+			await mkdir(modules);
+			await writeFile(
+				join(modules, ".modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					virtualStoreDir: ".vs",
+					hoistedLocations: {
+						"carrier@1.0.0": ["node_modules/carrier"],
+					},
+				}),
+			);
+			for (const [store, native] of [
+				["a", "1.0.0"],
+				["b", "2.0.0"],
+			] as const) {
+				await mkdir(join(root, store));
+				await writeFile(
+					join(root, store, "lock.yaml"),
+					JSON.stringify({
+						lockfileVersion: "9.0",
+						packages: {
+							[`native@${native}`]: { resolution: {} },
+						},
+						snapshots: {
+							"carrier@1.0.0": {
+								optionalDependencies: { native },
+							},
+							[`native@${native}`]: {},
+						},
+					}),
+				);
+			}
+			await symlink(
+				join(root, "a"),
+				join(modules, ".vs"),
+				"dir",
+			);
+			let moved = false;
+			prototype.readFile = async function (
+				this: unknown,
+				...args: unknown[]
+			) {
+				const text = await readFile.apply(this, args);
+				// pnpm points the store link elsewhere once A's lockfile is read.
+				if (
+					!moved &&
+					String(text).includes('"native":"1.0.0"')
+				) {
+					moved = true;
+					await rm(join(modules, ".vs"));
+					await symlink(
+						join(root, "b"),
+						join(modules, ".vs"),
+						"dir",
+					);
+				}
+				return text;
+			};
+			const bindings = await readPnpmLocalBindings(modules);
+			expect(moved).toBe(true);
+			expect(
+				bindings.registryPin(
+					{
+						name: "carrier",
+						version: "1.0.0",
+						directory: join(modules, "carrier"),
+					},
+					"native",
+				)?.version,
+			).toBe("2.0.0");
+		} finally {
+			prototype.readFile = readFile;
 			await rm(root, { recursive: true, force: true });
 		}
 	});

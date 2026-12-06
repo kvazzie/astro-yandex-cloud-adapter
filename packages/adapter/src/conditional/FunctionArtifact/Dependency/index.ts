@@ -1478,6 +1478,8 @@ export async function resolvePinnedRuntimeDependencies(
 						const range = lockedRange(name, reference);
 						// A folder, link or archive that an extension adds has no
 						// registry release to pin, and its copy is pnpm's alone.
+						// An optional one stays absent, as where pnpm skipped it.
+						if (range === undefined && optional) continue;
 						if (range === undefined)
 							throw new Error(
 								`The "install" dependency strategy cannot pin ${name} for ${packageName}: pnpm's packageExtensions add it from ${reference}, which has no registry release. Declare ${name} in the application or in ${packageName}'s own manifest.`,
@@ -1903,6 +1905,15 @@ export async function resolvePinnedRuntimeDependencies(
 							(source.directory &&
 								!optional &&
 								!(added && pinned))
+						)
+							throw unresolved(name, packageName, range, peer);
+						// A required edge that only pnpm's lockfile records needs its
+						// target there; a missing one shows an incomplete lockfile.
+						if (
+							added &&
+							!pinned &&
+							!source.directory &&
+							!optional
 						)
 							throw unresolved(name, packageName, range, peer);
 						// A patched package's contents are not the registry's.
