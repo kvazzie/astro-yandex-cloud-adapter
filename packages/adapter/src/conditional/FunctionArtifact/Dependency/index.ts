@@ -2045,7 +2045,9 @@ export async function resolvePinnedRuntimeDependencies(
 						source: { ...child, overrides: override.context },
 						optional,
 						peer,
-						...(shrinkwrapped &&
+						// A bundle owner, like a shrinkwrap, keeps its raw range for a
+						// child its archive supplies.
+						...((shrinkwrapped || child.inBundle) &&
 						!child.local &&
 						semver.validRange(range, { loose: true }) !== null
 							? { declared: range }

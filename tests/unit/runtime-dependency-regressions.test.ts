@@ -12714,17 +12714,29 @@ describe("runtime dependency regressions", () => {
 		// pnpm 10.33.2 installs a project with publishConfig.directory from
 		// that folder and records it as the importer's publishDirectory.
 		{ spec: "workspace:*", version: "1.0.0", publish: "dist" },
+		// publishConfig.linkDirectory: false installs from the project folder,
+		// while the importer still records the publish folder.
+		{
+			spec: "workspace:*",
+			version: "1.0.0",
+			publish: "dist",
+			linkDirectory: false,
+		},
 	])(
 		"accepts an injected workspace child that its owner requests by workspace: range ($spec)",
 		async ({
 			spec,
 			version,
 			publish,
+			linkDirectory,
 		}: {
 			spec: string;
 			version: string;
 			publish?: string;
+			linkDirectory?: boolean;
 		}) => {
+			// The folder pnpm installs from.
+			const from = linkDirectory === false ? undefined : publish;
 			const root = await realpath(
 				await mkdtemp(join(tmpdir(), "yandex-pnpm-injected-")),
 			);
@@ -12739,7 +12751,7 @@ describe("runtime dependency regressions", () => {
 				);
 				const leaf = join(
 					store,
-					`leaf@file+packages+leaf${publish ? `+${publish}` : ""}/node_modules`,
+					`leaf@file+packages+leaf${from ? `+${from}` : ""}/node_modules`,
 				);
 				const carrierManifest = {
 					name: "carrier",
@@ -12771,7 +12783,7 @@ describe("runtime dependency regressions", () => {
 					},
 				});
 				await symlink(
-					`../../leaf@file+packages+leaf${publish ? `+${publish}` : ""}/node_modules/leaf`,
+					`../../leaf@file+packages+leaf${from ? `+${from}` : ""}/node_modules/leaf`,
 					join(carrier, "leaf"),
 					"dir",
 				);
@@ -12793,7 +12805,7 @@ describe("runtime dependency regressions", () => {
 								"node_modules/.pnpm/carrier@file+packages+carrier/node_modules/carrier",
 							],
 							"packages/leaf": [
-								`node_modules/.pnpm/leaf@file+packages+leaf${publish ? `+${publish}` : ""}/node_modules/leaf`,
+								`node_modules/.pnpm/leaf@file+packages+leaf${from ? `+${from}` : ""}/node_modules/leaf`,
 							],
 						},
 						layoutVersion: 5,
@@ -12812,11 +12824,14 @@ describe("runtime dependency regressions", () => {
 						"    dependencies:",
 						"      leaf:",
 						"        specifier: " + spec,
-						`        version: file:packages/leaf${publish ? `/${publish}` : ""}`,
+						`        version: file:packages/leaf${from ? `/${from}` : ""}`,
 						...(publish
 							? [
 									"  packages/leaf:",
 									`    publishDirectory: ${publish}`,
+									...(linkDirectory === false
+										? ["    linkDirectory: false"]
+										: []),
 								]
 							: ["  packages/leaf: {}"]),
 						"  packages/site:",
@@ -12827,13 +12842,13 @@ describe("runtime dependency regressions", () => {
 						"packages:",
 						"  carrier@file:packages/carrier:",
 						"    resolution: {directory: packages/carrier, type: directory}",
-						`  leaf@file:packages/leaf${publish ? `/${publish}` : ""}:`,
-						`    resolution: {directory: packages/leaf${publish ? `/${publish}` : ""}, type: directory}`,
+						`  leaf@file:packages/leaf${from ? `/${from}` : ""}:`,
+						`    resolution: {directory: packages/leaf${from ? `/${from}` : ""}, type: directory}`,
 						"snapshots:",
 						"  carrier@file:packages/carrier:",
 						"    dependencies:",
-						`      leaf: file:packages/leaf${publish ? `/${publish}` : ""}`,
-						`  leaf@file:packages/leaf${publish ? `/${publish}` : ""}: {}`,
+						`      leaf: file:packages/leaf${from ? `/${from}` : ""}`,
+						`  leaf@file:packages/leaf${from ? `/${from}` : ""}: {}`,
 						"",
 					].join("\n"),
 				);
@@ -25050,6 +25065,176 @@ try {
 					trace,
 				),
 			).rejects.toThrow(/absolute build path/);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps an installed bundle owner's range for the child its archive supplies", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-installed-bundle-range-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { owner: "1.0.0" } },
+				"node_modules/owner": {
+					name: "owner",
+					version: "1.0.0",
+					dependencies: { child: "^1.0.0" },
+					bundleDependencies: ["child"],
+				},
+				"node_modules/owner/node_modules/child": {
+					name: "child",
+					version: "1.2.0",
+				},
+			});
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/`),
+				new Set(["owner"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "owner"),
+			).toMatchObject({ dependencies: { child: "^1.0.0" } });
+			expect(
+				graph.find(({ name }) => name === "child"),
+			).toMatchObject({ version: "1.2.0", inBundle: true });
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("leaves an npm override that cannot apply out of a pnpm installation's scan", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-pnpm-npm-override-")),
+		);
+		try {
+			// The npm-only rule names a value the manifest does not set; the
+			// runtime does not import leaf.
+			await writeManifests(root, {
+				"": {
+					name: "app",
+					dependencies: { carrier: "1.0.0" },
+					devDependencies: { tool: "1.0.0" },
+					overrides: { leaf: "$missing" },
+				},
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+				},
+				"node_modules/tool": {
+					name: "tool",
+					version: "1.0.0",
+					dependencies: { leaf: "^1.0.0" },
+				},
+				"node_modules/leaf": { name: "leaf", version: "1.0.0" },
+			});
+			await mkdir(join(root, "node_modules/.pnpm"));
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: {
+						"carrier@1.0.0": ["node_modules/carrier"],
+						"tool@1.0.0": ["node_modules/tool"],
+						"leaf@1.0.0": ["node_modules/leaf"],
+					},
+				}),
+			);
+			await writeFile(
+				join(root, "node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					lockfileVersion: "9.0",
+					packages: {
+						"carrier@1.0.0": { resolution: {} },
+						"tool@1.0.0": { resolution: {} },
+						"leaf@1.0.0": { resolution: {} },
+					},
+					snapshots: {
+						"carrier@1.0.0": {},
+						"tool@1.0.0": { dependencies: { leaf: "1.0.0" } },
+						"leaf@1.0.0": {},
+					},
+				}),
+			);
+			await expect(
+				resolvePinnedRuntimeDependencies(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				),
+			).resolves.toMatchObject([{ name: "carrier" }]);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("reads a padded registry alias as a registry request", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-padded-alias-")),
+		);
+		try {
+			await writeManifests(root, {
+				"": {
+					name: "app",
+					dependencies: { renderer: " npm:actual-renderer@^1 " },
+				},
+				"node_modules/renderer": {
+					name: "actual-renderer",
+					version: "1.0.0",
+				},
+			});
+			await expect(
+				resolvePinnedRuntimeDependencies(
+					pathToFileURL(`${root}/`),
+					new Set(["renderer"]),
+					registryStub(),
+				),
+			).resolves.toMatchObject([
+				{ name: "renderer", registryName: "actual-renderer" },
+			]);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("needs no manifest for an imports map whose lookup fails", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-failed-mapped-scope-"),
+			),
+		);
+		try {
+			const local = join(root, "node_modules/local");
+			await writeManifests(root, {
+				"node_modules/local": {
+					name: "local",
+					version: "1.0.0",
+					main: "index.mjs",
+				},
+				"node_modules/local/plugins": {
+					imports: { "#probe": "./missing.mjs" },
+				},
+			});
+			await writeFile(
+				join(local, "index.mjs"),
+				"import './plugins/load.mjs';",
+			);
+			await writeFile(
+				join(local, "plugins/load.mjs"),
+				"await import('#probe').catch(() => {});",
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[{ path: "index.mjs", contents: "import 'local';" }],
+				pathToFileURL(`${output}/`),
+			);
+			expect(trace.files).not.toContain(
+				join(local, "plugins/package.json"),
+			);
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}
