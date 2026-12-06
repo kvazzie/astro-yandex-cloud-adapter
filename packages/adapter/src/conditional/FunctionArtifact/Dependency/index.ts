@@ -1366,6 +1366,8 @@ export async function resolvePinnedRuntimeDependencies(
 
 				// pnpm's packageExtensions can add peers, which only its lockfile
 				// records, keeping the manifest's own peerDependenciesMeta.
+				// Peers that only pnpm's lockfile records, with its overrides applied.
+				const lockedPeers = new Set<string>();
 				if (pnpmDirectories) {
 					const locked = (
 						await pnpmLocalBindings(pnpmDirectories)
@@ -1376,6 +1378,7 @@ export async function resolvePinnedRuntimeDependencies(
 						([name]) =>
 							metadata.peerDependencies?.[name] === undefined,
 					);
+					for (const [name] of added) lockedPeers.add(name);
 					if (added.length > 0)
 						metadata.peerDependencies = {
 							...metadata.peerDependencies,
@@ -1420,6 +1423,9 @@ export async function resolvePinnedRuntimeDependencies(
 							metadata.peerDependenciesMeta?.[name]?.optional ===
 							true,
 						peer: true,
+						...(lockedPeers.has(name)
+							? { added: true as const }
+							: {}),
 					});
 				for (const [name, range] of Object.entries(
 					metadata.dependencies ?? {},
@@ -1449,11 +1455,9 @@ export async function resolvePinnedRuntimeDependencies(
 						// optional, also beside the manifest's own entry.
 						if (declared && !declared.peer && optional)
 							ranges.set(name, { ...declared, optional: true });
-						if (
-							declared ||
-							metadata.peerDependenciesMeta?.[name] !== undefined
-						)
-							continue;
+						// A peer is in the ranges already; peer metadata alone makes
+						// no edge a peer, as pnpm's lockfile shows.
+						if (declared) continue;
 						const locked = withoutPeers(
 							`${name}@${reference}`,
 						).slice(name.length + 1);

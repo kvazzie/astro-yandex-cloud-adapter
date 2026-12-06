@@ -2989,6 +2989,66 @@ describe("install registry metadata", () => {
 			},
 		);
 
+		it("passes over an ancestor manifest npm cannot parse while finding the workspace root", async () => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-npm-before-bad-manifest-"),
+				),
+			);
+			try {
+				const app = join(root, "packages/app");
+				await mkdir(app, { recursive: true });
+				await writeFile(
+					join(root, "package.json"),
+					JSON.stringify({
+						name: "root",
+						workspaces: ["packages/app"],
+					}),
+				);
+				await writeFile(
+					join(root, "packages/package.json"),
+					"{",
+				);
+				await writeFile(join(app, "package.json"), "{}");
+				await writeFile(
+					join(root, ".npmrc"),
+					"workspace=packages/app\nbefore=2020-06-01\n",
+				);
+				const rows = ["1.0.0", "1.1.0"].map((version) => ({
+					version,
+					"dist-tags": { latest: "1.1.0" },
+					time,
+					dist: {
+						tarball: "https://registry.example.test/child.tgz",
+					},
+				}));
+				command.mockImplementation(
+					(_file: string, args: string[]) => {
+						if (args[0] === "config")
+							return Promise.reject(new Error("ENOWORKSPACES"));
+						const request = viewed(
+							args[args.indexOf("--") + 1]!,
+						);
+						return reply(
+							request === "*"
+								? rows[1]
+								: (rows.find((row) => row.version === request) ??
+										rows),
+						);
+					},
+				);
+				await expect(
+					npmRegistry.resolve(
+						"child",
+						"^1.0.0",
+						pathToFileURL(`${app}/`),
+					),
+				).resolves.toMatchObject({ version: "1.0.0" });
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		});
+
 		it.each([
 			{ environment: {}, applied: true },
 			// An inherited workspace selection would make npm's global mode fail.

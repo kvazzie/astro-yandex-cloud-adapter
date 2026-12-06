@@ -626,10 +626,16 @@ async function projectNpmrc(
 			)
 				prefix = directory;
 		} else {
+			// npm passes over a manifest it cannot read or parse.
 			const workspaces = await readFile(manifest, "utf8").then(
-				(text) =>
-					(JSON.parse(text) as { workspaces?: unknown })
-						.workspaces,
+				(text) => {
+					try {
+						return (JSON.parse(text) as { workspaces?: unknown })
+							.workspaces;
+					} catch {
+						return undefined;
+					}
+				},
 				() => undefined,
 			);
 			const patterns = Array.isArray(workspaces)
