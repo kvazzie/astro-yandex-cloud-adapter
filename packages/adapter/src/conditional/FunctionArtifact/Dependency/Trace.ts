@@ -741,8 +741,11 @@ export async function traceRuntimeDependencies(
     // matches; nft's legacy folder rule must not reach a file instead.
     if (specifier.startsWith("#") && !selection)
       throw new ImportNotDefined(`Package import ${specifier} is not defined`);
-    if (selection)
-      scopes.push({ parent, manifest: join(selection.scope, "package.json") });
+    // Node reads the manifest whose imports map selects a target, once the
+    // lookup succeeds.
+    const mappedScope = selection
+      ? { parent, manifest: join(selection.scope, "package.json") }
+      : undefined;
     // Node loads a builtin that the imports map selects, such as fs from
     // ["fs", "./fallback.mjs"]; nft would select again from the mapping and
     // trace the fallback. nft resolves a builtin to node:<name> and skips it.
@@ -750,6 +753,8 @@ export async function traceRuntimeDependencies(
     // trying the array's next entry.
     if (selection && isBuiltin(selection.target) && cjsResolve)
       throw new Error(`Cannot require ${specifier} as a builtin`);
+    if (selection && isBuiltin(selection.target) && mappedScope)
+      scopes.push(mappedScope);
     if (selection && isBuiltin(selection.target))
       return selection.target.startsWith("node:")
         ? selection.target
@@ -869,6 +874,7 @@ export async function traceRuntimeDependencies(
       else if (mapped && inServer(parent)) imports.push({ name: mapped, parent });
       throw cause;
     }
+    if (mappedScope) scopes.push(mappedScope);
     // The artifact moves the server output to another machine, where a
     // server file's lookup from a fixed build path finds nothing. A builtin
     // loads without the base, and a lookup that fails here, as one the
