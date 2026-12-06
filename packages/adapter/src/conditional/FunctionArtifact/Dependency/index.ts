@@ -311,18 +311,22 @@ export async function resolvePinnedRuntimeDependencies(
 	const holdsPnpmKey = async (
 		source: DependencySource,
 		key: string,
+		// Whether a copy that no lockfile records may stand for the key.
+		unrecorded = true,
 	): Promise<boolean> => {
-		if (!source.directory) return true;
+		if (!source.directory) return unrecorded;
 		const location = source.location ?? source.directory;
 		const installation = installedAt(location);
-		if (!installation) return true;
+		if (!installation) return unrecorded;
 		// Another manager installed this copy, with its own peers.
 		if (installation.manager !== "pnpm")
-			return withoutPeers(key) === key;
+			return unrecorded && withoutPeers(key) === key;
 		const recorded = (
 			await pnpmLocalBindings(installation.directories)
 		).keyOf(source.directory, location);
-		return recorded === undefined || recorded === key;
+		return recorded === undefined
+			? unrecorded
+			: recorded === key;
 	};
 	const pnpmLocalBindings = (directories: readonly string[]) => {
 		const id = directories.join("\0");
@@ -1376,22 +1380,26 @@ export async function resolvePinnedRuntimeDependencies(
 						([name]) =>
 							metadata.peerDependencies?.[name] === undefined,
 					);
-					if (added.length > 0) {
+					if (added.length > 0)
 						metadata.peerDependencies = {
 							...metadata.peerDependencies,
 							...Object.fromEntries(added),
 						};
+					// pnpm merges an extension's peerDependenciesMeta on its own,
+					// also for a peer the manifest already declares.
+					const meta = Object.entries(
+						locked.peerDependenciesMeta,
+					).filter(
+						([name]) =>
+							metadata.peerDependencies?.[name] !== undefined &&
+							metadata.peerDependenciesMeta?.[name] ===
+								undefined,
+					);
+					if (meta.length > 0)
 						metadata.peerDependenciesMeta = {
-							...Object.fromEntries(
-								added.flatMap(([name]) =>
-									locked.peerDependenciesMeta[name]
-										? [[name, locked.peerDependenciesMeta[name]]]
-										: [],
-								),
-							),
 							...metadata.peerDependenciesMeta,
+							...Object.fromEntries(meta),
 						};
-					}
 				}
 
 				const children: Child[] = [];
@@ -1405,6 +1413,8 @@ export async function resolvePinnedRuntimeDependencies(
 						optional: boolean;
 						peer: boolean;
 						added?: true;
+						/** pnpm's key for the non-registry copy an added edge binds. */
+						lockedKey?: string;
 					}
 				>();
 				for (const [name, range] of Object.entries(
@@ -1451,12 +1461,16 @@ export async function resolvePinnedRuntimeDependencies(
 						const aliased = locked.slice(
 							locked.lastIndexOf("@") + 1,
 						);
+						const registry =
+							semver.valid(locked) ||
+							(locked.lastIndexOf("@") > 0 &&
+								semver.valid(aliased));
 						const range = semver.valid(locked)
 							? locked
-							: locked.lastIndexOf("@") > 0 &&
-								  semver.valid(aliased)
+							: registry
 								? `npm:${locked}`
-								: // An installed owner reaches the copy pnpm linked.
+								: // An installed owner reaches the copy pnpm linked,
+									// which must be the one it recorded.
 									source.directory
 									? "*"
 									: undefined;
@@ -1469,11 +1483,17 @@ export async function resolvePinnedRuntimeDependencies(
 							optional,
 							peer: false,
 							added: true,
+							...(registry
+								? {}
+								: { lockedKey: `${name}@${locked}` }),
 						});
 					}
-				for (const [name, { range, optional, peer, added }] of [
-					...ranges,
-				].sort(([a], [b]) => compareNames(a, b))) {
+				for (const [
+					name,
+					{ range, optional, peer, added, lockedKey },
+				] of [...ranges].sort(([a], [b]) =>
+					compareNames(a, b),
+				)) {
 					let override: ReturnType<
 						ApplicationOverrides["forDependency"]
 					>;
@@ -1821,6 +1841,13 @@ export async function resolvePinnedRuntimeDependencies(
 								  (!installed.local || includeLocal || inBundle)
 								? { ...installed, version: installed.version }
 								: undefined;
+					// The lookup can pass the copy pnpm skipped and reach another.
+					if (
+						child &&
+						lockedKey &&
+						!(await holdsPnpmKey(child, lockedKey, false))
+					)
+						child = undefined;
 					if (child && inBundle)
 						child = {
 							...child,
@@ -1878,6 +1905,11 @@ export async function resolvePinnedRuntimeDependencies(
 						child = undefined;
 					if (!child) {
 						if (peer && optional && !pinned) continue;
+						// pnpm locked a source the registry does not serve.
+						if (lockedKey) {
+							if (optional) continue;
+							throw unresolved(name, packageName, range);
+						}
 						if (
 							requirement.local ||
 							(source.directory &&

@@ -4,6 +4,7 @@ import {
 	rm,
 	symlink,
 	writeFile,
+	lstat,
 	realpath,
 	rename,
 	utimes,
@@ -22744,12 +22745,17 @@ try {
 							[`native@${native}`]: {},
 						},
 					});
+				// Whole seconds, which every file system stores exactly.
+				const start =
+					Math.floor(Date.now() / 1_000) * 1_000 - 100_000;
 				const at = (seconds: number) =>
-					new Date(Date.now() - 100_000 + seconds * 1_000);
+					new Date(start + seconds * 1_000);
+				// The project's replacement keeps this exact time.
+				const kept = at(10);
 				await writeFile(storeLock, record("1.0.0"));
 				await utimes(storeLock, at(0), at(0));
 				await writeFile(projectLock, record("2.0.0"));
-				await utimes(projectLock, at(10), at(10));
+				await utimes(projectLock, kept, kept);
 				let replaced = 0;
 				prototype.readFile = async function (
 					this: unknown,
@@ -22767,7 +22773,7 @@ try {
 						const target =
 							path === "store" ? storeLock : projectLock;
 						const time =
-							path === "store" ? at(20 + replaced) : at(10);
+							path === "store" ? at(20 + replaced) : kept;
 						await writeFile(`${target}.new`, record("3.0.0"));
 						await utimes(`${target}.new`, time, time);
 						await rename(`${target}.new`, target);
@@ -22776,6 +22782,10 @@ try {
 				};
 				const bindings = await readPnpmLocalBindings(modules);
 				expect(replaced).toBe(replacements);
+				if (path !== "store")
+					expect((await lstat(projectLock)).mtimeMs).toBe(
+						kept.getTime(),
+					);
 				expect(
 					bindings.registryPin(
 						{
@@ -23329,4 +23339,130 @@ try {
 			}
 		},
 	);
+
+	it("keeps the optional flag that pnpm's lockfile adds to a declared peer", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-pnpm-peer-meta-")),
+		);
+		try {
+			// An extension marks the declared peer optional; pnpm records it on
+			// the package's row, and installed no provider.
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { carrier: "1.0.0" } },
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					peerDependencies: { api: "^1.0.0" },
+				},
+			});
+			await mkdir(join(root, "node_modules/.pnpm"));
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: {
+						"carrier@1.0.0": ["node_modules/carrier"],
+					},
+				}),
+			);
+			await writeFile(
+				join(root, "node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					lockfileVersion: "9.0",
+					packages: {
+						"carrier@1.0.0": {
+							resolution: {},
+							peerDependencies: { api: "^1.0.0" },
+							peerDependenciesMeta: { api: { optional: true } },
+						},
+					},
+					snapshots: { "carrier@1.0.0": {} },
+				}),
+			);
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier"]),
+				registryStub(),
+			);
+			expect(graph).toMatchObject([
+				{
+					name: "carrier",
+					peerDependenciesMeta: { api: { optional: true } },
+				},
+			]);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not bind another package's copy to an edge that pnpm locked from an archive", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-pnpm-added-archive-"),
+			),
+		);
+		try {
+			// pnpm skipped carrier's added helper archive here; the app's own
+			// registry helper is another package.
+			await writeManifests(root, {
+				"": {
+					name: "app",
+					dependencies: { carrier: "1.0.0", helper: "9.0.0" },
+				},
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+				},
+				"node_modules/helper": {
+					name: "helper",
+					version: "9.0.0",
+				},
+			});
+			await mkdir(join(root, "node_modules/.pnpm"));
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: {
+						"carrier@1.0.0": ["node_modules/carrier"],
+						"helper@9.0.0": ["node_modules/helper"],
+					},
+				}),
+			);
+			const archive = "helper@file:vendor/helper.tgz";
+			await writeFile(
+				join(root, "node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					lockfileVersion: "9.0",
+					packages: {
+						"carrier@1.0.0": { resolution: {} },
+						"helper@9.0.0": { resolution: {} },
+						[archive]: {
+							resolution: { tarball: "file:vendor/helper.tgz" },
+							version: "1.0.0",
+						},
+					},
+					snapshots: {
+						"carrier@1.0.0": {
+							optionalDependencies: {
+								helper: "file:vendor/helper.tgz",
+							},
+						},
+						"helper@9.0.0": {},
+						[archive]: { optional: true },
+					},
+				}),
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier", "helper"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "carrier"),
+			).not.toHaveProperty("optionalDependencies");
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 });

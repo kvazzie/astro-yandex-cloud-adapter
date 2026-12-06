@@ -3105,6 +3105,12 @@ describe("install registry metadata", () => {
 				environment: "./${NPM_CONFIG_WORKSPACE}/rc",
 				applied: true,
 			},
+			// npm reads an escaped reference as written, once.
+			{
+				project: undefined,
+				environment: "./\\${CONFIG_DIR}/rc",
+				applied: false,
+			},
 		])(
 			"reads the cutoff from the user config that a workspace names ($project, environment: $environment)",
 			async ({ project: named, environment, applied }) => {
@@ -3117,6 +3123,7 @@ describe("install registry metadata", () => {
 					if (environment) {
 						vi.stubEnv("NPM_CONFIG_USERCONFIG", environment);
 						vi.stubEnv("NPM_CONFIG_WORKSPACE", "config");
+						vi.stubEnv("CONFIG_DIR", "config");
 					}
 					const app = join(root, "app");
 					await mkdir(app);
@@ -3171,11 +3178,21 @@ describe("install registry metadata", () => {
 									return Promise.reject(
 										new Error("Workspaces not supported"),
 									);
-								const named = Object.entries(env).find(
-									([name]) =>
-										name.toLowerCase() ===
-										"npm_config_userconfig",
-								)?.[1];
+								// npm expands the environment's references itself.
+								const named = Object.entries(env)
+									.find(
+										([name]) =>
+											name.toLowerCase() ===
+											"npm_config_userconfig",
+									)?.[1]
+									?.replace(
+										/(?<!\\)(\\*)\$\{([^${}]+)\}/g,
+										(written, escapes: string, name: string) =>
+											escapes.length % 2
+												? written.slice((escapes.length + 1) / 2)
+												: escapes.slice(escapes.length / 2) +
+													(env[name] ?? written),
+									);
 								const set =
 									named !== undefined &&
 									resolve(
