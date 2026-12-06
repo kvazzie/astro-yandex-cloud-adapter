@@ -1464,14 +1464,22 @@ export async function resolvePinnedRuntimeDependencies(
 							!declared.peer &&
 							optional &&
 							!declared.optional
-						)
-							ranges.set(name, {
-								range:
-									lockedRange(name, reference) ?? declared.range,
-								optional: true,
-								peer: false,
-								added: true,
-							});
+						) {
+							const superseding = lockedRange(name, reference);
+							// A folder, link or archive has no registry release to
+							// pin, and the manifest's range is no longer the request,
+							// so the optional edge stays absent, as where pnpm
+							// skipped it.
+							if (superseding === undefined) ranges.delete(name);
+							else
+								ranges.set(name, {
+									range: superseding,
+									optional: true,
+									peer: false,
+									added: true,
+								});
+							continue;
+						}
 						// A peer is in the ranges already; peer metadata alone makes
 						// no edge a peer, as pnpm's lockfile shows.
 						if (declared) continue;
@@ -1891,7 +1899,7 @@ export async function resolvePinnedRuntimeDependencies(
 					if (
 						child &&
 						pinned &&
-						(source.pnpm || optional || (!peer && added)) &&
+						(source.pnpm || optional || added) &&
 						!requirement.local &&
 						(child.version !== pinned.version ||
 							(child.registryName ?? name) !== pinned.name ||
