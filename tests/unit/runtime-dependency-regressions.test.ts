@@ -23,7 +23,10 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { resolvePinnedRuntimeDependencies } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency";
-import { ApplicationOverrides } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/.overrides.ts";
+import {
+	ApplicationOverrides,
+	applicationDependencyRequirement,
+} from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/.overrides.ts";
 import {
 	externalBundledPeers,
 	installedFromArchive,
@@ -42,6 +45,7 @@ import {
 } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
 import {
 	createNpmOriginReader,
+	inspectInstalledSource,
 	pnpmPatched,
 	readInstallationManagers,
 	readPnpmHoistedLocators,
@@ -5611,6 +5615,24 @@ describe("runtime dependency regressions", () => {
 			},
 			origin: `gist:abc123#${"b".repeat(40)}`,
 		},
+		// pnpm 10.34.9's hosted-git-info builds these tarballs for a public
+		// repository's commit and marks the record gitHosted.
+		{
+			key: `leaf@https://bitbucket.org/team/leaf/get/${"c".repeat(40)}.tar.gz`,
+			resolution: {
+				tarball: `https://bitbucket.org/team/leaf/get/${"c".repeat(40)}.tar.gz`,
+				gitHosted: true,
+			},
+			origin: `bitbucket:team/leaf#${"c".repeat(40)}`,
+		},
+		{
+			key: `leaf@https://gitlab.com/api/v4/projects/team%2Fleaf/repository/archive.tar.gz?sha=${"d".repeat(40)}`,
+			resolution: {
+				tarball: `https://gitlab.com/api/v4/projects/team%2Fleaf/repository/archive.tar.gz?sha=${"d".repeat(40)}`,
+				gitHosted: true,
+			},
+			origin: `gitlab:team/leaf#${"d".repeat(40)}`,
+		},
 	])(
 		"names pnpm's Git origin as npm reads it: $origin",
 		async ({ key, resolution, origin }) => {
@@ -5652,6 +5674,41 @@ describe("runtime dependency regressions", () => {
 			}
 		},
 	);
+
+	it("reads a package named constructor only from the field that declares it", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-own-declaration-")),
+		);
+		try {
+			const application = {
+				name: "app",
+				dependencies: {
+					constructor: "file:./vendor/constructor.tgz",
+				},
+				optionalDependencies: { other: "1.0.0" },
+			};
+			await writeManifests(root, {
+				"": application,
+				"node_modules/constructor": {
+					name: "constructor",
+					version: "1.0.0",
+				},
+			});
+			expect(
+				applicationDependencyRequirement(
+					application,
+					"constructor",
+				),
+			).toBe("file:./vendor/constructor.tgz");
+			const source = await inspectInstalledSource(
+				join(root, "package.json"),
+				"constructor",
+			);
+			expect(source?.local).toBe(true);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 
 	it.each(["hoisted", "isolated"] as const)(
 		"locates pnpm %s packages beside a custom virtual store",
