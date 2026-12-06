@@ -1358,9 +1358,12 @@ async function readPnpmLocalBindingsOnce(
 		// The lock may predate an edit to the owner's manifest. Its archive is
 		// current only when the declared file still resolves to it.
 		const requested = fileRequest(ownerBase(ownerKey));
+		// A folder name may end in parentheses, which the reference cannot
+		// tell from a peer suffix; the package's resolution keeps the folder.
 		const recorded = resolve(
 			lockRoot,
-			withoutPeers(spec).slice("file:".length),
+			packageDirectory(childKey) ??
+				withoutPeers(spec).slice("file:".length),
 		);
 		return typeof requested === "object"
 			? workspaceProject(recorded, child, requested)

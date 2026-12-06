@@ -639,7 +639,8 @@ async function selectBefore(
 			appRoot,
 			SELECTION_FIELDS,
 		).then(selectionRows);
-	// A version unpublished since it was listed leaves the others.
+	// A version unpublished since it was listed leaves the others (E404); a
+	// registry without a time map leaves npm view's answer empty.
 	const readTime = (version: string) =>
 		requestMetadata<Record<string, string>>(
 			packageName,
@@ -647,6 +648,7 @@ async function selectBefore(
 			appRoot,
 			["time"],
 		).catch((cause: unknown) => {
+			if (cause instanceof EmptyAnswer) return {};
 			throw cause instanceof RegistryNotFound
 				? changed()
 				: cause;
@@ -1167,10 +1169,12 @@ async function configuredTagName(
 			appRoot,
 		);
 		// npm keeps any configured value, even one that is no valid dist-tag
-		// name such as ^1.0.0; only a one-word answer is npm config's own.
+		// name such as ^1.0.0 or >=1 <2; otherwise only a one-word answer is
+		// npm config's own.
 		const name = stdout.trim();
 		return name !== "" &&
-			!/\s/.test(name) &&
+			(!/\s/.test(name) ||
+				semver.validRange(name, { loose: true }) !== null) &&
 			!/^[[{"]/.test(name)
 			? name
 			: undefined;
@@ -1286,6 +1290,9 @@ export class NoEligibleVersion extends Error {}
 /** npm view's E404: the registry serves no such package or version. */
 export class RegistryNotFound extends NoEligibleVersion {}
 
+/** npm view succeeded but printed nothing: no match for a tag, or no field. */
+class EmptyAnswer extends RegistryNotFound {}
+
 async function requestMetadata<T>(
 	packageName: string,
 	requirement: string,
@@ -1325,9 +1332,11 @@ async function requestMetadata<T>(
 		} catch {
 			code = undefined;
 		}
-		throw empty || code === "E404"
-			? new RegistryNotFound(message)
-			: new Error(message);
+		throw empty
+			? new EmptyAnswer(message)
+			: code === "E404"
+				? new RegistryNotFound(message)
+				: new Error(message);
 	}
 }
 
