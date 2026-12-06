@@ -153,3 +153,41 @@ describe("staged lockfile for a bundled child", () => {
 		).not.toContain("child");
 	});
 });
+
+// An npm alias keeps its target's name in the root's specs and in its row.
+describe("staged lockfile for a root alias", () => {
+	it("writes npm:real-package@1.2.0 for the alias slot", () => {
+		const graph: ResolvedRuntimeDependency[] = [
+			{
+				name: "alias",
+				registryName: "real-package",
+				location: "node_modules/alias",
+				version: "1.2.0",
+			},
+		];
+		const manifest = JSON.parse(
+			stagedFormatter.formatFunctionPackageJson(graph),
+		) as { dependencies?: Record<string, string> };
+		const lockfile = JSON.parse(
+			stagedFormatter.formatNpmLockfile(graph),
+		) as {
+			packages?: Record<
+				string,
+				{
+					name?: string;
+					version?: string;
+					dependencies?: Record<string, string>;
+				}
+			>;
+		};
+		expect(manifest.dependencies).toEqual({
+			alias: "npm:real-package@1.2.0",
+		});
+		expect(lockfile.packages?.[""]?.dependencies).toEqual({
+			alias: "npm:real-package@1.2.0",
+		});
+		expect(
+			lockfile.packages?.["node_modules/alias"],
+		).toMatchObject({ name: "real-package", version: "1.2.0" });
+	});
+});
