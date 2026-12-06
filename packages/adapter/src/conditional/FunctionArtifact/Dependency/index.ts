@@ -2435,14 +2435,18 @@ export async function resolvePinnedRuntimeDependencies(
 			roots.push(
 				await place(name, {
 					...source,
-					overrides: overrides.forDependency(
-						name,
-						applicationDependencyRequirement(
-							application,
-							name,
-							developmentFirst(source.location),
-						) ?? source.version,
-					).context,
+					// npm's overrides say nothing about a slot pnpm installed.
+					overrides:
+						installationManager(source.location) === "pnpm"
+							? overrides
+							: overrides.forDependency(
+									name,
+									applicationDependencyRequirement(
+										application,
+										name,
+										developmentFirst(source.location),
+									) ?? source.version,
+								).context,
 				}),
 			);
 		}

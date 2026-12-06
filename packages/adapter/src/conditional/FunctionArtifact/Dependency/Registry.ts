@@ -647,17 +647,18 @@ async function selectBefore(
 	// A version unpublished since it was listed leaves the others (E404); a
 	// registry without a time map leaves npm view's answer empty.
 	const readTime = (version: string) =>
-		requestMetadata<Record<string, string>>(
-			packageName,
-			version,
-			appRoot,
-			["time"],
-		).catch((cause: unknown) => {
-			if (cause instanceof EmptyAnswer) return {};
-			throw cause instanceof RegistryNotFound
-				? changed()
-				: cause;
-		});
+		requestMetadata<
+			Record<string, string> | Record<string, string>[]
+		>(packageName, version, appRoot, ["time"]).then(
+			// npm 12 wraps even one version's answer in an array.
+			(value) => [value].flat()[0] ?? {},
+			(cause: unknown) => {
+				if (cause instanceof EmptyAnswer) return {};
+				throw cause instanceof RegistryNotFound
+					? changed()
+					: cause;
+			},
+		);
 	// npm view name@* reads the configured tag's row, with the packument's
 	// tags and times once; a package without that tag reports E404.
 	const head = await requestMetadata<unknown>(
