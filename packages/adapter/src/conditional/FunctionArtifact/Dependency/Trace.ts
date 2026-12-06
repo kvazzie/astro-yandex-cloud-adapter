@@ -714,7 +714,9 @@ export async function traceRuntimeDependencies(
     const pinned = fixed ? { fixed: true as const } : {};
     // The artifact moves the server output to another machine, where a
     // server file's lookup from a fixed build path finds nothing.
-    if (fixed && inServer(parent)) fixedLoads.push({ parent, specifier, base });
+    // A builtin loads without the base.
+    if (fixed && inServer(parent) && !isBuiltin(specifier))
+      fixedLoads.push({ parent, specifier, base });
     const name = barePackageName(specifier);
     const record = name !== undefined && inServer(parent);
     // An imports map can name a fixed external package that nft cannot
@@ -1564,6 +1566,38 @@ function createRequireBases(
       : key && staticText(key);
   };
   const creators = new Set<unknown>(["createRequire"]);
+  // Declarations that bind node:module, or its createRequire, by name.
+  const fromModule = new Set<SyntaxNode>();
+  const isModuleRequest = (node: SyntaxNode | undefined): boolean => {
+    if (node?.type === "AwaitExpression")
+      return isModuleRequest(node.argument as SyntaxNode);
+    const source =
+      node?.type === "ImportExpression"
+        ? (node.source as SyntaxNode)
+        : node?.type === "CallExpression" &&
+            (node.callee as SyntaxNode).type === "Identifier" &&
+            (node.callee as SyntaxNode).name === "require"
+          ? (node.arguments as SyntaxNode[])[0]
+          : undefined;
+    const value = source && staticText(source);
+    return value === "module" || value === "node:module";
+  };
+  walk(program, (node) => {
+    if (node.type === "ImportDeclaration") {
+      if (
+        isModuleRequest({
+          type: "ImportExpression",
+          source: node.source,
+        } as SyntaxNode)
+      )
+        for (const specifier of node.specifiers as SyntaxNode[])
+          fromModule.add(specifier);
+    } else if (
+      node.type === "VariableDeclarator" &&
+      isModuleRequest(node.init as SyntaxNode | undefined)
+    )
+      fromModule.add(node);
+  });
   walk(program, (node) => {
     const local = (node.local ?? node.value) as SyntaxNode | undefined;
     if (
@@ -1653,6 +1687,18 @@ function createRequireBases(
       )
     );
   };
+  // Whether a createRequire call is node:module's, as imported, required, or
+  // reached through the module object.
+  const fromNodeModule = (callee: SyntaxNode): boolean => {
+    const bound = (identifier: SyntaxNode) =>
+      [...(declarations(identifier.name, scopeOf.get(identifier)) ?? [])].some(
+        (declaration) => fromModule.has(declaration),
+      );
+    if (callee.type === "Identifier") return bound(callee);
+    if (callee.type !== "MemberExpression") return false;
+    const object = callee.object as SyntaxNode;
+    return object.type === "Identifier" ? bound(object) : isModuleRequest(object);
+  };
   const { root } = parse(parent);
   const elsewhere = join(root, "relocated", relative(root, parent));
   // Each createRequire result's base, by the declaration that names it.
@@ -1675,8 +1721,10 @@ function createRequireBases(
     } catch {
       base = parent;
     }
-    // A base that does not move with the module names the build machine's path.
+    // A base that does not move with the module names the build machine's
+    // path, when Node's own createRequire takes it.
     const fixed =
+      fromNodeModule(init.callee as SyntaxNode) &&
       evaluated !== undefined &&
       isAbsolute(base) &&
       evaluated === evaluateAt(elsewhere, argument);

@@ -692,11 +692,14 @@ async function verifyTracedFilesArePacked(
 			const { main } = JSON.parse(stripJsonBom(manifest)) as {
 				main?: unknown;
 			};
-			return (
-				typeof main === "string" &&
-				main !== "" &&
-				names(posix.normalize(posix.join(reached, main)))
-			);
+			if (typeof main !== "string" || main === "") return false;
+			const target = posix.normalize(posix.join(reached, main));
+			// A main that ends in "/" names a folder, which loads its index.
+			return target.endsWith("/")
+				? /^\/index\.(?:js|json|node)$/.test(
+						expected.slice(target.length - 1),
+					) && expected.startsWith(target)
+				: names(target);
 		} catch {
 			return false;
 		}

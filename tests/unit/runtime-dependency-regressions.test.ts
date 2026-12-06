@@ -23560,12 +23560,14 @@ try {
 
 	it.each([
 		{ main: "../target/index.cjs", accepted: true },
+		// A main that ends in "/" names the folder, which loads its index.
+		{ main: "../target/", accepted: true, index: "index.js" },
 		// Node adds .js, .json or .node to a main, never .cjs; the link that
 		// would answer is not packed.
 		{ main: "../target/index", accepted: false },
 	])(
 		"checks a folder main of $main against the extensions require adds",
-		async ({ main, accepted }) => {
+		async ({ main, accepted, ...row }) => {
 			const root = await realpath(
 				await mkdtemp(join(tmpdir(), "yandex-main-extension-")),
 			);
@@ -23593,10 +23595,16 @@ try {
 					"require('../entry');",
 				);
 				await writeFile(join(folder("target"), "index.cjs"), "");
-				await symlink(
-					"index.cjs",
-					join(folder("target"), "index"),
-				);
+				if ("index" in row)
+					await writeFile(
+						join(folder("target"), row.index!),
+						"",
+					);
+				else
+					await symlink(
+						"index.cjs",
+						join(folder("target"), "index"),
+					);
 				const output = join(root, "server");
 				await mkdir(output);
 				const trace = await traceRuntimeDependencies(
@@ -24102,6 +24110,151 @@ try {
 			expect(
 				graph.find(({ name }) => name === "carrier"),
 			).toMatchObject({ peerDependencies: { api: "2.0.0" } });
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each([
+		// A builtin loads without the base.
+		{
+			code: "const load = createRequire(FIXED); load('node:fs');",
+			rejected: false,
+		},
+		// An object's own createRequire method is not Node's.
+		{
+			code: "const local = { createRequire: () => require }; const load = local.createRequire(FIXED); load('leaf'); require('leaf');",
+			rejected: false,
+		},
+		{
+			code: "const load = Module.createRequire(FIXED); load('leaf');",
+			rejected: true,
+		},
+		{
+			code: "const load = createRequire(FIXED); load('leaf');",
+			rejected: true,
+		},
+	])(
+		"checks a server file's fixed createRequire base: $code",
+		async ({ code, rejected }) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-fixed-base-factory-"),
+				),
+			);
+			try {
+				await writeManifests(root, {
+					"node_modules/leaf": {
+						name: "leaf",
+						version: "1.0.0",
+					},
+				});
+				await writeFile(
+					join(root, "node_modules/leaf/index.js"),
+					"",
+				);
+				const output = join(root, "server");
+				await mkdir(output);
+				const tracing = traceRuntimeDependencies(
+					[
+						{
+							path: "index.cjs",
+							contents: [
+								"const Module = require('node:module');",
+								"const { createRequire } = require('node:module');",
+								code.replace(
+									"FIXED",
+									JSON.stringify(join(output, "base.cjs")),
+								),
+							].join("\n"),
+						},
+					],
+					pathToFileURL(`${output}/`),
+				);
+				if (rejected)
+					await expect(tracing).rejects.toThrow(
+						/a path on the build machine/,
+					);
+				else await expect(tracing).resolves.toBeDefined();
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("keeps the peers of pnpm's skipped variant beside an unrecorded copy of the same version", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-pnpm-unrecorded-ancestor-"),
+			),
+		);
+		try {
+			// No manager records the outer native, which loads peer 1.
+			await writeManifests(root, {
+				"": { name: "outer" },
+				"node_modules/native": {
+					name: "native",
+					version: "1.0.0",
+					peerDependencies: { peer: "*" },
+				},
+				"node_modules/peer": { name: "peer", version: "1.0.0" },
+				app: { name: "app", dependencies: { carrier: "1.0.0" } },
+				"app/node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					optionalDependencies: { native: "^1.0.0" },
+				},
+			});
+			await mkdir(join(root, "app/node_modules/.pnpm"));
+			await writeFile(
+				join(root, "app/node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: {
+						"carrier@1.0.0": ["node_modules/carrier"],
+					},
+				}),
+			);
+			await writeFile(
+				join(root, "app/node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					lockfileVersion: "9.0",
+					packages: {
+						"carrier@1.0.0": { resolution: {} },
+						"native@1.0.0": { resolution: {} },
+						"peer@2.0.0": { resolution: {} },
+					},
+					snapshots: {
+						"carrier@1.0.0": {
+							optionalDependencies: {
+								native: "1.0.0(peer@2.0.0)",
+							},
+						},
+						"native@1.0.0(peer@2.0.0)": {
+							dependencies: { peer: "2.0.0" },
+							optional: true,
+						},
+						"peer@2.0.0": { optional: true },
+					},
+				}),
+			);
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/app/`),
+				new Set(["carrier"]),
+				{
+					resolve: (name, version) =>
+						Promise.resolve({
+							name,
+							version,
+							...(name === "native"
+								? { peerDependencies: { peer: "*" } }
+								: {}),
+						}),
+				},
+			);
+			expect(
+				graph.find(({ name }) => name === "peer"),
+			).toMatchObject({ version: "2.0.0" });
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}

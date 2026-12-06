@@ -315,7 +315,8 @@ export async function resolvePinnedRuntimeDependencies(
 		if (!source.directory) return true;
 		const location = source.location ?? source.directory;
 		const installation = installedAt(location);
-		if (!installation) return true;
+		// A copy no manager records shows no peers either.
+		if (!installation) return withoutPeers(key) === key;
 		// Another manager installed this copy, with its own peers.
 		if (installation.manager !== "pnpm")
 			return withoutPeers(key) === key;
