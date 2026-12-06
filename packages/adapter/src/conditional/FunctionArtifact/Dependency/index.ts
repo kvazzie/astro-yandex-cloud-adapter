@@ -1444,8 +1444,13 @@ export async function resolvePinnedRuntimeDependencies(
 					for (const [name, { optional, reference }] of (
 						await pnpmLocalBindings(pnpmDirectories)
 					).lockedNames(pnpmOwner)) {
+						const declared = ranges.get(name);
+						// pnpm makes an edge optional that an extension lists as
+						// optional, also beside the manifest's own entry.
+						if (declared && !declared.peer && optional)
+							ranges.set(name, { ...declared, optional: true });
 						if (
-							ranges.has(name) ||
+							declared ||
 							metadata.peerDependenciesMeta?.[name] !== undefined
 						)
 							continue;
@@ -1944,9 +1949,9 @@ export async function resolvePinnedRuntimeDependencies(
 								// npm installs the owner without an optional dependency that
 								// the registry does not serve, or that its cutoff rules out;
 								// any other failure still stops.
+								// An optional peer whose pinned release is gone stays absent.
 								if (
 									optional &&
-									!peer &&
 									cause instanceof NoEligibleVersion
 								)
 									continue;

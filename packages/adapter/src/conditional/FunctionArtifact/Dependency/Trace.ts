@@ -127,6 +127,15 @@ export async function traceRuntimeDependencies(
     }
     return identity;
   };
+  const within = (directory: string, path: string) => {
+    const local = relative(directory, path);
+    return (
+      local !== "" &&
+      local !== ".." &&
+      !local.startsWith(`..${sep}`) &&
+      !isAbsolute(local)
+    );
+  };
   const inServer = (path: string) => {
     const local = relative(server, path);
     return (
@@ -664,6 +673,8 @@ export async function traceRuntimeDependencies(
       if (dirname(directory) === directory) return undefined;
     }
   };
+  // Server files that look requests up from a build path.
+  const fixedLoads: { parent: string; specifier: string; base: string }[] = [];
   // Module loads go through resolve; assets read through new URL() do not.
   const moduleEdges = new Map<string, Set<string>>();
   const esmTargets = new Set<string>();
@@ -710,6 +721,10 @@ export async function traceRuntimeDependencies(
       throw new Error(`Invalid module specifier ${specifier}`);
     // A lookup from a literal build path stays there after deployment.
     const pinned = fixed ? { fixed: true as const } : {};
+    // The server output moves with the artifact; a server file's lookup from
+    // its build path finds nothing after deployment.
+    if (fixed && inServer(parent) && within(dirname(server), base))
+      fixedLoads.push({ parent, specifier, base });
     const name = barePackageName(specifier);
     const record = name !== undefined && inServer(parent);
     // An imports map can name a fixed external package that nft cannot
@@ -1138,6 +1153,11 @@ export async function traceRuntimeDependencies(
   const packages = new Set(
     imports.filter(({ parent }) => modules.has(parent)).map(({ name }) => name),
   );
+  for (const { parent, specifier, base } of fixedLoads)
+    if (modules.has(await canonical(parent)))
+      throw new Error(
+        `${parent} loads "${specifier}" through createRequire(${JSON.stringify(base)}), a path on the build machine that the deployed Function Artifact does not have. Derive the base from import.meta.url or __filename instead.`,
+      );
   for (const [parent, { assets = new Set<string>() }] of cache.analysisCache ?? [])
     for (const asset of assets)
       loads.push({

@@ -3125,6 +3125,16 @@ describe("install registry metadata", () => {
 				applied: false,
 				variables: { RC: "${PROFILE}", PROFILE: "config" },
 			},
+			// A workspace variable expanded here stays one pass deep for npm.
+			{
+				project: undefined,
+				environment: "./${NPM_CONFIG_WORKSPACE}/rc",
+				applied: false,
+				variables: {
+					WORKSPACE_VALUE: "${PROFILE}",
+					PROFILE: "config",
+				},
+			},
 		])(
 			"reads the cutoff from the user config that a workspace names ($project, environment: $environment)",
 			async ({
@@ -3150,7 +3160,10 @@ describe("install registry metadata", () => {
 						if (value !== undefined) vi.stubEnv(name, value);
 					if (environment) {
 						vi.stubEnv("NPM_CONFIG_USERCONFIG", environment);
-						vi.stubEnv("NPM_CONFIG_WORKSPACE", "config");
+						vi.stubEnv(
+							"NPM_CONFIG_WORKSPACE",
+							variables?.WORKSPACE_VALUE ?? "config",
+						);
 						vi.stubEnv("CONFIG_DIR", "config");
 					}
 					const app = join(root, "app");

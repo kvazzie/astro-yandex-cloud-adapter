@@ -23635,7 +23635,7 @@ try {
 		},
 	);
 
-	it("records a self-reference that createRequire makes from the build machine's path", async () => {
+	it("rejects a server file's createRequire base on the build machine's path", async () => {
 		const root = await realpath(
 			await mkdtemp(
 				join(tmpdir(), "yandex-fixed-self-reference-"),
@@ -23644,7 +23644,7 @@ try {
 		try {
 			const output = join(root, "server");
 			await mkdir(output);
-			const trace = await traceRuntimeDependencies(
+			const tracing = traceRuntimeDependencies(
 				[
 					{
 						path: "package.json",
@@ -23665,9 +23665,11 @@ try {
 				],
 				pathToFileURL(`${output}/`),
 			);
-			// After deployment that path does not exist, so the name is no
-			// self-reference there.
-			expect(trace.packages).toEqual(new Set(["app"]));
+			// After deployment that path does not exist, whatever package an
+			// installed namesake would supply.
+			await expect(tracing).rejects.toThrow(
+				/a path on the build machine that the deployed Function Artifact does not have/,
+			);
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}
@@ -23732,6 +23734,124 @@ try {
 			expect(
 				graph.find(({ name }) => name === "carrier"),
 			).toMatchObject({ peerDependencies: { api: "2.0.0" } });
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps a dependency optional that pnpm's lockfile lists as optional", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-pnpm-optional-flag-"),
+			),
+		);
+		try {
+			// An extension lists helper as optional beside the manifest's own
+			// entry; pnpm skipped the pinned helper on this platform.
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { carrier: "1.0.0" } },
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					dependencies: { helper: "^1.0.0" },
+				},
+			});
+			await mkdir(join(root, "node_modules/.pnpm"));
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: {
+						"carrier@1.0.0": ["node_modules/carrier"],
+					},
+				}),
+			);
+			await writeFile(
+				join(root, "node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					lockfileVersion: "9.0",
+					packages: {
+						"carrier@1.0.0": { resolution: {} },
+						"helper@1.2.0": { resolution: {}, os: ["darwin"] },
+					},
+					snapshots: {
+						"carrier@1.0.0": {
+							optionalDependencies: { helper: "1.2.0" },
+						},
+						"helper@1.2.0": { optional: true },
+					},
+				}),
+			);
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "carrier"),
+			).toMatchObject({
+				optionalDependencies: { helper: "1.2.0" },
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("leaves out an optional peer whose pinned release the registry no longer serves", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-pnpm-gone-peer-")),
+		);
+		try {
+			await writeManifests(root, {
+				"": { name: "app", dependencies: { carrier: "1.0.0" } },
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					peerDependencies: { api: "*" },
+					peerDependenciesMeta: { api: { optional: true } },
+				},
+			});
+			await mkdir(join(root, "node_modules/.pnpm"));
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: {
+						"carrier@1.0.0(api@2.0.0)": ["node_modules/carrier"],
+					},
+				}),
+			);
+			await writeFile(
+				join(root, "node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					lockfileVersion: "9.0",
+					packages: {
+						"carrier@1.0.0": { resolution: {} },
+						"api@2.0.0": { resolution: {}, os: ["darwin"] },
+					},
+					snapshots: {
+						"carrier@1.0.0(api@2.0.0)": {
+							dependencies: { api: "2.0.0" },
+						},
+						"api@2.0.0": { optional: true },
+					},
+				}),
+			);
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier"]),
+				{
+					resolve: (name, version) =>
+						name === "api"
+							? Promise.reject(
+									new NoEligibleVersion(
+										`${name}@${version} is gone`,
+									),
+								)
+							: Promise.resolve({ name, version }),
+				},
+			);
+			expect(graph.map(({ name }) => name)).toEqual(["carrier"]);
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}

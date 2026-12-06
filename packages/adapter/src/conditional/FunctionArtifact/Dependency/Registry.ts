@@ -546,6 +546,7 @@ async function configuredBefore(
 											value,
 											process.env,
 											workspace,
+											true,
 										)
 									: value,
 							],
@@ -583,7 +584,7 @@ async function configuredBefore(
 					// the workspace variables left out here.
 					const path = inEnvironment(key)
 						? undefined
-						: npmrcValue(project, key, workspace);
+						: npmrcValue(project, key, workspace, true);
 					return path ? [[`npm_config_${key}`, path]] : [];
 				}),
 			]) as NodeJS.ProcessEnv,
@@ -676,6 +677,7 @@ function npmrcValue(
 	key: string,
 	// The references to expand; npm expands every one in its own read.
 	only?: (name: string) => boolean,
+	forwarded = false,
 ): string | undefined {
 	if (text === undefined) return undefined;
 	const unquote = (raw: string): string => {
@@ -707,7 +709,7 @@ function npmrcValue(
 	}
 	return found === undefined
 		? undefined
-		: expandReferences(found, process.env, only);
+		: expandReferences(found, process.env, only, forwarded);
 }
 
 /**
@@ -720,6 +722,10 @@ function expandReferences(
 	// Expands only these names, leaving every other reference and its
 	// escapes as written.
 	only: (name: string) => boolean = () => true,
+	// The result goes to npm, which expands references again: a value
+	// substituted here keeps any reference in it literal, as npm's one pass
+	// would.
+	forwarded = false,
 ): string {
 	return value.replace(
 		/(?<!\\)(\\*)\$\{([^${}]+)\}/g,
@@ -729,7 +735,11 @@ function expandReferences(
 				: escapes.length % 2
 					? written.slice((escapes.length + 1) / 2)
 					: escapes.slice(escapes.length / 2) +
-						(env[name] ?? `\${${name}}`),
+						(env[name] === undefined
+							? `\${${name}}`
+							: forwarded
+								? env[name].replace(/\$\{/g, "\\${")
+								: env[name]),
 	);
 }
 
