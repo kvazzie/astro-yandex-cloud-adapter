@@ -1611,37 +1611,43 @@ describe("install registry metadata", () => {
 		},
 	);
 
-	it("does not take latest for a configured tag value that is no dist-tag name", async () => {
-		// npm 10.9 with tag=^1.0.0: npm view reads the value as a range and
-		// reports 1.2.0, which latest also names.
-		const tags = { latest: "1.2.0" };
-		const configured = { version: "1.2.0", "dist-tags": tags };
-		const rows = ["1.2.0", "2.0.0"].map((version) => ({
-			version,
-			"dist-tags": tags,
-		}));
-		command.mockImplementation((_file: string, args: string[]) =>
-			Promise.resolve({
-				stdout:
-					args[0] === "config"
-						? "^1.0.0\n"
-						: JSON.stringify(
-								tagRead(args) || args.includes("child@*")
-									? configured
-									: args.includes("child@>=0.0.0")
-										? rows
-										: rows.find((row) =>
-												args.includes(`child@${row.version}`),
-											),
-							),
-			}),
-		);
-		await expect(
-			npmRegistry.resolve("child", "*"),
-		).resolves.toMatchObject({
-			version: "2.0.0",
-		});
-	});
+	it.each(["^1.0.0", ">=1 <2"])(
+		"does not take latest for a configured tag value %s that is no dist-tag name",
+		async (value) => {
+			// npm 10.9 with tag=^1.0.0: npm view reads the value as a range and
+			// reports 1.2.0, which latest also names.
+			const tags = { latest: "1.2.0" };
+			const configured = { version: "1.2.0", "dist-tags": tags };
+			const rows = ["1.2.0", "2.0.0"].map((version) => ({
+				version,
+				"dist-tags": tags,
+			}));
+			command.mockImplementation(
+				(_file: string, args: string[]) =>
+					Promise.resolve({
+						stdout:
+							args[0] === "config"
+								? `${value}\n`
+								: JSON.stringify(
+										tagRead(args) || args.includes("child@*")
+											? configured
+											: args.includes("child@>=0.0.0")
+												? rows
+												: rows.find((row) =>
+														args.includes(
+															`child@${row.version}`,
+														),
+													),
+									),
+					}),
+			);
+			await expect(
+				npmRegistry.resolve("child", "*"),
+			).resolves.toMatchObject({
+				version: "2.0.0",
+			});
+		},
+	);
 
 	it("does not query npm view for a configured tag that is a range such as *", async () => {
 		const rows = ["1.0.0", "1.3.0"].map((version) => ({
@@ -2131,6 +2137,35 @@ describe("install registry metadata", () => {
 				stdout: JSON.stringify(value),
 				stderr: "",
 			});
+
+		it("selects a release from a registry that lists no publication times", async () => {
+			const row = {
+				version: "1.0.0",
+				"dist-tags": { latest: "1.0.0" },
+			};
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args[0] === "config")
+						return Promise.resolve({
+							stdout: `${args[2] === "before" ? cutoff.toString() : "latest"}\n`,
+							stderr: "",
+						});
+					const separator = args.indexOf("--");
+					const version = viewed(args[separator + 1]!);
+					// The head read times out, so the times are read alone.
+					if (version === "*")
+						return Promise.reject(new Error("ETIMEDOUT"));
+					// npm 10.9.0's view prints nothing for a field the
+					// packument lacks, and reports E404 only for no match.
+					if (args[separator + 2] === "time")
+						return Promise.resolve({ stdout: "", stderr: "" });
+					return reply(row);
+				},
+			);
+			await expect(
+				npmRegistry.resolve("child", "*"),
+			).resolves.toMatchObject({ version: "1.0.0" });
+		});
 
 		it("selects a prerelease tag target when the package has no stable release", async () => {
 			const tags = { latest: "1.0.0-beta.1" };
