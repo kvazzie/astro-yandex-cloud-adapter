@@ -24151,6 +24151,15 @@ try {
 			code: "const load = createRequire(FIXED); try { load('missing'); } catch { require('leaf'); }",
 			rejected: false,
 		},
+		// Only a change before the call changes what it uses.
+		{
+			code: "let api = require('node:module'); const load = api.createRequire(FIXED); api = {}; load('leaf');",
+			rejected: true,
+		},
+		{
+			code: "let load = createRequire(FIXED); load = require; load('leaf'); require('leaf');",
+			rejected: false,
+		},
 		// A binding given another value is no longer node:module.
 		{
 			code: "let api = require('node:module'); api = { createRequire: () => require }; const load = api.createRequire(FIXED); load('leaf'); require('leaf');",
@@ -24617,6 +24626,137 @@ try {
 			).toBe("2.0.0");
 		} finally {
 			prototype.readFile = readFile;
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("leaves out an optional archive that pnpm's extension puts in place of a declared range", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-pnpm-superseding-archive-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": {
+					name: "app",
+					dependencies: { carrier: "1.0.0", helper: "1.9.0" },
+				},
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+					dependencies: { helper: "^1.0.0" },
+				},
+				"node_modules/helper": {
+					name: "helper",
+					version: "1.9.0",
+				},
+			});
+			await mkdir(join(root, "node_modules/.pnpm"));
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: {
+						"carrier@1.0.0": ["node_modules/carrier"],
+						"helper@1.9.0": ["node_modules/helper"],
+					},
+				}),
+			);
+			await writeFile(
+				join(root, "node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					lockfileVersion: "9.0",
+					packages: {
+						"carrier@1.0.0": { resolution: {} },
+						"helper@1.9.0": { resolution: {} },
+					},
+					snapshots: {
+						"carrier@1.0.0": {
+							optionalDependencies: {
+								helper: "file:vendor/helper.tgz",
+							},
+						},
+						"helper@1.9.0": {},
+					},
+				}),
+			);
+			const graph = await resolveWithLocalSources(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier", "helper"]),
+				registryStub(),
+			);
+			const carrier = graph.find(
+				({ name }) => name === "carrier",
+			);
+			expect(carrier?.dependencies?.helper).toBeUndefined();
+			expect(
+				carrier?.optionalDependencies?.helper,
+			).toBeUndefined();
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("takes a required peer that pnpm's lockfile adds from its pin", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-pnpm-added-peer-pin-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": {
+					name: "app",
+					dependencies: { carrier: "1.0.0", api: "1.0.0" },
+				},
+				"node_modules/carrier": {
+					name: "carrier",
+					version: "1.0.0",
+				},
+				"node_modules/api": { name: "api", version: "1.0.0" },
+			});
+			await mkdir(join(root, "node_modules/.pnpm"));
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: {
+						"carrier@1.0.0(api@2.0.0)": ["node_modules/carrier"],
+						"api@1.0.0": ["node_modules/api"],
+					},
+				}),
+			);
+			await writeFile(
+				join(root, "node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					lockfileVersion: "9.0",
+					packages: {
+						"carrier@1.0.0": {
+							resolution: {},
+							peerDependencies: { api: "*" },
+						},
+						"api@1.0.0": { resolution: {} },
+						"api@2.0.0": { resolution: {} },
+					},
+					snapshots: {
+						"carrier@1.0.0(api@2.0.0)": {
+							dependencies: { api: "2.0.0" },
+						},
+						"api@1.0.0": {},
+						"api@2.0.0": {},
+					},
+				}),
+			);
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/`),
+				new Set(["carrier", "api"]),
+				registryStub(),
+			);
+			expect(
+				graph.find(({ name }) => name === "carrier"),
+			).toMatchObject({ peerDependencies: { api: "2.0.0" } });
+		} finally {
 			await rm(root, { recursive: true, force: true });
 		}
 	});

@@ -41,7 +41,7 @@ vi.mock("node:child_process", async (original) => {
 				args: string[],
 				options?: unknown,
 			) =>
-				file === process.execPath && args[0] === "-e"
+				file === process.execPath && args.includes("-e")
 					? promisify(actual.execFile)(
 							file,
 							args,
@@ -3035,6 +3035,86 @@ describe("install registry metadata", () => {
 				await rm(root, { recursive: true, force: true });
 			}
 		});
+
+		it.each([
+			// The temporary folder sits in a workspace whose config names a shell
+			// that does not exist.
+			{ setting: "TMPDIR" },
+			// Node may default to ES modules for code it is given.
+			{ setting: "NODE_OPTIONS" },
+		])(
+			"finds npm and its cutoff under the $setting setting",
+			async ({ setting }) => {
+				const root = await realpath(
+					await mkdtemp(
+						join(tmpdir(), "yandex-npm-before-isolated-"),
+					),
+				);
+				try {
+					const app = join(root, "app");
+					await mkdir(join(root, "tmp"), { recursive: true });
+					await mkdir(app);
+					await writeFile(
+						join(root, "package.json"),
+						JSON.stringify({
+							name: "root",
+							workspaces: ["app"],
+						}),
+					);
+					await writeFile(join(app, "package.json"), "{}");
+					await writeFile(
+						join(root, ".npmrc"),
+						`workspace=app\nbefore=2020-06-01\n${
+							setting === "TMPDIR"
+								? "script-shell=/nonexistent/shell\n"
+								: ""
+						}`,
+					);
+					if (setting === "TMPDIR")
+						vi.stubEnv("TMPDIR", join(root, "tmp"));
+					else
+						vi.stubEnv(
+							"NODE_OPTIONS",
+							"--experimental-default-type=module",
+						);
+					const rows = ["1.0.0", "1.1.0"].map((version) => ({
+						version,
+						"dist-tags": { latest: "1.1.0" },
+						time,
+						dist: {
+							tarball: "https://registry.example.test/child.tgz",
+						},
+					}));
+					command.mockImplementation(
+						(_file: string, args: string[]) => {
+							if (args[0] === "config")
+								return Promise.reject(
+									new Error("ENOWORKSPACES"),
+								);
+							const request = viewed(
+								args[args.indexOf("--") + 1]!,
+							);
+							return reply(
+								request === "*"
+									? rows[1]
+									: (rows.find(
+											(row) => row.version === request,
+										) ?? rows),
+							);
+						},
+					);
+					await expect(
+						npmRegistry.resolve(
+							"child",
+							"^1.0.0",
+							pathToFileURL(`${app}/`),
+						),
+					).resolves.toMatchObject({ version: "1.0.0" });
+				} finally {
+					await rm(root, { recursive: true, force: true });
+				}
+			},
+		);
 
 		it("finds npm while the user config selects a workspace", async () => {
 			const root = await realpath(

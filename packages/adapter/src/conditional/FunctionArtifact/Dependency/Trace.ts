@@ -1721,7 +1721,7 @@ function createRequireBases(
         found.length > 0 &&
         found.every(
           (declaration) =>
-            fromModule.has(declaration) && !reassigned.has(declaration),
+            fromModule.has(declaration) && !changedBefore(declaration, identifier),
         )
       );
     };
@@ -1731,7 +1731,13 @@ function createRequireBases(
     return object.type === "Identifier" ? bound(object) : isModuleRequest(object);
   };
   // Declarations that an assignment or update gives another value.
-  const reassigned = new Set<SyntaxNode>();
+  // Where in the source each declaration is given another value; only an
+  // assignment before a call changes what that call uses.
+  const assignedAt = new Map<SyntaxNode, number[]>();
+  const changedBefore = (declaration: SyntaxNode, at: SyntaxNode) =>
+    (assignedAt.get(declaration) ?? []).some(
+      (position) => position < (at.start as number),
+    );
   walk(program, (node) => {
     const target = (
       node.type === "AssignmentExpression"
@@ -1743,7 +1749,10 @@ function createRequireBases(
     if (target?.type === "Identifier")
       for (const declaration of declarations(target.name, scopeOf.get(target)) ??
         [])
-        reassigned.add(declaration);
+        assignedAt.set(declaration, [
+          ...(assignedAt.get(declaration) ?? []),
+          node.start as number,
+        ]);
   });
   const { root } = parse(parent);
   const elsewhere = join(root, "relocated", relative(root, parent));
@@ -1786,8 +1795,14 @@ function createRequireBases(
     const specifier = request && staticText(request);
     if (callee.type !== "Identifier" || specifier === undefined) return;
     const found = declarations(callee.name, scopeOf.get(callee));
+    // A createRequire result given another value before this call is not
+    // what the call uses.
     const bases = found
-      ? [...found].flatMap((declaration) => bindings.get(declaration) ?? [])
+      ? [...found].flatMap((declaration) =>
+          changedBefore(declaration, callee)
+            ? []
+            : (bindings.get(declaration) ?? []),
+        )
       : callee.name === "require"
         ? [{ base: parent, fixed: false }]
         : [];

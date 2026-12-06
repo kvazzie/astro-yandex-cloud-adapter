@@ -574,8 +574,10 @@ async function loadNpmBefore(
 				[
 					"exec",
 					"--offline",
+					// No folder above the empty one may supply a project config.
+					`--prefix=${folder}`,
 					"--call",
-					"node -p process.env.npm_execpath",
+					"node --input-type=commonjs -p process.env.npm_execpath",
 				],
 				pathToFileURL(`${folder}/`),
 				{
@@ -598,7 +600,8 @@ async function loadNpmBefore(
 	if (!cli) throw new Error("npm did not name its CLI.");
 	const { stdout } = await runCommand(
 		process.execPath,
-		["-e", LOAD_NPM_BEFORE, cli],
+		// NODE_OPTIONS may make ES modules the default input type.
+		["--input-type=commonjs", "-e", LOAD_NPM_BEFORE, cli],
 		{
 			cwd: appRoot ?? process.cwd(),
 			timeout: 30_000,
