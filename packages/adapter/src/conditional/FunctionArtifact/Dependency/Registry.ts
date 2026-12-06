@@ -1,20 +1,9 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import {
-	basename,
-	delimiter,
-	dirname,
-	join,
-	posix,
-} from "node:path";
-import {
-	mkdtemp,
-	readFile,
-	realpath,
-	rm,
-	stat,
-} from "node:fs/promises";
+import { basename, dirname, join, posix } from "node:path";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 
 import pickManifest from "npm-pick-manifest";
 import semver from "semver";
@@ -536,13 +525,16 @@ async function configuredBefore(
  * ISO time, or null when it is unset or no date.
  */
 const LOAD_NPM_BEFORE = `
-const root = process.argv[1];
-const Config = require(root + "/node_modules/@npmcli/config");
-const { definitions, flatten, shorthands, nerfDarts } = require(
-	root + "/node_modules/@npmcli/config/lib/definitions",
+const cli = process.argv[1];
+const path = require("node:path");
+// npm's own modules, resolved from its CLI as npm resolves them.
+const load = require("node:module").createRequire(cli);
+const Config = load("@npmcli/config");
+const { definitions, flatten, shorthands, nerfDarts } = load(
+	"@npmcli/config/lib/definitions",
 );
 const config = new Config({
-	npmPath: root,
+	npmPath: path.dirname(path.dirname(cli)),
 	definitions,
 	flatten,
 	shorthands,
@@ -568,11 +560,32 @@ config.load().then(() => {
 async function loadNpmBefore(
 	appRoot?: URL,
 ): Promise<string | null> {
-	const root = await npmRoot();
-	if (root === undefined) throw new Error("npm was not found.");
+	// npm exec tells its command which npm CLI runs it, whatever wrapper or
+	// layout put it on the path. The CLI is the same from any folder, so it
+	// runs where no workspace selection applies.
+	const cli = (
+		await runNpm(
+			[
+				"exec",
+				"--offline",
+				"--call",
+				"node -p process.env.npm_execpath",
+			],
+			pathToFileURL(`${tmpdir()}/`),
+			Object.fromEntries(
+				Object.entries(process.env).filter(
+					([name]) => !/^npm_config_workspaces?$/i.test(name),
+				),
+			),
+		)
+	).stdout
+		.split(/\r?\n/)
+		.find((line) => line.trim() !== "")
+		?.trim();
+	if (!cli) throw new Error("npm did not name its CLI.");
 	const { stdout } = await runCommand(
 		process.execPath,
-		["-e", LOAD_NPM_BEFORE, root],
+		["-e", LOAD_NPM_BEFORE, cli],
 		{
 			cwd: appRoot ?? process.cwd(),
 			timeout: 30_000,
@@ -583,38 +596,6 @@ async function loadNpmBefore(
 	if (value !== null && typeof value !== "string")
 		throw new Error("Unexpected npm configuration.");
 	return value;
-}
-
-/** The folder of the npm that runNpm runs, which holds npm's own modules. */
-async function npmRoot(): Promise<string | undefined> {
-	const candidates =
-		process.platform === "win32"
-			? [join(dirname(process.execPath), "node_modules", "npm")]
-			: (process.env.PATH ?? "")
-					.split(delimiter)
-					.filter(Boolean)
-					.map((folder) => join(folder, "npm"));
-	for (const candidate of candidates) {
-		const real = await realpath(candidate).catch(
-			() => undefined,
-		);
-		if (real === undefined) continue;
-		// The npm command links to npm's bin/npm-cli.js.
-		const root =
-			process.platform === "win32"
-				? real
-				: dirname(dirname(real));
-		if (
-			await stat(
-				join(root, "node_modules", "@npmcli", "config"),
-			).then(
-				() => true,
-				() => false,
-			)
-		)
-			return root;
-	}
-	return undefined;
 }
 
 /**

@@ -27,7 +27,8 @@ vi.mock("node:child_process", async (original) => {
 	const { promisify } = await import("node:util");
 	const execFile = () => {};
 	// npm's own config loader, which the planner runs with Node where npm
-	// config refuses a workspace, runs for real against each test's files.
+	// config refuses a workspace, runs for real against each test's files,
+	// from the npm that npm exec names.
 	Object.defineProperty(
 		execFile,
 		Symbol.for("nodejs.util.promisify.custom"),
@@ -37,7 +38,8 @@ vi.mock("node:child_process", async (original) => {
 				args: string[],
 				options?: unknown,
 			) =>
-				file === process.execPath && args[0] === "-e"
+				(file === process.execPath && args[0] === "-e") ||
+				(file === "npm" && args[0] === "exec")
 					? promisify(actual.execFile)(
 							file,
 							args,

@@ -323,7 +323,10 @@ export async function resolvePinnedRuntimeDependencies(
 		const recorded = (
 			await pnpmLocalBindings(installation.directories)
 		).keyOf(source.directory, location);
-		return recorded === undefined || recorded === key;
+		// Without a recorded key, only a pin without peers can match.
+		return recorded === undefined
+			? withoutPeers(key) === key
+			: recorded === key;
 	};
 	const pnpmLocalBindings = (directories: readonly string[]) => {
 		const id = directories.join("\0");
@@ -1454,28 +1457,30 @@ export async function resolvePinnedRuntimeDependencies(
 						const declared = ranges.get(name);
 						// pnpm makes an edge optional that an extension lists as
 						// optional, also beside the manifest's own entry.
-						if (declared && !declared.peer && optional)
-							ranges.set(name, { ...declared, optional: true });
+						// It then pins that declaration, which can ask for another
+						// range than the manifest's.
+						if (
+							declared &&
+							!declared.peer &&
+							optional &&
+							!declared.optional
+						)
+							ranges.set(name, {
+								range:
+									lockedRange(name, reference) ?? declared.range,
+								optional: true,
+								peer: false,
+								added: true,
+							});
 						// A peer is in the ranges already; peer metadata alone makes
 						// no edge a peer, as pnpm's lockfile shows.
 						if (declared) continue;
-						const locked = withoutPeers(
-							`${name}@${reference}`,
-						).slice(name.length + 1);
-						const aliased = locked.slice(
-							locked.lastIndexOf("@") + 1,
-						);
-						const range = semver.valid(locked)
-							? locked
-							: locked.lastIndexOf("@") > 0 &&
-								  semver.valid(aliased)
-								? `npm:${locked}`
-								: undefined;
+						const range = lockedRange(name, reference);
 						// A folder, link or archive that an extension adds has no
 						// registry release to pin, and its copy is pnpm's alone.
 						if (range === undefined)
 							throw new Error(
-								`The "install" dependency strategy cannot pin ${name} for ${packageName}: pnpm's packageExtensions add it from ${locked}, which has no registry release. Declare ${name} in the application or in ${packageName}'s own manifest.`,
+								`The "install" dependency strategy cannot pin ${name} for ${packageName}: pnpm's packageExtensions add it from ${reference}, which has no registry release. Declare ${name} in the application or in ${packageName}'s own manifest.`,
 							);
 						ranges.set(name, {
 							range,
@@ -1869,7 +1874,9 @@ export async function resolvePinnedRuntimeDependencies(
 						// An installed parent's optional registry edge can still have a
 						// contextual lock pin that npm skipped on this platform.
 						if (
-							(source.directory && !optional) ||
+							(source.directory &&
+								!optional &&
+								!(added && pinned)) ||
 							requirement.local ||
 							child.local
 						)
@@ -2577,6 +2584,24 @@ export async function resolvePinnedRuntimeDependencies(
 			? dependency
 			: { ...dependency, optional: true },
 	);
+}
+
+/**
+ * The exact registry request for a reference that pnpm's lockfile records, or
+ * undefined for a folder, link or archive.
+ */
+function lockedRange(
+	name: string,
+	reference: string,
+): string | undefined {
+	const locked = withoutPeers(`${name}@${reference}`).slice(
+		name.length + 1,
+	);
+	if (semver.valid(locked)) return locked;
+	const at = locked.lastIndexOf("@");
+	return at > 0 && semver.valid(locked.slice(at + 1))
+		? `npm:${locked}`
+		: undefined;
 }
 
 /** An optional peer that must be absent finds another package's hoisted copy. */
