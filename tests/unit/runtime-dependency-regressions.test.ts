@@ -78,7 +78,11 @@ async function packed(directory: string): Promise<Buffer> {
 		// A stalled npm must not outlive the test.
 		{ cwd: directory, timeout: 30_000, killSignal: "SIGKILL" },
 	);
-	const [entry] = JSON.parse(stdout) as { filename: string }[];
+	// npm 10 prints an array of results, npm 12 an object keyed by name.
+	const result = JSON.parse(stdout) as
+		| { filename: string }[]
+		| Record<string, { filename: string }>;
+	const [entry] = Object.values(result);
 	return readFile(join(directory, entry!.filename));
 }
 
@@ -12722,8 +12726,15 @@ describe("runtime dependency regressions", () => {
 			publish: "dist",
 			linkDirectory: false,
 		},
+		// A folder name may end in parentheses, which pnpm keeps in the
+		// snapshot reference and the resolution's directory.
+		{
+			spec: "workspace:*",
+			version: "1.0.0",
+			publish: "dist(copy)",
+		},
 	])(
-		"accepts an injected workspace child that its owner requests by workspace: range ($spec)",
+		"accepts an injected workspace child that its owner requests by workspace: range ($spec, $publish)",
 		async ({
 			spec,
 			version,
@@ -12737,6 +12748,10 @@ describe("runtime dependency regressions", () => {
 		}) => {
 			// The folder pnpm installs from.
 			const from = linkDirectory === false ? undefined : publish;
+			// pnpm 10.34.9 (probe) names a store folder for leaf(copy) leaf_copy.
+			const folder = from
+				? `+${from.replace("(", "_").replace(")", "")}`
+				: "";
 			const root = await realpath(
 				await mkdtemp(join(tmpdir(), "yandex-pnpm-injected-")),
 			);
@@ -12751,7 +12766,7 @@ describe("runtime dependency regressions", () => {
 				);
 				const leaf = join(
 					store,
-					`leaf@file+packages+leaf${from ? `+${from}` : ""}/node_modules`,
+					`leaf@file+packages+leaf${folder}/node_modules`,
 				);
 				const carrierManifest = {
 					name: "carrier",
@@ -12783,7 +12798,7 @@ describe("runtime dependency regressions", () => {
 					},
 				});
 				await symlink(
-					`../../leaf@file+packages+leaf${from ? `+${from}` : ""}/node_modules/leaf`,
+					`../../leaf@file+packages+leaf${folder}/node_modules/leaf`,
 					join(carrier, "leaf"),
 					"dir",
 				);
@@ -12805,7 +12820,7 @@ describe("runtime dependency regressions", () => {
 								"node_modules/.pnpm/carrier@file+packages+carrier/node_modules/carrier",
 							],
 							"packages/leaf": [
-								`node_modules/.pnpm/leaf@file+packages+leaf${from ? `+${from}` : ""}/node_modules/leaf`,
+								`node_modules/.pnpm/leaf@file+packages+leaf${folder}/node_modules/leaf`,
 							],
 						},
 						layoutVersion: 5,
@@ -12842,7 +12857,9 @@ describe("runtime dependency regressions", () => {
 						"packages:",
 						"  carrier@file:packages/carrier:",
 						"    resolution: {directory: packages/carrier, type: directory}",
-						`  leaf@file:packages/leaf${from ? `/${from}` : ""}:`,
+						// pnpm 10.34.9 (probe) reads a final parenthesized group of
+						// the packages key as a peer suffix and leaves it out.
+						`  leaf@file:packages/leaf${from ? `/${from.replace("(copy)", "")}` : ""}:`,
 						`    resolution: {directory: packages/leaf${from ? `/${from}` : ""}, type: directory}`,
 						"snapshots:",
 						"  carrier@file:packages/carrier:",
@@ -16273,7 +16290,7 @@ describe("runtime dependency regressions", () => {
 			await writeFile(join(local, "nested/driver.cjs"), "");
 			await writeFile(
 				join(local, "index.mjs"),
-				"import { createRequire } from 'node:module'; const a = createRequire(import.meta.url); const b = createRequire(new URL('./nested/x.cjs', import.meta.url)); a('#driver'); b('#driver');",
+				"import { createRequire } from 'node:module'; const a = createRequire(import.meta.url); const b = createRequire(new URL('./nested/x.cjs', import.meta.url)); try { a('#driver'); } catch {} b('#driver');",
 			);
 			const output = join(root, "server");
 			await mkdir(output);
