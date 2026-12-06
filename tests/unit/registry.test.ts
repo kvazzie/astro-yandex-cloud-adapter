@@ -2844,6 +2844,41 @@ describe("install registry metadata", () => {
 			).rejects.not.toBeInstanceOf(RegistryNotFound);
 		});
 
+		it.each([true, false])(
+			"reads a lone prerelease that latest names as eligible unless deprecated (deprecated: %s)",
+			async (deprecated) => {
+				const row = {
+					version: "1.0.0-rc.1",
+					"dist-tags": { latest: "1.0.0-rc.1" },
+					...(deprecated ? { deprecated: "Use 2." } : {}),
+				};
+				command.mockImplementation(
+					(_file: string, args: string[]) =>
+						args[0] === "config"
+							? Promise.resolve({
+									stdout: `${args[2] === "before" ? "null" : "latest"}\n`,
+									stderr: "",
+								})
+							: reply(
+									viewed(args[args.indexOf("--") + 1]!) === "*"
+										? row
+										: [row],
+								),
+				);
+				const resolving = npmRegistry.resolve("child", "*");
+				// npm-pick-manifest skips a deprecated default tag and leaves
+				// prereleases out of *, so an optional edge can be omitted.
+				if (deprecated)
+					await expect(resolving).rejects.toBeInstanceOf(
+						NoEligibleVersion,
+					);
+				else
+					await expect(resolving).resolves.toMatchObject({
+						version: "1.0.0-rc.1",
+					});
+			},
+		);
+
 		it("reports a range whose versions all follow the cutoff as no eligible version", async () => {
 			const tags = { latest: "1.1.0" };
 			const dated = { "1.1.0": "2021-01-01T00:00:00.000Z" };
