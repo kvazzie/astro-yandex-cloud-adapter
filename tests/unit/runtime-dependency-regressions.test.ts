@@ -21367,6 +21367,12 @@ try {
 			unused: "(load) => load('plugin');",
 			conflict: false,
 		},
+		// An object's own createRequire method is not Node's factory.
+		{
+			unused:
+				"const local = { createRequire: () => () => {} }; const other = local.createRequire(new URL('../nested/', import.meta.url)); other('plugin');",
+			conflict: false,
+		},
 		// Separate calls use separate bindings.
 		{
 			unused: "{ const load = OTHER; load('plugin'); }",
@@ -24831,4 +24837,221 @@ try {
 			}
 		},
 	);
+
+	it("checks an alias's bundled peer apart from the same release under its own name", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-bundled-alias-peer-"),
+			),
+		);
+		try {
+			// plugin@1 bundles child, whose peer plugin@^1 the owner provides only
+			// under its own name. first places plugin@1 below it, as the root
+			// holds plugin@2; second installs the same release as plugin-alias.
+			await writeManifests(root, {
+				"": {
+					name: "app",
+					dependencies: {
+						first: "1.0.0",
+						plugin: "2.0.0",
+						second: "1.0.0",
+					},
+				},
+				"node_modules/first": {
+					name: "first",
+					version: "1.0.0",
+					optionalDependencies: { plugin: "1.0.0" },
+				},
+				"node_modules/plugin": {
+					name: "plugin",
+					version: "2.0.0",
+				},
+				"node_modules/second": {
+					name: "second",
+					version: "1.0.0",
+					optionalDependencies: {
+						"plugin-alias": "npm:plugin@1.0.0",
+					},
+				},
+			});
+			const archive = join(root, "plugin-1.0.0.tgz");
+			await writeFile(
+				archive,
+				tarball([
+					[
+						"package/package.json",
+						JSON.stringify({
+							name: "plugin",
+							version: "1.0.0",
+							dependencies: { child: "1.0.0" },
+							bundleDependencies: ["child"],
+						}),
+					],
+					[
+						"package/node_modules/child/package.json",
+						JSON.stringify({
+							name: "child",
+							version: "1.0.0",
+							peerDependencies: { plugin: "^1.0.0" },
+						}),
+					],
+				]),
+			);
+			await expect(
+				resolvePinnedRuntimeDependencies(
+					pathToFileURL(`${root}/`),
+					new Set(["first", "plugin", "second"]),
+					{
+						resolve: (name, range) =>
+							Promise.resolve(
+								name === "plugin" && range !== "2.0.0"
+									? {
+											name: "plugin",
+											version: "1.0.0",
+											resolved: archive,
+											dependencies: { child: "1.0.0" },
+											bundleDependencies: ["child"],
+										}
+									: { name, version: range },
+							),
+					},
+				),
+			).rejects.toThrow(/needs external peer plugin@\^1\.0\.0/);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each([{ local: true, pinned: "1.0.0" }])(
+		"takes pnpm's pin past another edge's local copy (local: $local)",
+		async ({ pinned }) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-pnpm-pin-past-local-"),
+				),
+			);
+			try {
+				// pnpm skipped carrier's leaf@1.0.0; the app's own local leaf@2.0.0
+				// is hoisted where the lookup finds it.
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						dependencies: {
+							carrier: "1.0.0",
+							leaf: "file:./vendor/leaf",
+						},
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						optionalDependencies: { leaf: "^1.0.0" },
+					},
+					"vendor/leaf": { name: "leaf", version: "2.0.0" },
+				});
+				await symlink(
+					join(root, "vendor/leaf"),
+					join(root, "node_modules/leaf"),
+					"dir",
+				);
+				await mkdir(join(root, "node_modules/.pnpm"));
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						nodeLinker: "hoisted",
+						hoistedLocations: {
+							"carrier@1.0.0": ["node_modules/carrier"],
+						},
+					}),
+				);
+				await writeFile(
+					join(root, "node_modules/.pnpm/lock.yaml"),
+					JSON.stringify({
+						lockfileVersion: "9.0",
+						importers: {
+							".": {
+								dependencies: {
+									leaf: {
+										specifier: "file:./vendor/leaf",
+										version: "link:vendor/leaf",
+									},
+								},
+							},
+						},
+						packages: {
+							"carrier@1.0.0": { resolution: {} },
+							[`leaf@${pinned}`]: {
+								resolution: {},
+								os: ["darwin"],
+							},
+						},
+						snapshots: {
+							"carrier@1.0.0": {
+								optionalDependencies: { leaf: pinned },
+							},
+							[`leaf@${pinned}`]: { optional: true },
+						},
+					}),
+				);
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					registryStub(),
+				);
+				expect(
+					graph.find(({ name }) => name === "carrier"),
+				).toMatchObject({
+					optionalDependencies: { leaf: pinned },
+				});
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("rejects a local package's self-reference through a fixed createRequire base", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-fixed-self-local-")),
+		);
+		try {
+			const widget = join(root, "node_modules/widget");
+			await writeManifests(root, {
+				"node_modules/widget": {
+					name: "widget",
+					version: "1.0.0",
+					main: "index.cjs",
+					exports: { ".": "./index.cjs", "./sub": "./sub.cjs" },
+				},
+			});
+			await writeFile(join(widget, "sub.cjs"), "");
+			await writeFile(
+				join(widget, "index.cjs"),
+				[
+					"const { createRequire } = require('node:module');",
+					`const load = createRequire(${JSON.stringify(join(widget, "base.cjs"))});`,
+					"load('widget/sub');",
+				].join("\n"),
+			);
+			const output = join(root, "server");
+			await mkdir(output);
+			const trace = await traceRuntimeDependencies(
+				[{ path: "index.cjs", contents: "require('widget');" }],
+				pathToFileURL(`${output}/`),
+			);
+			await expect(
+				planLocalArchives(
+					[
+						{
+							name: "widget",
+							version: "1.0.0",
+							location: "node_modules/widget",
+							localDirectory: widget,
+						},
+					],
+					trace,
+				),
+			).rejects.toThrow(/absolute build path/);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 });
