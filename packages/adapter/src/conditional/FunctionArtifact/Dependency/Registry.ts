@@ -562,26 +562,39 @@ async function loadNpmBefore(
 ): Promise<string | null> {
 	// npm exec tells its command which npm CLI runs it, whatever wrapper or
 	// layout put it on the path. The CLI is the same from any folder, so it
-	// runs where no workspace selection applies.
-	const cli = (
-		await runNpm(
-			[
-				"exec",
-				"--offline",
-				"--call",
-				"node -p process.env.npm_execpath",
-			],
-			pathToFileURL(`${tmpdir()}/`),
-			Object.fromEntries(
-				Object.entries(process.env).filter(
-					([name]) => !/^npm_config_workspaces?$/i.test(name),
-				),
-			),
-		)
-	).stdout
-		.split(/\r?\n/)
-		.find((line) => line.trim() !== "")
-		?.trim();
+	// runs in an empty one, where no config file or workspace setting
+	// applies; npm reads a missing config file as empty.
+	const folder = await mkdtemp(
+		join(tmpdir(), "astro-yandex-npm-"),
+	);
+	let cli: string | undefined;
+	try {
+		cli = (
+			await runNpm(
+				[
+					"exec",
+					"--offline",
+					"--call",
+					"node -p process.env.npm_execpath",
+				],
+				pathToFileURL(`${folder}/`),
+				{
+					...Object.fromEntries(
+						Object.entries(process.env).filter(
+							([name]) => !/^npm_config_/i.test(name),
+						),
+					),
+					npm_config_userconfig: join(folder, "user.npmrc"),
+					npm_config_globalconfig: join(folder, "global.npmrc"),
+				},
+			)
+		).stdout
+			.split(/\r?\n/)
+			.find((line) => line.trim() !== "")
+			?.trim();
+	} finally {
+		await rm(folder, { recursive: true, force: true });
+	}
 	if (!cli) throw new Error("npm did not name its CLI.");
 	const { stdout } = await runCommand(
 		process.execPath,

@@ -888,11 +888,15 @@ async function readPnpmLocalBindingsOnce(
 	// Which files stand at the lockfile paths; a replaced file can keep its
 	// time, and a handle still open on it describes the old one.
 	const standing = async () =>
-		JSON.stringify(
-			await Promise.all(
-				[...new Set([storePath, projectPath])].map(fileIdentity),
+		JSON.stringify([
+			// The store a link names can change without either lockfile.
+			await realpath(configuredStore).catch(
+				() => configuredStore,
 			),
-		);
+			...(await Promise.all(
+				[...new Set([storePath, projectPath])].map(fileIdentity),
+			)),
+		]);
 	for (let read = 1; ; read++) {
 		// The reads describe the install only while pnpm replaces no lockfile.
 		const before = await standing();
@@ -901,8 +905,16 @@ async function readPnpmLocalBindingsOnce(
 			projectPath === storePath
 				? undefined
 				: await readLock(projectPath);
-		if ((await standing()) === before) break;
-		if (read < 3) continue;
+		if ((await standing()) === before) {
+			// A store that moved since it was resolved needs a fresh read.
+			if (
+				(await realpath(configuredStore).catch(
+					() => configuredStore,
+				)) === virtualStore
+			)
+				break;
+			if (!last) return undefined;
+		} else if (read < 3) continue;
 		// pnpm keeps writing, so no record describes the install.
 		storeLock = { lock: null, mtimeMs: Infinity };
 		projectLock = undefined;
