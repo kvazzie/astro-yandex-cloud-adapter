@@ -1,16 +1,9 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import {
-	basename,
-	dirname,
-	join,
-	posix,
-	resolve,
-} from "node:path";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
-import { glob } from "tinyglobby";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { basename, dirname, join, posix } from "node:path";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 
 import pickManifest from "npm-pick-manifest";
 import semver from "semver";
@@ -179,7 +172,11 @@ export const npmRegistry = {
 
 const runCommand = promisify(execFile);
 
-function runNpm(args: string[], appRoot?: URL) {
+function runNpm(
+	args: string[],
+	appRoot?: URL,
+	env?: NodeJS.ProcessEnv,
+) {
 	const npmCli = process.env.npm_execpath;
 	const windowsCli =
 		npmCli && basename(npmCli) === "npm-cli.js"
@@ -199,6 +196,7 @@ function runNpm(args: string[], appRoot?: URL) {
 			timeout: 30_000,
 			maxBuffer: 10 * 1024 * 1024,
 			encoding: "utf8",
+			...(env ? { env } : {}),
 		},
 	);
 }
@@ -216,6 +214,8 @@ export async function readRegistryTarball(
 			[
 				"pack",
 				"--ignore-scripts",
+				// A dry-run setting would report an archive without writing it.
+				"--dry-run=false",
 				"--json",
 				"--pack-destination",
 				directory,
@@ -475,23 +475,19 @@ class RegistryChanged extends Error {}
 /**
  * npm's before setting, as npm config reports it for the project: npm
  * install then picks only versions published by that time. npm config refuses
- * to run while a workspace is configured (ENOWORKSPACES); the layers npm
- * would merge are then read in its order: the environment, the project's
- * .npmrc, and user and global config read outside the project. A setting
- * that no layer can be read for stops the selection.
+ * to run while a workspace is configured (ENOWORKSPACES); npm's own config
+ * loader, which npm runs before that check, then reads every layer by npm's
+ * rules. A setting that cannot be read stops the selection.
  */
 async function configuredBefore(
 	appRoot?: URL,
 ): Promise<Date | undefined> {
-	const read = (cwd?: URL) =>
-		runNpm(["config", "get", "before"], cwd).then(({ stdout }) =>
-			stdout.trim(),
-		);
-	let value: string | undefined;
 	try {
 		// npm config prints a configured date as Date#toString does, and an
 		// unset one as null; any other output names no date npm would apply.
-		const printed = await read(appRoot);
+		const printed = (
+			await runNpm(["config", "get", "before"], appRoot)
+		).stdout.trim();
 		const date = new Date(printed);
 		// npm prints a setting it cannot parse as "Invalid Date".
 		if (
@@ -514,158 +510,108 @@ async function configuredBefore(
 			.catch(() => undefined);
 		return listed?.toString() === printed ? listed : date;
 	} catch {
-		try {
-			value =
-				environmentBefore() ??
-				(await projectBefore(appRoot)) ??
-				(await read(pathToFileURL(`${tmpdir()}/`)));
-		} catch {
+		const value = await loadNpmBefore(appRoot).catch(() => {
 			throw new Error(
 				'The "install" dependency strategy cannot read npm\'s before setting. Check the npm configuration and try again.',
 			);
-		}
+		});
+		return value === null ? undefined : new Date(value);
 	}
-	// npm parses the raw setting as a date; one that is no date applies none.
-	const date = new Date(value);
-	return value === "" ||
-		value === "null" ||
-		Number.isNaN(date.getTime())
-		? undefined
-		: date;
 }
 
 /**
- * npm's before setting from the environment: npm reads the key in any case,
- * takes the last one and skips an empty value.
+ * Loads npm's configuration with npm's own loader (@npmcli/config), as npm
+ * does before it dispatches a command, and reports the before setting as an
+ * ISO time, or null when it is unset or no date.
  */
-function environmentBefore(): string | undefined {
-	return Object.entries(process.env)
-		.filter(
-			([name, value]) =>
-				name.toLowerCase() === "npm_config_before" && value,
-		)
-		.at(-1)?.[1];
-}
-
-/**
- * npm's before setting from the project's .npmrc: npm 10.9.0 reads it only
- * at the local prefix, the nearest folder with a package.json or
- * node_modules, or at the workspace root that lists that folder, and ignores
- * a workspace member's own .npmrc.
- */
-async function projectBefore(
-	appRoot?: URL,
-): Promise<string | undefined> {
-	const exists = (path: string) =>
-		stat(path).then(
-			() => true,
-			() => false,
-		);
-	let prefix: string | undefined;
-	for (
-		let directory = resolve(
-			appRoot ? fileURLToPath(appRoot) : process.cwd(),
-		);
-		;
-		directory = dirname(directory)
-	) {
-		const manifest = join(directory, "package.json");
-		if (prefix === undefined) {
-			if (
-				(await exists(manifest)) ||
-				(await exists(join(directory, "node_modules")))
-			)
-				prefix = directory;
-		} else {
-			const workspaces = await readFile(manifest, "utf8").then(
-				(text) =>
-					(JSON.parse(text) as { workspaces?: unknown })
-						.workspaces,
-				() => undefined,
-			);
-			const patterns = Array.isArray(workspaces)
-				? workspaces
-				: (workspaces as { packages?: unknown } | undefined)
-						?.packages;
-			if (Array.isArray(patterns)) {
-				const members = await glob(
-					patterns
-						.filter(
-							(entry): entry is string =>
-								typeof entry === "string",
-						)
-						.map(
-							(entry) =>
-								`${entry.replace(/\/+$/, "")}/package.json`,
-						),
-					{ cwd: directory, absolute: true },
-				);
-				if (
-					members.some(
-						(member) => dirname(resolve(member)) === prefix,
-					)
-				) {
-					prefix = directory;
-					break;
-				}
-			}
-		}
-		if (dirname(directory) === directory) break;
-	}
-	if (prefix === undefined) return undefined;
-	const text = await readFile(
-		join(prefix, ".npmrc"),
-		"utf8",
-	).catch(() => undefined);
-	return text === undefined
-		? undefined
-		: npmrcValue(text, "before");
-}
-
-/**
- * A top-level setting of an .npmrc as npm 10.9.0 reads it: ini 5.0.0's rules
- * for sections, quotes and inline comments, then @npmcli/config's ${NAME}
- * replacement, which leaves an unset name as written.
- */
-function npmrcValue(
-	text: string,
-	key: string,
-): string | undefined {
-	const unquote = (raw: string): string => {
-		const value = raw.trim();
-		if (/^(["'])[^]*\1$/.test(value)) {
-			const inner = value.startsWith("'")
-				? value.slice(1, -1)
-				: value;
-			try {
-				return String(JSON.parse(inner));
-			} catch {
-				return inner;
-			}
-		}
-		// An unescaped ";" or "#" starts a comment.
-		return /^(?:\\[^]|[^\\;#])*\\?/
-			.exec(value)![0]
-			.replace(/\\([\\;#])/g, "$1")
-			.trim();
-	};
-	let found: string | undefined;
-	for (const line of text.split(/[\r\n]+/)) {
-		if (/^\s*(?:[;#]|$)/.test(line)) continue;
-		// Every later key belongs to the section.
-		if (/^\[[^\]]*\]\s*$/.test(line)) break;
-		const [, name, value] = /^([^=]+)=(.*)$/.exec(line) ?? [];
-		if (name !== undefined && unquote(name) === key)
-			found = unquote(value!);
-	}
-	return found?.replace(
-		/(?<!\\)(\\*)\$\{([^${}]+)\}/g,
-		(written, escapes: string, name: string) =>
-			escapes.length % 2
-				? written.slice((escapes.length + 1) / 2)
-				: escapes.slice(escapes.length / 2) +
-					(process.env[name] ?? `\${${name}}`),
+const LOAD_NPM_BEFORE = `
+const cli = process.argv[1];
+const path = require("node:path");
+// npm's own modules, resolved from its CLI as npm resolves them.
+const load = require("node:module").createRequire(cli);
+const Config = load("@npmcli/config");
+const { definitions, flatten, shorthands, nerfDarts } = load(
+	"@npmcli/config/lib/definitions",
+);
+const config = new Config({
+	npmPath: path.dirname(path.dirname(cli)),
+	definitions,
+	flatten,
+	shorthands,
+	nerfDarts,
+	argv: [process.execPath, "npm"],
+	cwd: process.cwd(),
+	env: process.env,
+	execPath: process.execPath,
+	platform: process.platform,
+});
+config.load().then(() => {
+	const before = config.get("before");
+	process.stdout.write(
+		JSON.stringify(
+			before instanceof Date && !Number.isNaN(before.getTime())
+				? before.toISOString()
+				: null,
+		),
 	);
+});
+`;
+
+async function loadNpmBefore(
+	appRoot?: URL,
+): Promise<string | null> {
+	// npm exec tells its command which npm CLI runs it, whatever wrapper or
+	// layout put it on the path. The CLI is the same from any folder, so it
+	// runs in an empty one, where no config file or workspace setting
+	// applies; npm reads a missing config file as empty.
+	const folder = await mkdtemp(
+		join(tmpdir(), "astro-yandex-npm-"),
+	);
+	let cli: string | undefined;
+	try {
+		cli = (
+			await runNpm(
+				[
+					"exec",
+					"--offline",
+					// No folder above the empty one may supply a project config.
+					`--prefix=${folder}`,
+					"--call",
+					"node --input-type=commonjs -p process.env.npm_execpath",
+				],
+				pathToFileURL(`${folder}/`),
+				{
+					...Object.fromEntries(
+						Object.entries(process.env).filter(
+							([name]) => !/^npm_config_/i.test(name),
+						),
+					),
+					npm_config_userconfig: join(folder, "user.npmrc"),
+					npm_config_globalconfig: join(folder, "global.npmrc"),
+				},
+			)
+		).stdout
+			.split(/\r?\n/)
+			.find((line) => line.trim() !== "")
+			?.trim();
+	} finally {
+		await rm(folder, { recursive: true, force: true });
+	}
+	if (!cli) throw new Error("npm did not name its CLI.");
+	const { stdout } = await runCommand(
+		process.execPath,
+		// NODE_OPTIONS may make ES modules the default input type.
+		["--input-type=commonjs", "-e", LOAD_NPM_BEFORE, cli],
+		{
+			cwd: appRoot ?? process.cwd(),
+			timeout: 30_000,
+			encoding: "utf8",
+		},
+	);
+	const value = JSON.parse(stdout) as unknown;
+	if (value !== null && typeof value !== "string")
+		throw new Error("Unexpected npm configuration.");
+	return value;
 }
 
 /**
@@ -761,8 +707,13 @@ async function selectBefore(
 	let rows = await read(
 		extra ? withPrerelease(extra) : candidates,
 	).catch((cause: unknown) => {
-		// A package with only a prerelease has no stable candidate to list.
-		if (extra === undefined) throw cause;
+		// A package with only a prerelease has no stable candidate to list. Any
+		// other failure could hide candidates that npm would prefer.
+		if (
+			extra === undefined ||
+			!(cause instanceof RegistryNotFound)
+		)
+			throw cause;
 		return read(extra);
 	});
 	// The candidate rows carry the tags of the state they were read from; a

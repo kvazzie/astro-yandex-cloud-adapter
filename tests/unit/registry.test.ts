@@ -19,15 +19,19 @@ import {
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 
+import type * as ChildProcess from "node:child_process";
+
 const command = vi.hoisted(() => vi.fn());
-vi.mock("node:child_process", async () => {
-	const { tmpdir } = await import("node:os");
-	const { pathToFileURL } = await import("node:url");
+vi.mock("node:child_process", async (original) => {
+	const actual = await original<typeof ChildProcess>();
+	const { promisify } = await import("node:util");
+	const path = await import("node:path");
+	// Read before the tests stand in another platform.
+	const windows = process.platform === "win32";
 	const execFile = () => {};
-	// npm config read outside the project, as for user and global settings
-	// where a workspace setting makes npm reject it in the project, finds no
-	// cutoff here.
-	const outside = pathToFileURL(`${tmpdir()}/`).href;
+	// npm's own config loader, which the planner runs with Node where npm
+	// config refuses a workspace, runs for real against each test's files,
+	// from the npm that npm exec names.
 	Object.defineProperty(
 		execFile,
 		Symbol.for("nodejs.util.promisify.custom"),
@@ -35,12 +39,34 @@ vi.mock("node:child_process", async () => {
 			value: (
 				file: string,
 				args: string[],
-				options?: { cwd?: unknown },
+				options?: unknown,
 			) =>
-				args.includes("config") &&
-				String(options?.cwd) === outside
-					? Promise.resolve({ stdout: "null\n", stderr: "" })
-					: (command(file, args, options) as Promise<unknown>),
+				file === process.execPath && args.includes("-e")
+					? promisify(actual.execFile)(
+							file,
+							args,
+							options as Parameters<typeof actual.execFile>[2],
+						)
+					: // npm exec, as runNpm launches it on either platform, runs
+						// the host's npm.
+						(file === "npm" && args[0] === "exec") ||
+						  (file === process.execPath && args[1] === "exec")
+						? promisify(actual.execFile)(
+								windows ? process.execPath : "npm",
+								[
+									...(windows
+										? [
+												path.join(
+													path.dirname(process.execPath),
+													"node_modules/npm/bin/npm-cli.js",
+												),
+											]
+										: []),
+									...args.slice(file === "npm" ? 0 : 1),
+								],
+								options as Parameters<typeof actual.execFile>[2],
+							)
+						: (command(file, args, options) as Promise<unknown>),
 		},
 	);
 	return { execFile };
@@ -50,6 +76,7 @@ import { resolvePinnedRuntimeDependencies } from "../../packages/adapter/src/con
 import {
 	NoEligibleVersion,
 	npmRegistry,
+	readRegistryTarball,
 	RegistryNotFound,
 } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
 
@@ -81,11 +108,19 @@ afterAll(() => rm(project, { recursive: true, force: true }));
 beforeEach(() => {
 	vi.spyOn(process, "cwd").mockReturnValue(project);
 	Object.defineProperty(process, "platform", { value: "linux" });
-	// An inherited npm cutoff would reach the selection before the mocked
-	// npm config does; each cutoff test sets its own.
+	// An inherited npm setting or config file would reach npm's own config
+	// loader; each test sets its own, and the user's and global config files
+	// are empty ones here.
 	for (const name of Object.keys(process.env))
-		if (name.toLowerCase() === "npm_config_before")
-			vi.stubEnv(name, undefined);
+		if (/^npm_config_/i.test(name)) vi.stubEnv(name, undefined);
+	vi.stubEnv(
+		"npm_config_userconfig",
+		join(project, "user.npmrc"),
+	);
+	vi.stubEnv(
+		"npm_config_globalconfig",
+		join(project, "global.npmrc"),
+	);
 });
 
 afterEach(() => {
@@ -367,6 +402,34 @@ describe("install registry metadata", () => {
 		} finally {
 			await rm(directory, { recursive: true, force: true });
 		}
+	});
+
+	it("writes the inspected archive under a dry-run setting", async () => {
+		command.mockImplementation(
+			async (_file: string, args: string[]) => {
+				const folder =
+					args[args.indexOf("--pack-destination") + 1]!;
+				// npm 10.9.0 (probe) reports the name without a file when
+				// dry-run=true is configured and no flag overrides it.
+				if (args.includes("--dry-run=false"))
+					await writeFile(
+						join(folder, "child-1.0.0.tgz"),
+						"bytes",
+					);
+				return {
+					stdout: JSON.stringify([
+						{ filename: "child-1.0.0.tgz" },
+					]),
+					stderr: "",
+				};
+			},
+		);
+		await expect(
+			readRegistryTarball(
+				"child@1.0.0",
+				pathToFileURL(`${project}/`),
+			),
+		).resolves.toEqual(Buffer.from("bytes"));
 	});
 
 	it("pins missing optional package ranges from registry metadata", async () => {
@@ -1711,7 +1774,7 @@ describe("install registry metadata", () => {
 	])(
 		"reads the configured tag's version through npm view in the project ($answer)",
 		async ({ answer, version }) => {
-			const member = pathToFileURL("/workspace/packages/app/");
+			const member = pathToFileURL(`${project}/`);
 			command.mockImplementation(
 				(_file: string, args: string[]) => {
 					// npm 10.9.0 rejects npm config in a workspace member.
@@ -2100,6 +2163,33 @@ describe("install registry metadata", () => {
 			).resolves.toMatchObject({
 				version: "1.0.0-beta.1",
 			});
+		});
+
+		it("does not take a prerelease tag target alone when the candidates time out", async () => {
+			// 1.1.0 is usable, and npm would prefer it to the deprecated tag
+			// target, but only the candidate read lists it.
+			const row = {
+				version: "1.0.0-beta.1",
+				"dist-tags": { latest: "1.0.0-beta.1" },
+				deprecated: "use 1.1.0",
+				time,
+			};
+			command.mockImplementation(
+				(_file: string, args: string[]) => {
+					if (args[0] === "config")
+						return Promise.resolve({
+							stdout: `${args[2] === "before" ? cutoff.toString() : "latest"}\n`,
+							stderr: "",
+						});
+					const version = viewed(args[args.indexOf("--") + 1]!);
+					return version === "*" || version === "1.0.0-beta.1"
+						? reply(row)
+						: Promise.reject(new Error("ETIMEDOUT"));
+				},
+			);
+			await expect(
+				npmRegistry.resolve("child", ">=1.0.0-0 <2"),
+			).rejects.toThrow();
 		});
 
 		it("selects a prerelease tag target beside a stable release published after the cutoff", async () => {
@@ -2879,6 +2969,507 @@ describe("install registry metadata", () => {
 							pathToFileURL(`${app}/`),
 						),
 					).resolves.toMatchObject({ version: "1.0.0" });
+				} finally {
+					await rm(root, { recursive: true, force: true });
+				}
+			},
+		);
+
+		it("reads the cutoff from the global config under the prefix that a workspace names", async () => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-npm-before-prefix-"),
+				),
+			);
+			try {
+				// npm 10.9.0 (probe) derives the global config from the prefix.
+				vi.stubEnv("npm_config_globalconfig", undefined);
+				const app = join(root, "app");
+				await mkdir(join(app, "toolchain/etc"), {
+					recursive: true,
+				});
+				await writeFile(
+					join(root, "package.json"),
+					JSON.stringify({ name: "root", workspaces: ["app"] }),
+				);
+				await writeFile(join(app, "package.json"), "{}");
+				await writeFile(
+					join(root, ".npmrc"),
+					"workspace=app\nprefix=./toolchain\n",
+				);
+				await writeFile(
+					join(app, "toolchain/etc/npmrc"),
+					"before=2020-06-01\n",
+				);
+				const rows = ["1.0.0", "1.1.0"].map((version) => ({
+					version,
+					"dist-tags": { latest: "1.1.0" },
+					time,
+					dist: {
+						tarball: "https://registry.example.test/child.tgz",
+					},
+				}));
+				command.mockImplementation(
+					(_file: string, args: string[]) => {
+						if (args[0] === "config")
+							return Promise.reject(new Error("ENOWORKSPACES"));
+						const request = viewed(
+							args[args.indexOf("--") + 1]!,
+						);
+						return reply(
+							request === "*"
+								? rows[1]
+								: (rows.find((row) => row.version === request) ??
+										rows),
+						);
+					},
+				);
+				await expect(
+					npmRegistry.resolve(
+						"child",
+						"^1.0.0",
+						pathToFileURL(`${app}/`),
+					),
+				).resolves.toMatchObject({ version: "1.0.0" });
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		});
+
+		it.each([
+			// The temporary folder sits in a workspace whose config names a shell
+			// that does not exist.
+			{ setting: "TMPDIR" },
+			// Node may default to ES modules for code it is given.
+			{ setting: "NODE_OPTIONS" },
+		])(
+			"finds npm and its cutoff under the $setting setting",
+			async ({ setting }) => {
+				const root = await realpath(
+					await mkdtemp(
+						join(tmpdir(), "yandex-npm-before-isolated-"),
+					),
+				);
+				try {
+					const app = join(root, "app");
+					await mkdir(join(root, "tmp"), { recursive: true });
+					await mkdir(app);
+					await writeFile(
+						join(root, "package.json"),
+						JSON.stringify({
+							name: "root",
+							workspaces: ["app"],
+						}),
+					);
+					await writeFile(join(app, "package.json"), "{}");
+					await writeFile(
+						join(root, ".npmrc"),
+						`workspace=app\nbefore=2020-06-01\n${
+							setting === "TMPDIR"
+								? "script-shell=/nonexistent/shell\n"
+								: ""
+						}`,
+					);
+					if (setting === "TMPDIR")
+						vi.stubEnv("TMPDIR", join(root, "tmp"));
+					else
+						vi.stubEnv(
+							"NODE_OPTIONS",
+							"--experimental-default-type=module",
+						);
+					const rows = ["1.0.0", "1.1.0"].map((version) => ({
+						version,
+						"dist-tags": { latest: "1.1.0" },
+						time,
+						dist: {
+							tarball: "https://registry.example.test/child.tgz",
+						},
+					}));
+					command.mockImplementation(
+						(_file: string, args: string[]) => {
+							if (args[0] === "config")
+								return Promise.reject(
+									new Error("ENOWORKSPACES"),
+								);
+							const request = viewed(
+								args[args.indexOf("--") + 1]!,
+							);
+							return reply(
+								request === "*"
+									? rows[1]
+									: (rows.find(
+											(row) => row.version === request,
+										) ?? rows),
+							);
+						},
+					);
+					await expect(
+						npmRegistry.resolve(
+							"child",
+							"^1.0.0",
+							pathToFileURL(`${app}/`),
+						),
+					).resolves.toMatchObject({ version: "1.0.0" });
+				} finally {
+					await rm(root, { recursive: true, force: true });
+				}
+			},
+		);
+
+		it("finds npm while the user config selects a workspace", async () => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-npm-before-user-workspace-"),
+				),
+			);
+			try {
+				// The user config selects the workspace and sets the cutoff.
+				await writeFile(
+					join(project, "user.npmrc"),
+					"workspace=app\nbefore=2020-06-01\n",
+				);
+				const app = join(root, "app");
+				await mkdir(app);
+				await writeFile(
+					join(root, "package.json"),
+					JSON.stringify({ name: "root", workspaces: ["app"] }),
+				);
+				await writeFile(join(app, "package.json"), "{}");
+				const rows = ["1.0.0", "1.1.0"].map((version) => ({
+					version,
+					"dist-tags": { latest: "1.1.0" },
+					time,
+					dist: {
+						tarball: "https://registry.example.test/child.tgz",
+					},
+				}));
+				command.mockImplementation(
+					(_file: string, args: string[]) => {
+						if (args[0] === "config")
+							return Promise.reject(new Error("ENOWORKSPACES"));
+						const request = viewed(
+							args[args.indexOf("--") + 1]!,
+						);
+						return reply(
+							request === "*"
+								? rows[1]
+								: (rows.find((row) => row.version === request) ??
+										rows),
+						);
+					},
+				);
+				await expect(
+					npmRegistry.resolve(
+						"child",
+						"^1.0.0",
+						pathToFileURL(`${app}/`),
+					),
+				).resolves.toMatchObject({ version: "1.0.0" });
+			} finally {
+				await rm(join(project, "user.npmrc"), { force: true });
+				await rm(root, { recursive: true, force: true });
+			}
+		});
+
+		it("passes over an ancestor manifest npm cannot parse while finding the workspace root", async () => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-npm-before-bad-manifest-"),
+				),
+			);
+			try {
+				const app = join(root, "packages/app");
+				await mkdir(app, { recursive: true });
+				await writeFile(
+					join(root, "package.json"),
+					JSON.stringify({
+						name: "root",
+						workspaces: ["packages/app"],
+					}),
+				);
+				await writeFile(
+					join(root, "packages/package.json"),
+					"{",
+				);
+				await writeFile(join(app, "package.json"), "{}");
+				await writeFile(
+					join(root, ".npmrc"),
+					"workspace=packages/app\nbefore=2020-06-01\n",
+				);
+				const rows = ["1.0.0", "1.1.0"].map((version) => ({
+					version,
+					"dist-tags": { latest: "1.1.0" },
+					time,
+					dist: {
+						tarball: "https://registry.example.test/child.tgz",
+					},
+				}));
+				command.mockImplementation(
+					(_file: string, args: string[]) => {
+						if (args[0] === "config")
+							return Promise.reject(new Error("ENOWORKSPACES"));
+						const request = viewed(
+							args[args.indexOf("--") + 1]!,
+						);
+						return reply(
+							request === "*"
+								? rows[1]
+								: (rows.find((row) => row.version === request) ??
+										rows),
+						);
+					},
+				);
+				await expect(
+					npmRegistry.resolve(
+						"child",
+						"^1.0.0",
+						pathToFileURL(`${app}/`),
+					),
+				).resolves.toMatchObject({ version: "1.0.0" });
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		});
+
+		it.each([
+			{ environment: {}, applied: true },
+			// An inherited workspace selection would make npm's global mode fail.
+			{
+				environment: { npm_config_workspace: "app" },
+				applied: true,
+			},
+			{
+				environment: { NPM_CONFIG_WORKSPACES: "true" },
+				applied: true,
+			},
+		])(
+			"lets npm expand the environment's cutoff outside the workspace ($environment)",
+			async ({ environment, applied }) => {
+				const root = await realpath(
+					await mkdtemp(
+						join(tmpdir(), "yandex-npm-before-env-"),
+					),
+				);
+				try {
+					vi.stubEnv("npm_config_before", "${CUT}");
+					vi.stubEnv("CUT", "2020-06-01T00:00:00.500Z");
+					for (const [name, value] of Object.entries(
+						environment as Record<string, string>,
+					))
+						vi.stubEnv(name, value);
+					const app = join(root, "app");
+					await mkdir(app);
+					await writeFile(
+						join(root, "package.json"),
+						JSON.stringify({
+							name: "root",
+							workspaces: ["app"],
+						}),
+					);
+					await writeFile(join(app, "package.json"), "{}");
+					await writeFile(
+						join(root, ".npmrc"),
+						"workspace=app\n",
+					);
+					const dated = {
+						"1.0.0": "2020-01-01T00:00:00.000Z",
+						"1.1.0": "2020-06-01T00:00:00.250Z",
+						"1.2.0": "2021-01-01T00:00:00.000Z",
+					};
+					const rows = Object.keys(dated).map((version) => ({
+						version,
+						"dist-tags": { latest: "1.2.0" },
+						time: dated,
+						dist: {
+							tarball: "https://registry.example.test/child.tgz",
+						},
+					}));
+					command.mockImplementation(
+						(_file: string, args: string[]) => {
+							// The project's own read meets the workspace.
+							if (args[0] === "config")
+								return Promise.reject(
+									new Error("ENOWORKSPACES"),
+								);
+							const request = viewed(
+								args[args.indexOf("--") + 1]!,
+							);
+							return reply(
+								request === "*"
+									? rows[2]
+									: (rows.find(
+											(row) => row.version === request,
+										) ?? rows),
+							);
+						},
+					);
+					await expect(
+						npmRegistry.resolve(
+							"child",
+							"^1.0.0",
+							pathToFileURL(`${app}/`),
+						),
+					).resolves.toMatchObject({
+						version: applied ? "1.1.0" : "1.2.0",
+					});
+				} finally {
+					await rm(root, { recursive: true, force: true });
+				}
+			},
+		);
+
+		it.each([
+			{
+				project: "./config/rc",
+				environment: undefined,
+				applied: true,
+			},
+			// npm takes the environment's userconfig over the project's, and
+			// resolves either from the folder it runs in.
+			{
+				project: "./config/rc",
+				environment: "./other",
+				applied: false,
+			},
+			{
+				project: "./other",
+				environment: "./config/rc",
+				applied: true,
+			},
+			{
+				project: undefined,
+				environment: "./config/rc",
+				applied: true,
+			},
+			// npm expands a workspace variable that the read itself leaves out.
+			{
+				project: undefined,
+				environment: "./${NPM_CONFIG_WORKSPACE}/rc",
+				applied: true,
+			},
+			// npm reads an escaped reference as written, once.
+			{
+				project: undefined,
+				environment: "./\\${CONFIG_DIR}/rc",
+				applied: false,
+			},
+			// npm expands the project's reference once: RC names a literal
+			// ${PROFILE} folder.
+			{
+				project: "./${RC}/rc",
+				environment: undefined,
+				applied: true,
+				variables: { RC: "config" },
+			},
+			{
+				project: "./${RC}/rc",
+				environment: undefined,
+				applied: false,
+				variables: { RC: "${PROFILE}", PROFILE: "config" },
+			},
+			// A workspace variable expanded here stays one pass deep for npm.
+			{
+				project: undefined,
+				environment: "./${NPM_CONFIG_WORKSPACE}/rc",
+				applied: false,
+				variables: {
+					WORKSPACE_VALUE: "${PROFILE}",
+					PROFILE: "config",
+				},
+			},
+		])(
+			"reads the cutoff from the user config that a workspace names ($project, environment: $environment)",
+			async ({
+				project: named,
+				environment,
+				applied,
+				variables,
+			}: {
+				project?: string;
+				environment?: string;
+				applied: boolean;
+				variables?: Record<string, string | undefined>;
+			}) => {
+				const root = await realpath(
+					await mkdtemp(
+						join(tmpdir(), "yandex-npm-before-userconfig-"),
+					),
+				);
+				try {
+					for (const [name, value] of Object.entries(
+						variables ?? {},
+					))
+						if (value !== undefined) vi.stubEnv(name, value);
+					vi.stubEnv("npm_config_userconfig", environment);
+					if (environment) {
+						vi.stubEnv(
+							"NPM_CONFIG_WORKSPACE",
+							variables?.WORKSPACE_VALUE ?? "config",
+						);
+						vi.stubEnv("CONFIG_DIR", "config");
+					}
+					const app = join(root, "app");
+					await mkdir(app);
+					await writeFile(
+						join(root, "package.json"),
+						JSON.stringify({
+							name: "root",
+							workspaces: ["app"],
+						}),
+					);
+					await writeFile(join(app, "package.json"), "{}");
+					await writeFile(
+						join(root, ".npmrc"),
+						`workspace=app\n${named ? `userconfig=${named}\n` : ""}`,
+					);
+					const tags = { latest: "1.2.0" };
+					// 1.1.0 is within the cutoff's last second.
+					const dated = {
+						"1.0.0": "2020-01-01T00:00:00.000Z",
+						"1.1.0": "2020-06-01T00:00:00.250Z",
+						"1.2.0": "2021-01-01T00:00:00.000Z",
+					};
+					const rows = Object.keys(dated).map((version) => ({
+						version,
+						"dist-tags": tags,
+						time: dated,
+						dist: {
+							tarball: "https://registry.example.test/child.tgz",
+						},
+					}));
+					// npm config meets the workspace; npm's own loader reads the files.
+					await mkdir(join(app, "config"));
+					await writeFile(
+						join(app, "config/rc"),
+						"before=2020-06-01T00:00:00.500Z\n",
+					);
+					command.mockImplementation(
+						(_file: string, args: string[]) => {
+							if (args[0] === "config")
+								return Promise.reject(
+									new Error("ENOWORKSPACES"),
+								);
+							const request = viewed(
+								args[args.indexOf("--") + 1]!,
+							);
+							return reply(
+								request === "*"
+									? rows[2]
+									: (rows.find(
+											(row) => row.version === request,
+										) ?? rows),
+							);
+						},
+					);
+					await expect(
+						npmRegistry.resolve(
+							"child",
+							"^1.0.0",
+							pathToFileURL(`${app}/`),
+						),
+					).resolves.toMatchObject({
+						version: applied ? "1.1.0" : "1.2.0",
+					});
 				} finally {
 					await rm(root, { recursive: true, force: true });
 				}

@@ -4,7 +4,6 @@ import {
 	lstat,
 	open,
 	readdir,
-	readFile,
 	readlink,
 	realpath,
 	stat,
@@ -62,9 +61,8 @@ async function readPnpmCatalogs(
 	for (let directory = start; ; directory = dirname(directory)) {
 		let source: string | undefined;
 		try {
-			source = await readFile(
+			source = await readFileText(
 				join(directory, "pnpm-workspace.yaml"),
-				"utf8",
 			);
 		} catch (cause) {
 			if (
@@ -756,7 +754,28 @@ export interface PnpmWorkspaceRequest {
 }
 
 export async function readPnpmLocalBindings(modules: string) {
-	const metadata = (await readModulesYaml(modules)) as {
+	for (let attempt = 1; ; attempt++) {
+		const read = await readPnpmLocalBindingsOnce(
+			modules,
+			attempt === 3,
+		);
+		if (read) return read;
+	}
+}
+
+/**
+ * One read of an installation's pnpm metadata, or undefined when pnpm
+ * rewrote its layout meanwhile; the last attempt keeps no lockfile then.
+ */
+async function readPnpmLocalBindingsOnce(
+	modules: string,
+	last: boolean,
+) {
+	// pnpm rewrites its layout and lockfile together; both must come from
+	// one install.
+	const layout = join(modules, ".modules.yaml");
+	const initialLayout = await fileIdentity(layout);
+	let metadata = (await readModulesYaml(modules)) as {
 		nodeLinker?: string;
 		virtualStoreDir?: string;
 		virtualStoreDirMaxLength?: number | string;
@@ -789,6 +808,11 @@ export async function readPnpmLocalBindings(modules: string) {
 					commit?: string;
 					path?: string;
 				};
+				peerDependencies?: Record<string, string>;
+				peerDependenciesMeta?: Record<
+					string,
+					{ optional?: boolean }
+				>;
 			}
 		>;
 		importers?: Record<string, Edges>;
@@ -859,11 +883,52 @@ export async function readPnpmLocalBindings(modules: string) {
 	// the other is left from a different version's layout.
 	const storePath = join(virtualStore, "lock.yaml");
 	const projectPath = join(modules, ".pnpm", "lock.yaml");
-	const storeLock = await readLock(storePath);
-	const projectLock =
-		projectPath === storePath
-			? undefined
-			: await readLock(projectPath);
+	let storeLock: Awaited<ReturnType<typeof readLock>>;
+	let projectLock: typeof storeLock;
+	// Which files stand at the lockfile paths; a replaced file can keep its
+	// time, and a handle still open on it describes the old one.
+	const standing = async () =>
+		JSON.stringify([
+			// The store a link names can change without either lockfile.
+			await realpath(configuredStore).catch(
+				() => configuredStore,
+			),
+			...(await Promise.all(
+				[...new Set([storePath, projectPath])].map(fileIdentity),
+			)),
+		]);
+	for (let read = 1; ; read++) {
+		// The reads describe the install only while pnpm replaces no lockfile.
+		const before = await standing();
+		storeLock = await readLock(storePath);
+		projectLock =
+			projectPath === storePath
+				? undefined
+				: await readLock(projectPath);
+		if ((await standing()) === before) {
+			// A store that moved since it was resolved needs a fresh read.
+			if (
+				(await realpath(configuredStore).catch(
+					() => configuredStore,
+				)) === virtualStore
+			)
+				break;
+			if (!last) return undefined;
+		} else if (read < 3) continue;
+		// pnpm keeps writing, so no record describes the install.
+		storeLock = { lock: null, mtimeMs: Infinity };
+		projectLock = undefined;
+		break;
+	}
+	// A layout written meanwhile may belong to another lockfile.
+	if ((await fileIdentity(layout)) !== initialLayout) {
+		if (!last) return undefined;
+		// pnpm keeps writing: neither its layout nor a lockfile describes the
+		// install.
+		metadata = null;
+		storeLock = { lock: null, mtimeMs: Infinity };
+		projectLock = undefined;
+	}
 	// The newer record decides, even when pnpm did not finish writing it: an
 	// older lockfile is no evidence for the current install.
 	const current =
@@ -1137,24 +1202,28 @@ export async function readPnpmLocalBindings(modules: string) {
 	// while the owner's manifest keeps the workspace: range.
 	// pnpm 10.33.2 installs a project with publishConfig.directory from that
 	// folder, which its importer records as publishDirectory (probe).
+	const importerFolder = (
+		project: string,
+		importer: unknown,
+	) => {
+		// YAML reads an importer without entries as null.
+		const published = (
+			importer as { publishDirectory?: unknown } | null
+		)?.publishDirectory;
+		return resolve(
+			lockRoot,
+			project,
+			typeof published === "string" ? published : "",
+		);
+	};
 	const workspaceProject = (
 		folder: string,
 		child: InstalledSource,
 		{ workspace, range }: PnpmWorkspaceRequest,
 	) =>
 		Object.entries(lock?.importers ?? {}).some(
-			([project, importer]) => {
-				const published = (
-					importer as { publishDirectory?: unknown }
-				).publishDirectory;
-				return (
-					resolve(
-						lockRoot,
-						project,
-						typeof published === "string" ? published : "",
-					) === resolve(folder)
-				);
-			},
+			([project, importer]) =>
+				importerFolder(project, importer) === resolve(folder),
 		) &&
 		child.manifest.name === workspace &&
 		(range === undefined ||
@@ -1336,8 +1405,10 @@ export async function readPnpmLocalBindings(modules: string) {
 			return owner.directory === undefined
 				? undefined
 				: Object.entries(lock?.importers ?? {}).find(
-						([project]) =>
-							resolve(lockRoot, project) === owner.directory,
+						([project, importer]) =>
+							resolve(lockRoot, project) === owner.directory ||
+							importerFolder(project, importer) ===
+								owner.directory,
 					)?.[1];
 		// A snapshot left from an earlier install of another package or
 		// version says nothing about the edges this owner declares.
@@ -1348,6 +1419,65 @@ export async function readPnpmLocalBindings(modules: string) {
 			name.slice(0, name.indexOf("@", 1)) !== owner.name
 			? undefined
 			: snapshots[key];
+	};
+	/**
+	 * Every dependency pnpm locked for a package, by name, and whether it is
+	 * optional; packageExtensions add some that its own manifest omits. A
+	 * workspace project's manifest lists all of its own.
+	 */
+	const lockedNames = (
+		owner: PnpmOwner,
+	): Map<string, { optional: boolean; reference: string }> => {
+		const keyed =
+			owner.key !== undefined ||
+			(owner.directory !== undefined &&
+				locator(
+					owner.directory,
+					owner.location ?? owner.directory,
+				) !== undefined);
+		const edges: Edges | undefined = keyed
+			? lockedEdges(owner)
+			: undefined;
+		const entries = (
+			field: Edges["dependencies"],
+			optional: boolean,
+		) =>
+			Object.entries(field ?? {}).flatMap(([name, value]) => {
+				const reference =
+					typeof value === "string" ? value : value?.version;
+				return typeof reference === "string"
+					? [[name, { optional, reference }] as const]
+					: [];
+			});
+		return new Map([
+			...entries(edges?.dependencies, false),
+			...entries(edges?.optionalDependencies, true),
+		]);
+	};
+	/** The peers pnpm resolved a package with, packageExtensions included. */
+	const lockedPeers = (
+		owner: PnpmOwner,
+	): {
+		peerDependencies: Record<string, string>;
+		peerDependenciesMeta: Record<string, { optional?: boolean }>;
+	} => {
+		const key =
+			owner.key ??
+			(owner.directory === undefined
+				? undefined
+				: locator(
+						owner.directory,
+						owner.location ?? owner.directory,
+					));
+		// The edges' own identity check covers the package's row too.
+		const row =
+			key === undefined || lockedEdges(owner) === undefined
+				? undefined
+				: lock?.packages?.[withoutPeers(key)];
+		return {
+			peerDependencies: row?.peerDependencies ?? {},
+			peerDependenciesMeta: row?.peerDependenciesMeta ?? {},
+		};
 	};
 	/**
 	 * The registry version pnpm locked for an owner's dependency. pnpm
@@ -1385,6 +1515,8 @@ export async function readPnpmLocalBindings(modules: string) {
 	};
 	return Object.assign(binding, {
 		lockedEdges,
+		lockedNames,
+		lockedPeers,
 		registryPin,
 		gitOrigin,
 		remoteOrigin,
@@ -1396,6 +1528,15 @@ export async function readPnpmLocalBindings(modules: string) {
 		keyOf: (directory: string, location: string) =>
 			locator(directory, location),
 	});
+}
+
+/** The file standing at a path, as far as replacing it changes. */
+async function fileIdentity(path: string): Promise<string> {
+	return stat(path).then(
+		({ dev, ino, size, mtimeMs, ctimeMs }) =>
+			JSON.stringify([dev, ino, size, mtimeMs, ctimeMs]),
+		() => "",
+	);
 }
 
 /**
@@ -1445,6 +1586,22 @@ export async function readPnpmInstallationBindings(
 					pin && { ...pin, directories: [directories[index]!] }
 				);
 			},
+			lockedPeers: (owner: PnpmOwner) =>
+				(
+					readers.find(
+						(reader) => reader.lockedEdges(owner) !== undefined,
+					) ?? first
+				).lockedPeers(owner),
+			lockedNames: (owner: PnpmOwner) =>
+				readers
+					.find(
+						(reader) => reader.lockedEdges(owner) !== undefined,
+					)
+					?.lockedNames(owner) ??
+				new Map<
+					string,
+					{ optional: boolean; reference: string }
+				>(),
 			/** The override rules of the installation that locked a package. */
 			overridesOf: (owner: PnpmOwner) => {
 				const index = Math.max(

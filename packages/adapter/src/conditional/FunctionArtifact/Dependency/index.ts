@@ -306,6 +306,28 @@ export async function resolvePinnedRuntimeDependencies(
 		}
 		return undefined;
 	};
+	// Whether an installed copy can be the one that a lockfile key names: pnpm
+	// keeps one copy of a version for each set of peers.
+	const holdsPnpmKey = async (
+		source: DependencySource,
+		key: string,
+	): Promise<boolean> => {
+		if (!source.directory) return true;
+		const location = source.location ?? source.directory;
+		const installation = installedAt(location);
+		// A copy no manager records shows no peers either.
+		if (!installation) return withoutPeers(key) === key;
+		// Another manager installed this copy, with its own peers.
+		if (installation.manager !== "pnpm")
+			return withoutPeers(key) === key;
+		const recorded = (
+			await pnpmLocalBindings(installation.directories)
+		).keyOf(source.directory, location);
+		// Without a recorded key, only a pin without peers can match.
+		return recorded === undefined
+			? withoutPeers(key) === key
+			: recorded === key;
+	};
 	const pnpmLocalBindings = (directories: readonly string[]) => {
 		const id = directories.join("\0");
 		let lookup = pnpmBindings.get(id);
@@ -1346,13 +1368,55 @@ export async function resolvePinnedRuntimeDependencies(
 						metadata.optionalDependencies,
 					);
 
+				// pnpm's packageExtensions can add peers, which only its lockfile
+				// records, keeping the manifest's own peerDependenciesMeta.
+				// Peers that only pnpm's lockfile records, with its overrides applied.
+				const lockedPeers = new Set<string>();
+				if (pnpmDirectories) {
+					const locked = (
+						await pnpmLocalBindings(pnpmDirectories)
+					).lockedPeers(pnpmOwner);
+					const added = Object.entries(
+						locked.peerDependencies,
+					).filter(
+						([name]) =>
+							metadata.peerDependencies?.[name] === undefined,
+					);
+					for (const [name] of added) lockedPeers.add(name);
+					if (added.length > 0)
+						metadata.peerDependencies = {
+							...metadata.peerDependencies,
+							...Object.fromEntries(added),
+						};
+					// pnpm merges an extension's peerDependenciesMeta on its own,
+					// also for a peer the manifest already declares.
+					const meta = Object.entries(
+						locked.peerDependenciesMeta,
+					).filter(
+						([name]) =>
+							metadata.peerDependencies?.[name] !== undefined &&
+							metadata.peerDependenciesMeta?.[name] ===
+								undefined,
+					);
+					if (meta.length > 0)
+						metadata.peerDependenciesMeta = {
+							...metadata.peerDependenciesMeta,
+							...Object.fromEntries(meta),
+						};
+				}
+
 				const children: Child[] = [];
 				const externalPeers: ReturnType<
 					typeof externalBundledPeers
 				> = [];
 				const ranges = new Map<
 					string,
-					{ range: string; optional: boolean; peer: boolean }
+					{
+						range: string;
+						optional: boolean;
+						peer: boolean;
+						added?: true;
+					}
 				>();
 				for (const [name, range] of Object.entries(
 					metadata.peerDependencies ?? {},
@@ -1363,6 +1427,9 @@ export async function resolvePinnedRuntimeDependencies(
 							metadata.peerDependenciesMeta?.[name]?.optional ===
 							true,
 						peer: true,
+						...(lockedPeers.has(name)
+							? { added: true as const }
+							: {}),
 					});
 				for (const [name, range] of Object.entries(
 					metadata.dependencies ?? {},
@@ -1380,13 +1447,71 @@ export async function resolvePinnedRuntimeDependencies(
 						optional: true,
 						peer: false,
 					});
-				for (const [name, { range, optional, peer }] of [
+				// pnpm's packageExtensions add dependencies that the package's own
+				// manifest omits. Its lockfile alone records them, with overrides
+				// already applied, as the exact reference that pnpm resolved.
+				if (pnpmDirectories)
+					for (const [name, { optional, reference }] of (
+						await pnpmLocalBindings(pnpmDirectories)
+					).lockedNames(pnpmOwner)) {
+						const declared = ranges.get(name);
+						// pnpm makes an edge optional that an extension lists as
+						// optional, also beside the manifest's own entry.
+						// It then pins that declaration, which can ask for another
+						// range than the manifest's.
+						if (
+							declared &&
+							!declared.peer &&
+							optional &&
+							!declared.optional
+						) {
+							const superseding = lockedRange(name, reference);
+							// A folder, link or archive has no registry release to
+							// pin, and the manifest's range is no longer the request,
+							// so the optional edge stays absent, as where pnpm
+							// skipped it.
+							if (superseding === undefined) ranges.delete(name);
+							else
+								ranges.set(name, {
+									range: superseding,
+									optional: true,
+									peer: false,
+									added: true,
+								});
+							continue;
+						}
+						// A peer is in the ranges already; peer metadata alone makes
+						// no edge a peer, as pnpm's lockfile shows.
+						if (declared) continue;
+						const range = lockedRange(name, reference);
+						// A folder, link or archive that an extension adds has no
+						// registry release to pin, and its copy is pnpm's alone.
+						// An optional one stays absent, as where pnpm skipped it.
+						if (range === undefined && optional) continue;
+						if (range === undefined)
+							throw new Error(
+								`The "install" dependency strategy cannot pin ${name} for ${packageName}: pnpm's packageExtensions add it from ${reference}, which has no registry release. Declare ${name} in the application or in ${packageName}'s own manifest.`,
+							);
+						ranges.set(name, {
+							range,
+							optional,
+							peer: false,
+							added: true,
+						});
+					}
+				for (const [name, { range, optional, peer, added }] of [
 					...ranges,
 				].sort(([a], [b]) => compareNames(a, b))) {
 					let override: ReturnType<
 						ApplicationOverrides["forDependency"]
 					>;
-					if (pnpmRules) {
+					// pnpm applied its overrides before it locked an added edge.
+					if (added)
+						override = {
+							spec: range,
+							context: source.overrides ?? overrides,
+						};
+					else if (pnpmRules) {
 						const spec = pnpmRules.forDependency(
 							parentPackage,
 							name,
@@ -1732,24 +1857,6 @@ export async function resolvePinnedRuntimeDependencies(
 							bundleRoot: source.bundleRoot ?? source.directory,
 						};
 
-					if (!child && peer && optional) continue;
-					if (
-						!inBundle &&
-						requirement.local &&
-						(!includeLocal || !child)
-					)
-						throw localRuntimeSourceRequired(name);
-					if (child && !compatible(child)) {
-						// An installed parent's optional registry edge can still have a
-						// contextual lock pin that npm skipped on this platform.
-						if (
-							(source.directory && !optional) ||
-							requirement.local ||
-							child.local
-						)
-							throw unresolved(name, packageName, range);
-						child = undefined;
-					}
 					// pnpm's lockfile pins the variants it skipped on this host.
 					const pin =
 						pnpmDirectories && !inBundle
@@ -1765,23 +1872,56 @@ export async function resolvePinnedRuntimeDependencies(
 						})
 							? pin
 							: undefined;
-					// The lookup past a skipped variant can reach another version that
-					// a farther folder holds, which is not this owner's.
+					// An optional peer that pnpm did not pin may stay absent.
+					if (!child && peer && optional && !pinned) continue;
+					if (
+						!inBundle &&
+						requirement.local &&
+						(!includeLocal || !child)
+					)
+						throw localRuntimeSourceRequired(name);
+					if (child && !compatible(child)) {
+						// An installed parent's optional registry edge can still have a
+						// contextual lock pin that npm skipped on this platform.
+						if (
+							(source.directory &&
+								!optional &&
+								!(added && pinned)) ||
+							requirement.local ||
+							child.local
+						)
+							throw unresolved(name, packageName, range);
+						child = undefined;
+					}
+					// The lookup past a skipped variant, or for a skipped owner, can
+					// reach another version that a farther folder holds, which is not
+					// this owner's. An added edge names no range to check it by.
 					if (
 						child &&
 						pinned &&
-						optional &&
-						!peer &&
+						(source.pnpm || optional || added) &&
 						!requirement.local &&
 						(child.version !== pinned.version ||
-							(child.registryName ?? name) !== pinned.name)
+							(child.registryName ?? name) !== pinned.name ||
+							!(await holdsPnpmKey(child, pinned.key)))
 					)
 						child = undefined;
 					if (!child) {
-						if (peer && optional) continue;
+						if (peer && optional && !pinned) continue;
 						if (
 							requirement.local ||
-							(source.directory && !optional)
+							(source.directory &&
+								!optional &&
+								!(added && pinned))
+						)
+							throw unresolved(name, packageName, range, peer);
+						// A required edge that only pnpm's lockfile records needs its
+						// target there; a missing one shows an incomplete lockfile.
+						if (
+							added &&
+							!pinned &&
+							!source.directory &&
+							!optional
 						)
 							throw unresolved(name, packageName, range, peer);
 						// A patched package's contents are not the registry's.
@@ -1840,9 +1980,9 @@ export async function resolvePinnedRuntimeDependencies(
 								// npm installs the owner without an optional dependency that
 								// the registry does not serve, or that its cutoff rules out;
 								// any other failure still stops.
+								// An optional peer whose pinned release is gone stays absent.
 								if (
 									optional &&
-									!peer &&
 									cause instanceof NoEligibleVersion
 								)
 									continue;
@@ -1860,17 +2000,22 @@ export async function resolvePinnedRuntimeDependencies(
 								!compatible({
 									version,
 									registryName:
-										childMetadata.name ?? requirement.name,
+										childMetadata.name ??
+										pinned?.name ??
+										requirement.name,
 								})
 							)
 								throw unresolved(name, packageName, range);
 							child = {
 								version,
-								...((childMetadata.name ?? requirement.name) !==
-								name
+								...((childMetadata.name ??
+									pinned?.name ??
+									requirement.name) !== name
 									? {
 											registryName:
-												childMetadata.name ?? requirement.name,
+												childMetadata.name ??
+												pinned?.name ??
+												requirement.name,
 										}
 									: {}),
 								// The registry must serve the bytes pnpm locked.
@@ -2028,6 +2173,9 @@ export async function resolvePinnedRuntimeDependencies(
 		return true;
 	};
 
+	// Slots that must hold nothing for an absent optional peer, found while an
+	// earlier layout hoisted another package's copy there.
+	const keptAbsent = new Set<string>();
 	const packageLocation = (scope: string, name: string) =>
 		`${scope ? `${scope}/` : ""}node_modules/${name}`;
 	// Installed bindings constrain peers even before their output nodes are emitted.
@@ -2139,14 +2287,20 @@ export async function resolvePinnedRuntimeDependencies(
 		let reused: string | undefined;
 		while (true) {
 			const location = packageLocation(ancestor, name);
+			if (ancestor !== parent && keptAbsent.has(location)) break;
 			const actual = await contextIdentity(ancestor, name);
 			if (contexts.has(location) && actual !== key) break;
 			let peersMatch = true;
 			for (const [peer, expected] of peers) {
 				const actual = await contextIdentity(ancestor, peer);
 				if (
-					contexts.has(packageLocation(ancestor, peer)) &&
-					actual !== expected
+					(contexts.has(packageLocation(ancestor, peer)) &&
+						actual !== expected) ||
+					// Standing here would put this peer where another package
+					// needs none.
+					(ancestor !== parent &&
+						expected !== undefined &&
+						keptAbsent.has(packageLocation(ancestor, peer)))
 				)
 					peersMatch = false;
 			}
@@ -2211,10 +2365,13 @@ export async function resolvePinnedRuntimeDependencies(
 					reservations.has(slot) &&
 					contexts.get(slot) !== undefined
 				)
-					throw unresolved(
-						peer,
-						name,
-						metadata.peerDependencies?.[peer],
+					throw new AbsentPeerConflict(
+						slot,
+						unresolved(
+							peer,
+							name,
+							metadata.peerDependencies?.[peer],
+						),
 					);
 				reserve(slot, undefined);
 				if (!scope) break;
@@ -2251,107 +2408,130 @@ export async function resolvePinnedRuntimeDependencies(
 		pending.push(location);
 		return location;
 	};
-	for (const name of [...directDependencyNames].sort(
-		compareNames,
-	)) {
-		// require can pass a nearer folder without an entry and load a farther
-		// package, which the trace then names.
-		const binding = bindings.get(name);
-		if (binding === null)
-			throw new Error(
-				`The "install" dependency strategy cannot pin the runtime package "${name}": the server loads two installed copies of it, and the Function Artifact holds one. Reinstall the application so that one copy provides every load.`,
-			);
-		const source = await findInstalledPackage(
-			binding === undefined
-				? appManifestPath
-				: join(binding, "package.json"),
-			name,
-		);
-		if (!source) throw unresolved(name);
-		roots.push(
-			await place(name, {
-				...source,
-				overrides: overrides.forDependency(
-					name,
-					applicationDependencyRequirement(
-						application,
-						name,
-						developmentFirst(source.location),
-					) ?? source.version,
-				).context,
-			}),
-		);
-	}
-	while (pending.length) {
-		const location = pending.shift()!;
-		const node = nodes.get(location)!;
-		const { source, dependency } = node;
-		const { metadata, children } = await resolveSource(
-			dependency.name,
-			source,
-		);
-		for (const field of [
-			"hasInstallScript",
-			"bin",
-			"bundleDependencies",
-			"resolved",
-			"integrity",
-			"license",
-			"engines",
-			"os",
-			"cpu",
-			"libc",
-			"peerDependenciesMeta",
-		] as const) {
-			if (metadata[field] !== undefined)
-				Object.assign(dependency, { [field]: metadata[field] });
-		}
-		const dependencies: Record<string, string> =
-			Object.fromEntries(
-				(metadata.bundleDependencies ?? []).flatMap((name) =>
-					metadata.dependencies?.[name] === undefined ||
-					metadata.optionalDependencies?.[name] !== undefined
-						? []
-						: [[name, metadata.dependencies[name]]],
-				),
-			);
-		const optionalDependencies: Record<string, string> =
-			Object.fromEntries(
-				(metadata.bundleDependencies ?? []).flatMap((name) =>
-					metadata.optionalDependencies?.[name] === undefined
-						? []
-						: [[name, metadata.optionalDependencies[name]]],
-				),
-			);
-		const peerDependencies = { ...metadata.peerDependencies };
-		for (const {
-			name,
-			source: child,
-			optional,
-			peer,
-			declared,
-		} of children) {
-			const childLocation = await place(
+	const layOut = async () => {
+		for (const name of [...directDependencyNames].sort(
+			compareNames,
+		)) {
+			// require can pass a nearer folder without an entry and load a farther
+			// package, which the trace then names.
+			const binding = bindings.get(name);
+			if (binding === null)
+				throw new Error(
+					`The "install" dependency strategy cannot pin the runtime package "${name}": the server loads two installed copies of it, and the Function Artifact holds one. Reinstall the application so that one copy provides every load.`,
+				);
+			const source = await findInstalledPackage(
+				binding === undefined
+					? appManifestPath
+					: join(binding, "package.json"),
 				name,
-				child,
-				peer && !source.directory
-					? parentLocation(location)
-					: location,
 			);
-			node.edges.push({ location: childLocation, optional });
-			if (!peer || source.directory)
-				(optional ? optionalDependencies : dependencies)[name] =
-					declared ?? exactDependencyVersion(child);
-			if (peer)
-				peerDependencies[name] = exactDependencyVersion(child);
+			if (!source) throw unresolved(name);
+			roots.push(
+				await place(name, {
+					...source,
+					overrides: overrides.forDependency(
+						name,
+						applicationDependencyRequirement(
+							application,
+							name,
+							developmentFirst(source.location),
+						) ?? source.version,
+					).context,
+				}),
+			);
 		}
-		if (Object.keys(dependencies).length)
-			dependency.dependencies = dependencies;
-		if (Object.keys(optionalDependencies).length)
-			dependency.optionalDependencies = optionalDependencies;
-		if (Object.keys(peerDependencies).length)
-			dependency.peerDependencies = peerDependencies;
-	}
+		while (pending.length) {
+			const location = pending.shift()!;
+			const node = nodes.get(location)!;
+			const { source, dependency } = node;
+			const { metadata, children } = await resolveSource(
+				dependency.name,
+				source,
+			);
+			for (const field of [
+				"hasInstallScript",
+				"bin",
+				"bundleDependencies",
+				"resolved",
+				"integrity",
+				"license",
+				"engines",
+				"os",
+				"cpu",
+				"libc",
+				"peerDependenciesMeta",
+			] as const) {
+				if (metadata[field] !== undefined)
+					Object.assign(dependency, {
+						[field]: metadata[field],
+					});
+			}
+			const dependencies: Record<string, string> =
+				Object.fromEntries(
+					(metadata.bundleDependencies ?? []).flatMap((name) =>
+						metadata.dependencies?.[name] === undefined ||
+						metadata.optionalDependencies?.[name] !== undefined
+							? []
+							: [[name, metadata.dependencies[name]]],
+					),
+				);
+			const optionalDependencies: Record<string, string> =
+				Object.fromEntries(
+					(metadata.bundleDependencies ?? []).flatMap((name) =>
+						metadata.optionalDependencies?.[name] === undefined
+							? []
+							: [[name, metadata.optionalDependencies[name]]],
+					),
+				);
+			const peerDependencies = { ...metadata.peerDependencies };
+			for (const {
+				name,
+				source: child,
+				optional,
+				peer,
+				declared,
+			} of children) {
+				const childLocation = await place(
+					name,
+					child,
+					peer && !source.directory
+						? parentLocation(location)
+						: location,
+				);
+				node.edges.push({ location: childLocation, optional });
+				if (!peer || source.directory)
+					(optional ? optionalDependencies : dependencies)[
+						name
+					] = declared ?? exactDependencyVersion(child);
+				if (peer)
+					peerDependencies[name] = exactDependencyVersion(child);
+			}
+			if (Object.keys(dependencies).length)
+				dependency.dependencies = dependencies;
+			if (Object.keys(optionalDependencies).length)
+				dependency.optionalDependencies = optionalDependencies;
+			if (Object.keys(peerDependencies).length)
+				dependency.peerDependencies = peerDependencies;
+		}
+	};
+	for (;;)
+		try {
+			await layOut();
+			break;
+		} catch (cause) {
+			if (!(cause instanceof AbsentPeerConflict)) throw cause;
+			// A copy that cannot stay below the slot conflicts for good.
+			if (keptAbsent.has(cause.slot)) throw cause.unresolved;
+			keptAbsent.add(cause.slot);
+			nodes.clear();
+			emittedBindings.clear();
+			emittedSlots.clear();
+			contexts.clear();
+			reservations.clear();
+			installedBindings.clear();
+			pending.length = 0;
+			roots.length = 0;
+		}
 	// Required reachability is per location: an optional discovery cannot demote a required edge.
 	const required = new Set<string>();
 	const requiredPending = [...roots];
@@ -2423,6 +2603,41 @@ export async function resolvePinnedRuntimeDependencies(
 			? dependency
 			: { ...dependency, optional: true },
 	);
+}
+
+/**
+ * The exact registry request for a reference that pnpm's lockfile records, or
+ * undefined for a folder, link or archive.
+ */
+function lockedRange(
+	name: string,
+	reference: string,
+): string | undefined {
+	const locked = withoutPeers(`${name}@${reference}`).slice(
+		name.length + 1,
+	);
+	if (semver.valid(locked)) return locked;
+	const at = locked.lastIndexOf("@");
+	// An alias names a registry package; link: and file: references can end
+	// in a version too.
+	return at > 0 &&
+		/^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/.test(
+			locked.slice(0, at),
+		) &&
+		semver.valid(locked.slice(at + 1))
+		? `npm:${locked}`
+		: undefined;
+}
+
+/** An optional peer that must be absent finds another package's hoisted copy. */
+class AbsentPeerConflict extends Error {
+	readonly slot: string;
+	readonly unresolved: Error;
+	constructor(slot: string, unresolved: Error) {
+		super(unresolved.message);
+		this.slot = slot;
+		this.unresolved = unresolved;
+	}
 }
 
 /** Only real descendants can retain a location owned by the containing tarball. */
