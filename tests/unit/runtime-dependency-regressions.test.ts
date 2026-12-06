@@ -13141,6 +13141,11 @@ describe("runtime dependency regressions", () => {
 			);
 			expect(carrier).toBeDefined();
 			expect(carrier!.dependencies?.leaf).toBeUndefined();
+			// The override leaves the peer declared, and optional.
+			expect(carrier).toMatchObject({
+				peerDependencies: { leaf: "^1.0.0" },
+				peerDependenciesMeta: { leaf: { optional: true } },
+			});
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}
@@ -17978,7 +17983,7 @@ describe("runtime dependency regressions", () => {
 					trace,
 				),
 			).rejects.toThrow(
-				/loads .*vendor\/b\/index\.mjs, but the artifact places its package/,
+				/loads .*vendor[\\/]b[\\/]index\.mjs, but the artifact places its package/,
 			);
 		} finally {
 			await rm(root, { recursive: true, force: true });
@@ -22066,6 +22071,14 @@ try {
 			request: "^3.0.0",
 			replaced: true,
 		},
+		// npm-package-arg trims the qualifier, so " * " is "*", which matches a
+		// Git request too.
+		...["leaf@*", "leaf@ * "].map((key) => ({
+			key,
+			name: "leaf",
+			request: "github:owner/leaf#main",
+			replaced: true,
+		})),
 	])(
 		"matches the npm override selector $key for $name@$request",
 		({ key, name, request, replaced }) => {
