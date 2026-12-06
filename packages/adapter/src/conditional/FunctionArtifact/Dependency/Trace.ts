@@ -622,7 +622,9 @@ export async function traceRuntimeDependencies(
               ) as { name?: unknown; exports?: unknown };
               return typeof name === "string" &&
                 exports !== undefined &&
-                exports !== null
+                exports !== null &&
+                // The artifact leaves out a manifest above the server output.
+                inServer(join(directory, "package.json"))
                 ? name
                 : undefined;
             } catch {

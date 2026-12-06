@@ -650,8 +650,6 @@ async function verifyTracedFilesArePacked(
 		request: { path: string; relative?: string },
 		from: string,
 		expected: string,
-		// The package.json of a folder the artifact holds, if this package or
-		// the one that delivers the expected file holds it.
 		manifestIn: (folder: string) => Promise<string | undefined>,
 	): Promise<boolean> => {
 		const requested =
@@ -702,32 +700,54 @@ async function verifyTracedFilesArePacked(
 			return false;
 		}
 	};
-	// A package's own folders are as its archive packs them.
-	const packedManifest = (from: string) => (folder: string) => {
-		const inner = posix.relative(from, folder);
-		return Promise.resolve(
-			inner === ".." || inner.startsWith("../")
-				? undefined
-				: archived
-						.get(
-							inner === ""
+	// The package.json of a folder the artifact holds. This package's own
+	// folders are as its archive packs them; another package's are as it is
+	// installed, since the planner pins an installed registry copy only as the
+	// registry's own contents, and delivers a local or patched package from
+	// this folder.
+	const manifestAt =
+		(from: string) =>
+		async (folder: string): Promise<string | undefined> => {
+			const innerOf = (location: string) => {
+				const inner = posix.relative(location, folder);
+				return inner === ".." || inner.startsWith("../")
+					? undefined
+					: inner;
+			};
+			const own = innerOf(from);
+			const packed =
+				own === undefined
+					? undefined
+					: archived.get(
+							own === ""
 								? "package.json"
-								: `${inner}/package.json`,
-						)
-						?.toString("utf8"),
-		);
-	};
-	// Another package's are as it is installed: the planner pins an installed
-	// registry copy only as the registry's own contents, and delivers a local
-	// or patched package from this folder.
-	const deliveredManifest =
-		(owner: Owner) => (folder: string) => {
-			const inner = posix.relative(owner.location, folder);
-			return inner === ".." || inner.startsWith("../")
-				? Promise.resolve(undefined)
-				: readFileText(
-						join(owner.root, inner, "package.json"),
-					).catch(() => undefined);
+								: `${own}/package.json`,
+						);
+			if (packed) return packed.toString("utf8");
+			const deliverer = packages
+				.filter(
+					({ location }) =>
+						location !== from && innerOf(location) !== undefined,
+				)
+				.sort(
+					(a, b) => b.location.length - a.location.length,
+				)[0];
+			const inner = deliverer && innerOf(deliverer.location);
+			// A folder in this package that its archive omits is not there.
+			if (
+				inner === undefined ||
+				(own !== undefined &&
+					deliverer!.location.length < from.length) ||
+				inner.split("/").includes("node_modules")
+			)
+				return undefined;
+			for (const root of deliverer!.roots) {
+				const text = await readFileText(
+					join(root, inner, "package.json"),
+				).catch(() => undefined);
+				if (text !== undefined) return text;
+			}
+			return undefined;
 		};
 	const everyLocation = async (
 		check: (from: string) => Promise<boolean>,
@@ -763,7 +783,7 @@ async function verifyTracedFilesArePacked(
 								request,
 								from,
 								posix.join(from, archivedPath),
-								packedManifest(from),
+								manifestAt(from),
 							),
 						))
 					)
@@ -880,7 +900,7 @@ async function verifyTracedFilesArePacked(
 									request,
 									from,
 									posix.join(from, archivedPath),
-									packedManifest(from),
+									manifestAt(from),
 								),
 							))
 						)
@@ -901,9 +921,7 @@ async function verifyTracedFilesArePacked(
 									request,
 									from,
 									posix.join(owner.location, owner.inner),
-									async (folder) =>
-										(await packedManifest(from)(folder)) ??
-										deliveredManifest(owner)(folder),
+									manifestAt(from),
 								),
 							),
 						)
