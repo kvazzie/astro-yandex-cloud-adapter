@@ -1174,10 +1174,13 @@ export async function resolvePinnedRuntimeDependencies(
 		source: DependencySource,
 	) => {
 		source = reconcileSource(packageName, source);
+		// The slot name decides which bundled peers the package itself
+		// provides, so an alias of the same release resolves on its own.
 		const key = JSON.stringify([
 			identity(packageName, source),
 			source.directory,
 			source.overrides?.identity,
+			packageName,
 		]);
 		let result = resolvedSources.get(key);
 		if (!result) {
@@ -1888,7 +1891,8 @@ export async function resolvePinnedRuntimeDependencies(
 								!optional &&
 								!(added && pinned)) ||
 							requirement.local ||
-							child.local
+							// Another edge's local copy gives way to this edge's pin.
+							(child.local && !(optional && pinned))
 						)
 							throw unresolved(name, packageName, range);
 						child = undefined;

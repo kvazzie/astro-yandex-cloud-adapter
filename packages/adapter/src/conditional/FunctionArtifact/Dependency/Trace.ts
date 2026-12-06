@@ -1765,7 +1765,9 @@ function createRequireBases(
       node.type !== "VariableDeclarator" ||
       id?.type !== "Identifier" ||
       init?.type !== "CallExpression" ||
-      !isCreator(init.callee as SyntaxNode)
+      !isCreator(init.callee as SyntaxNode) ||
+      // Only node:module's factory looks requests up from its base.
+      !fromNodeModule(init.callee as SyntaxNode)
     )
       return;
     const argument = (init.arguments as SyntaxNode[])[0];
