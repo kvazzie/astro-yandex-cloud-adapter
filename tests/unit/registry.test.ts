@@ -3111,15 +3111,43 @@ describe("install registry metadata", () => {
 				environment: "./\\${CONFIG_DIR}/rc",
 				applied: false,
 			},
+			// npm expands the project's reference once: RC names a literal
+			// ${PROFILE} folder.
+			{
+				project: "./${RC}/rc",
+				environment: undefined,
+				applied: true,
+				variables: { RC: "config" },
+			},
+			{
+				project: "./${RC}/rc",
+				environment: undefined,
+				applied: false,
+				variables: { RC: "${PROFILE}", PROFILE: "config" },
+			},
 		])(
 			"reads the cutoff from the user config that a workspace names ($project, environment: $environment)",
-			async ({ project: named, environment, applied }) => {
+			async ({
+				project: named,
+				environment,
+				applied,
+				variables,
+			}: {
+				project?: string;
+				environment?: string;
+				applied: boolean;
+				variables?: Record<string, string | undefined>;
+			}) => {
 				const root = await realpath(
 					await mkdtemp(
 						join(tmpdir(), "yandex-npm-before-userconfig-"),
 					),
 				);
 				try {
+					for (const [name, value] of Object.entries(
+						variables ?? {},
+					))
+						if (value !== undefined) vi.stubEnv(name, value);
 					if (environment) {
 						vi.stubEnv("NPM_CONFIG_USERCONFIG", environment);
 						vi.stubEnv("NPM_CONFIG_WORKSPACE", "config");

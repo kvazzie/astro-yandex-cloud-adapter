@@ -669,10 +669,11 @@ async function verifyTracedFilesArePacked(
 							request.relative,
 						),
 					);
+		// require adds only these extensions, to a request and to a main.
 		const names = (candidate: string) =>
 			candidate === expected ||
 			(expected.startsWith(candidate) &&
-				/^(?:\.[^/]+|\/index\.[^/]+)$/.test(
+				/^(?:\/index)?\.(?:js|json|node)$/.test(
 					expected.slice(candidate.length),
 				));
 		// A trailing slash names the folder alone, never a sibling file.

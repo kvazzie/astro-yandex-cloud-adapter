@@ -754,6 +754,27 @@ export interface PnpmWorkspaceRequest {
 }
 
 export async function readPnpmLocalBindings(modules: string) {
+	for (let attempt = 1; ; attempt++) {
+		const read = await readPnpmLocalBindingsOnce(
+			modules,
+			attempt === 3,
+		);
+		if (read) return read;
+	}
+}
+
+/**
+ * One read of an installation's pnpm metadata, or undefined when pnpm
+ * rewrote its layout meanwhile; the last attempt keeps no lockfile then.
+ */
+async function readPnpmLocalBindingsOnce(
+	modules: string,
+	last: boolean,
+) {
+	// pnpm rewrites its layout and lockfile together; both must come from
+	// one install.
+	const layout = join(modules, ".modules.yaml");
+	const initialLayout = await fileIdentity(layout);
 	const metadata = (await readModulesYaml(modules)) as {
 		nodeLinker?: string;
 		virtualStoreDir?: string;
@@ -869,21 +890,10 @@ export async function readPnpmLocalBindings(modules: string) {
 	const standing = async () =>
 		JSON.stringify(
 			await Promise.all(
-				[...new Set([storePath, projectPath])].map((path) =>
-					stat(path).then(
-						({ dev, ino, size, mtimeMs, ctimeMs }) => [
-							dev,
-							ino,
-							size,
-							mtimeMs,
-							ctimeMs,
-						],
-						() => undefined,
-					),
-				),
+				[...new Set([storePath, projectPath])].map(fileIdentity),
 			),
 		);
-	for (let attempt = 1; ; attempt++) {
+	for (let read = 1; ; read++) {
 		// The reads describe the install only while pnpm replaces no lockfile.
 		const before = await standing();
 		storeLock = await readLock(storePath);
@@ -892,11 +902,17 @@ export async function readPnpmLocalBindings(modules: string) {
 				? undefined
 				: await readLock(projectPath);
 		if ((await standing()) === before) break;
-		if (attempt < 3) continue;
+		if (read < 3) continue;
 		// pnpm keeps writing, so no record describes the install.
 		storeLock = { lock: null, mtimeMs: Infinity };
 		projectLock = undefined;
 		break;
+	}
+	// A layout written meanwhile may belong to another lockfile.
+	if ((await fileIdentity(layout)) !== initialLayout) {
+		if (!last) return undefined;
+		storeLock = { lock: null, mtimeMs: Infinity };
+		projectLock = undefined;
 	}
 	// The newer record decides, even when pnpm did not finish writing it: an
 	// older lockfile is no evidence for the current install.
@@ -1497,6 +1513,15 @@ export async function readPnpmLocalBindings(modules: string) {
 		keyOf: (directory: string, location: string) =>
 			locator(directory, location),
 	});
+}
+
+/** The file standing at a path, as far as replacing it changes. */
+async function fileIdentity(path: string): Promise<string> {
+	return stat(path).then(
+		({ dev, ino, size, mtimeMs, ctimeMs }) =>
+			JSON.stringify([dev, ino, size, mtimeMs, ctimeMs]),
+		() => "",
+	);
 }
 
 /**

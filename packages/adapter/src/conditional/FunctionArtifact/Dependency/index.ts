@@ -311,22 +311,18 @@ export async function resolvePinnedRuntimeDependencies(
 	const holdsPnpmKey = async (
 		source: DependencySource,
 		key: string,
-		// Whether a copy that no lockfile records may stand for the key.
-		unrecorded = true,
 	): Promise<boolean> => {
-		if (!source.directory) return unrecorded;
+		if (!source.directory) return true;
 		const location = source.location ?? source.directory;
 		const installation = installedAt(location);
-		if (!installation) return unrecorded;
+		if (!installation) return true;
 		// Another manager installed this copy, with its own peers.
 		if (installation.manager !== "pnpm")
-			return unrecorded && withoutPeers(key) === key;
+			return withoutPeers(key) === key;
 		const recorded = (
 			await pnpmLocalBindings(installation.directories)
 		).keyOf(source.directory, location);
-		return recorded === undefined
-			? unrecorded
-			: recorded === key;
+		return recorded === undefined || recorded === key;
 	};
 	const pnpmLocalBindings = (directories: readonly string[]) => {
 		const id = directories.join("\0");
@@ -1413,8 +1409,6 @@ export async function resolvePinnedRuntimeDependencies(
 						optional: boolean;
 						peer: boolean;
 						added?: true;
-						/** pnpm's key for the non-registry copy an added edge binds. */
-						lockedKey?: string;
 					}
 				>();
 				for (const [name, range] of Object.entries(
@@ -1461,39 +1455,28 @@ export async function resolvePinnedRuntimeDependencies(
 						const aliased = locked.slice(
 							locked.lastIndexOf("@") + 1,
 						);
-						const registry =
-							semver.valid(locked) ||
-							(locked.lastIndexOf("@") > 0 &&
-								semver.valid(aliased));
 						const range = semver.valid(locked)
 							? locked
-							: registry
+							: locked.lastIndexOf("@") > 0 &&
+								  semver.valid(aliased)
 								? `npm:${locked}`
-								: // An installed owner reaches the copy pnpm linked,
-									// which must be the one it recorded.
-									source.directory
-									? "*"
-									: undefined;
+								: undefined;
+						// A folder, link or archive that an extension adds has no
+						// registry release to pin, and its copy is pnpm's alone.
 						if (range === undefined)
 							throw new Error(
-								`The "install" dependency strategy cannot pin ${name} for ${packageName}: pnpm's lockfile adds it from ${locked}, and pnpm did not install ${packageName} on this platform. Install ${packageName} here, or declare ${name} in the application.`,
+								`The "install" dependency strategy cannot pin ${name} for ${packageName}: pnpm's packageExtensions add it from ${locked}, which has no registry release. Declare ${name} in the application or in ${packageName}'s own manifest.`,
 							);
 						ranges.set(name, {
 							range,
 							optional,
 							peer: false,
 							added: true,
-							...(registry
-								? {}
-								: { lockedKey: `${name}@${locked}` }),
 						});
 					}
-				for (const [
-					name,
-					{ range, optional, peer, added, lockedKey },
-				] of [...ranges].sort(([a], [b]) =>
-					compareNames(a, b),
-				)) {
+				for (const [name, { range, optional, peer, added }] of [
+					...ranges,
+				].sort(([a], [b]) => compareNames(a, b))) {
 					let override: ReturnType<
 						ApplicationOverrides["forDependency"]
 					>;
@@ -1841,13 +1824,6 @@ export async function resolvePinnedRuntimeDependencies(
 								  (!installed.local || includeLocal || inBundle)
 								? { ...installed, version: installed.version }
 								: undefined;
-					// The lookup can pass the copy pnpm skipped and reach another.
-					if (
-						child &&
-						lockedKey &&
-						!(await holdsPnpmKey(child, lockedKey, false))
-					)
-						child = undefined;
 					if (child && inBundle)
 						child = {
 							...child,
@@ -1896,7 +1872,7 @@ export async function resolvePinnedRuntimeDependencies(
 					if (
 						child &&
 						pinned &&
-						(source.pnpm || (!peer && (optional || added))) &&
+						(source.pnpm || optional || (!peer && added)) &&
 						!requirement.local &&
 						(child.version !== pinned.version ||
 							(child.registryName ?? name) !== pinned.name ||
@@ -1905,11 +1881,6 @@ export async function resolvePinnedRuntimeDependencies(
 						child = undefined;
 					if (!child) {
 						if (peer && optional && !pinned) continue;
-						// pnpm locked a source the registry does not serve.
-						if (lockedKey) {
-							if (optional) continue;
-							throw unresolved(name, packageName, range);
-						}
 						if (
 							requirement.local ||
 							(source.directory &&

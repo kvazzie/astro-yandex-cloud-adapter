@@ -872,7 +872,13 @@ export async function traceRuntimeDependencies(
     if (
       record &&
       name &&
-      !(name === (await selfNameOf(base)) && [resolved].flat().every(inServer))
+      // A fixed base stays on the build machine, where no self-reference
+      // resolves after deployment.
+      !(
+        !fixed &&
+        name === (await selfNameOf(base)) &&
+        [resolved].flat().every(inServer)
+      )
     )
       imports.push({
         name,
