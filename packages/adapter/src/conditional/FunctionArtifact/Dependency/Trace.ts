@@ -712,11 +712,6 @@ export async function traceRuntimeDependencies(
       throw new Error(`Invalid module specifier ${specifier}`);
     // A lookup from a literal build path stays there after deployment.
     const pinned = fixed ? { fixed: true as const } : {};
-    // The artifact moves the server output to another machine, where a
-    // server file's lookup from a fixed build path finds nothing.
-    // A builtin loads without the base.
-    if (fixed && inServer(parent) && !isBuiltin(specifier))
-      fixedLoads.push({ parent, specifier, base });
     const name = barePackageName(specifier);
     const record = name !== undefined && inServer(parent);
     // An imports map can name a fixed external package that nft cannot
@@ -874,6 +869,12 @@ export async function traceRuntimeDependencies(
       else if (mapped && inServer(parent)) imports.push({ name: mapped, parent });
       throw cause;
     }
+    // The artifact moves the server output to another machine, where a
+    // server file's lookup from a fixed build path finds nothing. A builtin
+    // loads without the base, and a lookup that fails here, as one the
+    // module catches, is not this one.
+    if (fixed && inServer(parent) && !isBuiltin(specifier))
+      fixedLoads.push({ parent, specifier, base });
     // Only a self-reference of the emitted package, which keeps its name and exports,
     // names no dependency; a linked external package can also resolve inside.
     if (
@@ -1566,6 +1567,16 @@ function createRequireBases(
       : key && staticText(key);
   };
   const creators = new Set<unknown>(["createRequire"]);
+  const { scopeOf, declarations } = lexicalScopes(program);
+  // const create = require("node:module").createRequire
+  const aliasesCreator = (node: SyntaxNode) => {
+    const init = node.init as SyntaxNode | undefined;
+    return (
+      init?.type === "MemberExpression" &&
+      property(init) === "createRequire" &&
+      isModuleRequest(init.object as SyntaxNode)
+    );
+  };
   // Declarations that bind node:module, or its createRequire, by name.
   const fromModule = new Set<SyntaxNode>();
   const isModuleRequest = (node: SyntaxNode | undefined): boolean => {
@@ -1576,7 +1587,10 @@ function createRequireBases(
         ? (node.source as SyntaxNode)
         : node?.type === "CallExpression" &&
             (node.callee as SyntaxNode).type === "Identifier" &&
-            (node.callee as SyntaxNode).name === "require"
+            (node.callee as SyntaxNode).name === "require" &&
+            // A local binding named require is another function.
+            declarations("require", scopeOf.get(node.callee as SyntaxNode)) ===
+              undefined
           ? (node.arguments as SyntaxNode[])[0]
           : undefined;
     const value = source && staticText(source);
@@ -1594,7 +1608,8 @@ function createRequireBases(
           fromModule.add(specifier);
     } else if (
       node.type === "VariableDeclarator" &&
-      isModuleRequest(node.init as SyntaxNode | undefined)
+      (isModuleRequest(node.init as SyntaxNode | undefined) ||
+        aliasesCreator(node))
     )
       fromModule.add(node);
   });
@@ -1674,12 +1689,19 @@ function createRequireBases(
     }
     return undefined;
   };
-  const { scopeOf, declarations } = lexicalScopes(program);
   const isCreator = (callee: SyntaxNode) => {
     if (callee.type === "MemberExpression")
       return property(callee) === "createRequire";
-    if (!creators.has(callee.name)) return false;
     const found = declarations(callee.name, scopeOf.get(callee));
+    if (
+      found &&
+      [...found].some(
+        (declaration) =>
+          declaration.type === "VariableDeclarator" && aliasesCreator(declaration),
+      )
+    )
+      return true;
+    if (!creators.has(callee.name)) return false;
     return (
       !found ||
       [...found].some(

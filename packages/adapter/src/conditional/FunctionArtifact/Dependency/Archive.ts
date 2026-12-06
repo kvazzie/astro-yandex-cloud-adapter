@@ -693,13 +693,13 @@ async function verifyTracedFilesArePacked(
 				main?: unknown;
 			};
 			if (typeof main !== "string" || main === "") return false;
-			const target = posix.normalize(posix.join(reached, main));
-			// A main that ends in "/" names a folder, which loads its index.
-			return target.endsWith("/")
-				? /^\/index\.(?:js|json|node)$/.test(
-						expected.slice(target.length - 1),
-					) && expected.startsWith(target)
-				: names(target);
+			// Node resolves the main as a path, which drops a trailing "/", then
+			// tries it as a file, with extensions, and as a folder's index.
+			return names(
+				posix
+					.normalize(posix.join(reached, main))
+					.replace(/\/+$/, ""),
+			);
 		} catch {
 			return false;
 		}
