@@ -90,7 +90,6 @@ export default {
         "packages/targets/src/index.ts",
         "packages/targets/tsconfig.json",
         "packages/targets/tsdown.config.ts",
-        "pnpm-lock.yaml",
         "scripts/update-astro.mjs",
         "tests/fixtures/actions/astro.config.ts",
         "tests/fixtures/actions/package.json",

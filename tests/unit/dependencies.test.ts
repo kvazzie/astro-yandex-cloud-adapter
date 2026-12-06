@@ -24,11 +24,12 @@ describe("install dependency resolution", () => {
 			directory: string,
 			name: string,
 			version: string,
+			dependencies?: Record<string, string>,
 		) => {
 			await mkdir(directory, { recursive: true });
 			await writeFile(
 				join(directory, "package.json"),
-				JSON.stringify({ name, version }),
+				JSON.stringify({ name, version, dependencies }),
 			);
 		};
 		try {
@@ -37,10 +38,12 @@ describe("install dependency resolution", () => {
 				["alpha", "1.0.0"],
 				["beta", "2.0.0"],
 			] as const) {
+				// Each installed parent declares its own shared range.
 				await writePackage(
 					join(app, "node_modules", parent),
 					parent,
 					"1.0.0",
+					{ shared: `^${version}` },
 				);
 				await writePackage(
 					join(
@@ -55,12 +58,8 @@ describe("install dependency resolution", () => {
 				);
 			}
 			const registry: Registry = {
-				resolve(name): Promise<RegistryVersionMetadata> {
-					return Promise.resolve<RegistryVersionMetadata>(
-						name === "shared"
-							? {}
-							: { dependencies: { shared: "^1.0.0 || ^2.0.0" } },
-					);
+				resolve(): Promise<RegistryVersionMetadata> {
+					return Promise.resolve<RegistryVersionMetadata>({});
 				},
 			};
 			const graph = await resolvePinnedRuntimeDependencies(
