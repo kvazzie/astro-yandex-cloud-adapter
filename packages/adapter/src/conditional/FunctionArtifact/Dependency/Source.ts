@@ -775,7 +775,7 @@ async function readPnpmLocalBindingsOnce(
 	// one install.
 	const layout = join(modules, ".modules.yaml");
 	const initialLayout = await fileIdentity(layout);
-	const metadata = (await readModulesYaml(modules)) as {
+	let metadata = (await readModulesYaml(modules)) as {
 		nodeLinker?: string;
 		virtualStoreDir?: string;
 		virtualStoreDirMaxLength?: number | string;
@@ -911,6 +911,9 @@ async function readPnpmLocalBindingsOnce(
 	// A layout written meanwhile may belong to another lockfile.
 	if ((await fileIdentity(layout)) !== initialLayout) {
 		if (!last) return undefined;
+		// pnpm keeps writing: neither its layout nor a lockfile describes the
+		// install.
+		metadata = null;
 		storeLock = { lock: null, mtimeMs: Infinity };
 		projectLock = undefined;
 	}

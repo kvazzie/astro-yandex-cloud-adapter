@@ -127,15 +127,6 @@ export async function traceRuntimeDependencies(
     }
     return identity;
   };
-  const within = (directory: string, path: string) => {
-    const local = relative(directory, path);
-    return (
-      local !== "" &&
-      local !== ".." &&
-      !local.startsWith(`..${sep}`) &&
-      !isAbsolute(local)
-    );
-  };
   const inServer = (path: string) => {
     const local = relative(server, path);
     return (
@@ -721,10 +712,9 @@ export async function traceRuntimeDependencies(
       throw new Error(`Invalid module specifier ${specifier}`);
     // A lookup from a literal build path stays there after deployment.
     const pinned = fixed ? { fixed: true as const } : {};
-    // The server output moves with the artifact; a server file's lookup from
-    // its build path finds nothing after deployment.
-    if (fixed && inServer(parent) && within(dirname(server), base))
-      fixedLoads.push({ parent, specifier, base });
+    // The artifact moves the server output to another machine, where a
+    // server file's lookup from a fixed build path finds nothing.
+    if (fixed && inServer(parent)) fixedLoads.push({ parent, specifier, base });
     const name = barePackageName(specifier);
     const record = name !== undefined && inServer(parent);
     // An imports map can name a fixed external package that nft cannot
