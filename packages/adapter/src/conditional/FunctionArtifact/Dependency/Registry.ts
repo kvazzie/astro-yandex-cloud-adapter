@@ -19,7 +19,8 @@ const FUNCTION_NPM_VERSION = "10.9.0";
 
 /** npm reads the `npm:` alias prefix case-insensitively. */
 export function isRegistryAlias(requirement: string): boolean {
-	return /^npm:/i.test(requirement);
+	// npm-package-arg trims a requirement before reading its type.
+	return /^npm:/i.test(requirement.trim());
 }
 
 /** Separates npm alias identity from its version requirement. */
@@ -29,8 +30,9 @@ export function parseRegistryRequirement(
 ): { name: string; requirement: string } {
 	// npm-package-arg trims a requirement, and npm-pick-manifest reads an
 	// empty one as "*", so selection and checks see one wildcard.
+	requirement = requirement.trim();
 	if (!isRegistryAlias(requirement))
-		return { name, requirement: requirement.trim() || "*" };
+		return { name, requirement: requirement || "*" };
 	const target = requirement.slice(4);
 	const separator = target.lastIndexOf("@");
 	return separator > 0
@@ -224,9 +226,12 @@ export async function readRegistryTarball(
 			],
 			appRoot,
 		);
-		const [packed] = JSON.parse(stdout) as {
-			filename?: string;
-		}[];
+		// npm 10 prints an array of results, npm 12 an object keyed by name.
+		const [packed] = Object.values(
+			JSON.parse(stdout) as
+				| { filename?: string }[]
+				| Record<string, { filename?: string }>,
+		);
 		if (
 			!packed?.filename ||
 			basename(packed.filename) !== packed.filename

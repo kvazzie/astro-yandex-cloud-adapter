@@ -22,6 +22,8 @@ import { pathToFileURL } from "node:url";
 import type * as ChildProcess from "node:child_process";
 
 const command = vi.hoisted(() => vi.fn());
+// Every launch, including those the mock hands to the real npm or Node.
+const launched = vi.hoisted(() => [] as string[][]);
 vi.mock("node:child_process", async (original) => {
 	const actual = await original<typeof ChildProcess>();
 	const { promisify } = await import("node:util");
@@ -41,7 +43,13 @@ vi.mock("node:child_process", async (original) => {
 				args: string[],
 				options?: unknown,
 			) =>
-				file === process.execPath && args.includes("-e")
+				launched.push(
+					file === process.execPath && args[1] === "exec"
+						? args.slice(1)
+						: args,
+				) &&
+				file === process.execPath &&
+				args.includes("-e")
 					? promisify(actual.execFile)(
 							file,
 							args,
@@ -78,6 +86,7 @@ import {
 	npmRegistry,
 	readRegistryTarball,
 	RegistryNotFound,
+	satisfiesRequirement,
 } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
 
 const selectionFields = [
@@ -126,6 +135,7 @@ beforeEach(() => {
 afterEach(() => {
 	Object.defineProperty(process, "platform", hostPlatform);
 	command.mockReset();
+	launched.length = 0;
 	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
 });
@@ -404,6 +414,31 @@ describe("install registry metadata", () => {
 		}
 	});
 
+	it("reads the archive npm 12 names in an object keyed by package", async () => {
+		command.mockImplementation(
+			async (_file: string, args: string[]) => {
+				const folder =
+					args[args.indexOf("--pack-destination") + 1]!;
+				await writeFile(
+					join(folder, "child-1.0.0.tgz"),
+					"bytes",
+				);
+				return {
+					stdout: JSON.stringify({
+						child: { filename: "child-1.0.0.tgz" },
+					}),
+					stderr: "",
+				};
+			},
+		);
+		await expect(
+			readRegistryTarball(
+				"child@1.0.0",
+				pathToFileURL(`${project}/`),
+			),
+		).resolves.toEqual(Buffer.from("bytes"));
+	});
+
 	it("writes the inspected archive under a dry-run setting", async () => {
 		command.mockImplementation(
 			async (_file: string, args: string[]) => {
@@ -431,6 +466,22 @@ describe("install registry metadata", () => {
 			),
 		).resolves.toEqual(Buffer.from("bytes"));
 	});
+
+	it.each([
+		{ name: "actual-leaf", expected: true },
+		{ name: "other", expected: false },
+	])(
+		"checks a spaced npm alias against its target ($name)",
+		({ name, expected }) => {
+			// npm-package-arg trims " npm:actual-leaf@^1 " before reading it.
+			expect(
+				satisfiesRequirement("leaf", " npm:actual-leaf@^1 ", {
+					name,
+					version: "1.2.3",
+				}),
+			).toBe(expected);
+		},
+	);
 
 	it("pins missing optional package ranges from registry metadata", async () => {
 		metadata([
@@ -1877,10 +1928,15 @@ describe("install registry metadata", () => {
 				["config", "get", "tag"],
 				expect.objectContaining({ cwd: member }),
 			);
-			for (const [, args] of command.mock.calls)
-				expect(["exec", "prefix"]).not.toContain(
-					(args as string[])[0],
-				);
+			// npm config's before cutoff runs npm's own loader, from the CLI that
+			// npm exec names in an empty folder; the tag read runs no exec.
+			for (const args of launched) {
+				expect(args[0]).not.toBe("prefix");
+				if (args[0] === "exec")
+					expect(args).toContain(
+						"node --input-type=commonjs -p process.env.npm_execpath",
+					);
+			}
 		},
 	);
 
