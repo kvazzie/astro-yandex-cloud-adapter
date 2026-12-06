@@ -529,10 +529,21 @@ async function configuredBefore(
 		return await read();
 	} catch {
 		const project = await projectNpmrc(appRoot);
-		const environment = Object.entries(process.env).filter(
-			([name, value]) =>
-				value !== undefined &&
-				!/^npm_config_workspaces?$/i.test(name),
+		// npm expands references in its environment settings, which can name
+		// the workspace variables removed below, so they expand here first.
+		const environment = Object.entries(process.env).flatMap(
+			([name, value]): [string, string][] =>
+				value === undefined ||
+				/^npm_config_workspaces?$/i.test(name)
+					? []
+					: [
+							[
+								name,
+								/^npm_config_/i.test(name)
+									? expandReferences(value, process.env)
+									: value,
+							],
+						],
 		);
 		// npm skips an empty environment value.
 		const inEnvironment = (key: string) =>
@@ -684,13 +695,26 @@ function npmrcValue(
 		if (name !== undefined && unquote(name) === key)
 			found = unquote(value!);
 	}
-	return found?.replace(
+	return found === undefined
+		? undefined
+		: expandReferences(found, process.env);
+}
+
+/**
+ * @npmcli/config's ${NAME} replacement, which leaves an unset name as
+ * written and a backslash-escaped one without its escape.
+ */
+function expandReferences(
+	value: string,
+	env: NodeJS.ProcessEnv,
+): string {
+	return value.replace(
 		/(?<!\\)(\\*)\$\{([^${}]+)\}/g,
 		(written, escapes: string, name: string) =>
 			escapes.length % 2
 				? written.slice((escapes.length + 1) / 2)
 				: escapes.slice(escapes.length / 2) +
-					(process.env[name] ?? `\${${name}}`),
+					(env[name] ?? `\${${name}}`),
 	);
 }
 

@@ -79,7 +79,10 @@ vi.mock("node:child_process", () => {
 			) =>
 				args.includes("config") &&
 				args.includes("--global") &&
-				!options?.env?.npm_config_userconfig
+				!Object.keys(options?.env ?? {}).some(
+					(name) =>
+						name.toLowerCase() === "npm_config_userconfig",
+				)
 					? globalConfig(args, options?.env ?? process.env)
 					: (command(file, args, options) as Promise<unknown>),
 		},
@@ -3096,6 +3099,12 @@ describe("install registry metadata", () => {
 				environment: "./config/rc",
 				applied: true,
 			},
+			// npm expands a workspace variable that the read itself leaves out.
+			{
+				project: undefined,
+				environment: "./${NPM_CONFIG_WORKSPACE}/rc",
+				applied: true,
+			},
 		])(
 			"reads the cutoff from the user config that a workspace names ($project, environment: $environment)",
 			async ({ project: named, environment, applied }) => {
@@ -3105,8 +3114,10 @@ describe("install registry metadata", () => {
 					),
 				);
 				try {
-					if (environment)
-						vi.stubEnv("npm_config_userconfig", environment);
+					if (environment) {
+						vi.stubEnv("NPM_CONFIG_USERCONFIG", environment);
+						vi.stubEnv("NPM_CONFIG_WORKSPACE", "config");
+					}
 					const app = join(root, "app");
 					await mkdir(app);
 					await writeFile(
@@ -3148,9 +3159,23 @@ describe("install registry metadata", () => {
 										new Error("ENOWORKSPACES"),
 									);
 								// npm resolves the user config from the folder it runs in.
-								const named = (
-									options as { env?: NodeJS.ProcessEnv }
-								).env?.npm_config_userconfig;
+								const env =
+									(options as { env?: NodeJS.ProcessEnv }).env ??
+									{};
+								// Global mode rejects a workspace selection.
+								if (
+									Object.keys(env).some((name) =>
+										/^npm_config_workspaces?$/i.test(name),
+									)
+								)
+									return Promise.reject(
+										new Error("Workspaces not supported"),
+									);
+								const named = Object.entries(env).find(
+									([name]) =>
+										name.toLowerCase() ===
+										"npm_config_userconfig",
+								)?.[1];
 								const set =
 									named !== undefined &&
 									resolve(

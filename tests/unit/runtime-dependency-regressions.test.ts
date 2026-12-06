@@ -22700,6 +22700,9 @@ try {
 		// An atomic replacement can keep the replaced file's time.
 		{ path: "project", replacements: 1 },
 		{ path: "project", replacements: 3 },
+		// pnpm's default store keeps one lockfile at both paths.
+		{ path: "only", replacements: 1 },
+		{ path: "only", replacements: 3 },
 	])(
 		"reads pnpm's lockfiles again when the $path one is replaced meanwhile ($replacements times)",
 		async ({ path, replacements }) => {
@@ -22722,7 +22725,7 @@ try {
 					join(modules, ".modules.yaml"),
 					JSON.stringify({
 						nodeLinker: "hoisted",
-						virtualStoreDir: ".vs",
+						virtualStoreDir: path === "only" ? ".pnpm" : ".vs",
 						hoistedLocations: {
 							"carrier@1.0.0": ["node_modules/carrier"],
 						},
@@ -22756,7 +22759,7 @@ try {
 					// pnpm replaces a lockfile once the project's has been read.
 					if (
 						(String(text).includes('"native":"2.0.0"') ||
-							(path === "project" &&
+							(path !== "store" &&
 								String(text).includes('"native":"3.0.0"'))) &&
 						replaced < replacements
 					) {
@@ -23106,4 +23109,224 @@ try {
 			await rm(root, { recursive: true, force: true });
 		}
 	});
+
+	it.each([
+		// pnpm 10.33.2 (probe) records an optional peer that an extension adds
+		// on the package's row, beside the manifest's own peerDependenciesMeta.
+		{ installed: true, expected: "1.0.0" },
+		// pnpm locked a provider for the skipped variant's optional peer.
+		{ installed: false, expected: "1.0.0" },
+	])(
+		"keeps an optional peer that pnpm locked (provider installed: $installed)",
+		async ({ installed, expected }) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-pnpm-locked-peer-"),
+				),
+			);
+			try {
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						dependencies: { carrier: "1.0.0" },
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						...(installed
+							? {}
+							: { optionalDependencies: { native: "^1.0.0" } }),
+						...(installed
+							? {
+									peerDependenciesMeta: {
+										api: { optional: true },
+									},
+								}
+							: {}),
+					},
+					...(installed
+						? {
+								"node_modules/api": {
+									name: "api",
+									version: "1.0.0",
+								},
+							}
+						: {}),
+				});
+				await mkdir(join(root, "node_modules/.pnpm"));
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						nodeLinker: "hoisted",
+						hoistedLocations: {
+							"carrier@1.0.0(api@1.0.0)": [
+								"node_modules/carrier",
+							],
+							...(installed
+								? { "api@1.0.0": ["node_modules/api"] }
+								: {}),
+						},
+					}),
+				);
+				await writeFile(
+					join(root, "node_modules/.pnpm/lock.yaml"),
+					JSON.stringify({
+						lockfileVersion: "9.0",
+						packages: {
+							"carrier@1.0.0": {
+								resolution: {},
+								...(installed
+									? {
+											peerDependencies: { api: "^1.0.0" },
+											peerDependenciesMeta: {
+												api: { optional: true },
+											},
+										}
+									: {}),
+							},
+							"api@1.0.0": { resolution: {} },
+							"native@1.0.0": {
+								resolution: {},
+								peerDependencies: { api: "^1.0.0" },
+								peerDependenciesMeta: {
+									api: { optional: true },
+								},
+							},
+						},
+						snapshots: installed
+							? {
+									"carrier@1.0.0(api@1.0.0)": {
+										dependencies: { api: "1.0.0" },
+									},
+									"api@1.0.0": {},
+								}
+							: {
+									"carrier@1.0.0(api@1.0.0)": {
+										optionalDependencies: {
+											native: "1.0.0(api@1.0.0)",
+										},
+									},
+									"native@1.0.0(api@1.0.0)": {
+										dependencies: { api: "1.0.0" },
+										optional: true,
+									},
+									"api@1.0.0": { optional: true },
+								},
+					}),
+				);
+				const graph = await resolvePinnedRuntimeDependencies(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					{
+						resolve: (name, version) =>
+							Promise.resolve({
+								name,
+								version,
+								...(name === "native"
+									? {
+											peerDependencies: { api: "^1.0.0" },
+											peerDependenciesMeta: {
+												api: { optional: true },
+											},
+										}
+									: {}),
+							}),
+					},
+				);
+				expect(
+					graph.find(({ name }) => name === "api"),
+				).toMatchObject({ version: expected });
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each([
+		// An override removed helper@^2, not the ^1 edge pnpm locked.
+		{ reference: "1.2.0", planned: "1.2.0" },
+		// pnpm locked a local archive for a package it skipped here.
+		{ reference: "file:vendor/helper.tgz", planned: undefined },
+	])(
+		"plans the edge an extension adds to a skipped variant from $reference",
+		async ({ reference, planned }) => {
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-pnpm-added-reference-"),
+				),
+			);
+			try {
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						dependencies: { carrier: "1.0.0" },
+					},
+					"node_modules/carrier": {
+						name: "carrier",
+						version: "1.0.0",
+						optionalDependencies: { native: "^1.0.0" },
+					},
+				});
+				await mkdir(join(root, "node_modules/.pnpm"));
+				await writeFile(
+					join(root, "node_modules/.modules.yaml"),
+					JSON.stringify({
+						nodeLinker: "hoisted",
+						hoistedLocations: {
+							"carrier@1.0.0": ["node_modules/carrier"],
+						},
+					}),
+				);
+				await writeFile(
+					join(root, "node_modules/.pnpm/lock.yaml"),
+					JSON.stringify({
+						lockfileVersion: "9.0",
+						overrides: { "helper@^2": "-" },
+						packages: {
+							"carrier@1.0.0": { resolution: {} },
+							"native@1.0.0": { resolution: {} },
+							[`helper@${reference}`]: { resolution: {} },
+						},
+						snapshots: {
+							"carrier@1.0.0": {
+								optionalDependencies: { native: "1.0.0" },
+							},
+							"native@1.0.0": {
+								dependencies: { helper: reference },
+								optional: true,
+							},
+							[`helper@${reference}`]: { optional: true },
+						},
+					}),
+				);
+				const planning = resolvePinnedRuntimeDependencies(
+					pathToFileURL(`${root}/`),
+					new Set(["carrier"]),
+					{
+						// The registry's other helper must not stand in.
+						resolve: (name, version) =>
+							Promise.resolve({
+								name,
+								version:
+									name === "helper" && !/^\d/.test(version)
+										? "9.9.9"
+										: version,
+							}),
+					},
+				);
+				if (planned)
+					expect(
+						(await planning).find(
+							({ name }) => name === "helper",
+						),
+					).toMatchObject({ version: planned });
+				else
+					await expect(planning).rejects.toThrow(
+						/pnpm's lockfile adds it from file:vendor\/helper\.tgz/,
+					);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 });

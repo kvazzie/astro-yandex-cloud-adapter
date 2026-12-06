@@ -1365,8 +1365,7 @@ export async function resolvePinnedRuntimeDependencies(
 					);
 
 				// pnpm's packageExtensions can add peers, which only its lockfile
-				// records. A peer that the manifest's own peerDependenciesMeta alone
-				// names stays out, as npm reads no edge there.
+				// records, keeping the manifest's own peerDependenciesMeta.
 				if (pnpmDirectories) {
 					const locked = (
 						await pnpmLocalBindings(pnpmDirectories)
@@ -1375,9 +1374,7 @@ export async function resolvePinnedRuntimeDependencies(
 						locked.peerDependencies,
 					).filter(
 						([name]) =>
-							metadata.peerDependencies?.[name] === undefined &&
-							metadata.peerDependenciesMeta?.[name] ===
-								undefined,
+							metadata.peerDependencies?.[name] === undefined,
 					);
 					if (added.length > 0) {
 						metadata.peerDependencies = {
@@ -1385,7 +1382,6 @@ export async function resolvePinnedRuntimeDependencies(
 							...Object.fromEntries(added),
 						};
 						metadata.peerDependenciesMeta = {
-							...metadata.peerDependenciesMeta,
 							...Object.fromEntries(
 								added.flatMap(([name]) =>
 									locked.peerDependenciesMeta[name]
@@ -1393,6 +1389,7 @@ export async function resolvePinnedRuntimeDependencies(
 										: [],
 								),
 							),
+							...metadata.peerDependenciesMeta,
 						};
 					}
 				}
@@ -1437,29 +1434,56 @@ export async function resolvePinnedRuntimeDependencies(
 						peer: false,
 					});
 				// pnpm's packageExtensions add dependencies that the package's own
-				// manifest omits; its lockfile alone records them, and an override
-				// that removed one left none there.
+				// manifest omits. Its lockfile alone records them, with overrides
+				// already applied, as the exact reference that pnpm resolved.
 				if (pnpmDirectories)
-					for (const [name, optional] of (
+					for (const [name, { optional, reference }] of (
 						await pnpmLocalBindings(pnpmDirectories)
-					).lockedNames(pnpmOwner))
+					).lockedNames(pnpmOwner)) {
 						if (
-							!ranges.has(name) &&
-							metadata.peerDependenciesMeta?.[name] === undefined
+							ranges.has(name) ||
+							metadata.peerDependenciesMeta?.[name] !== undefined
 						)
-							ranges.set(name, {
-								range: "*",
-								optional,
-								peer: false,
-								added: true,
-							});
+							continue;
+						const locked = withoutPeers(
+							`${name}@${reference}`,
+						).slice(name.length + 1);
+						const aliased = locked.slice(
+							locked.lastIndexOf("@") + 1,
+						);
+						const range = semver.valid(locked)
+							? locked
+							: locked.lastIndexOf("@") > 0 &&
+								  semver.valid(aliased)
+								? `npm:${locked}`
+								: // An installed owner reaches the copy pnpm linked.
+									source.directory
+									? "*"
+									: undefined;
+						if (range === undefined)
+							throw new Error(
+								`The "install" dependency strategy cannot pin ${name} for ${packageName}: pnpm's lockfile adds it from ${locked}, and pnpm did not install ${packageName} on this platform. Install ${packageName} here, or declare ${name} in the application.`,
+							);
+						ranges.set(name, {
+							range,
+							optional,
+							peer: false,
+							added: true,
+						});
+					}
 				for (const [name, { range, optional, peer, added }] of [
 					...ranges,
 				].sort(([a], [b]) => compareNames(a, b))) {
 					let override: ReturnType<
 						ApplicationOverrides["forDependency"]
 					>;
-					if (pnpmRules) {
+					// pnpm applied its overrides before it locked an added edge.
+					if (added)
+						override = {
+							spec: range,
+							context: source.overrides ?? overrides,
+						};
+					else if (pnpmRules) {
 						const spec = pnpmRules.forDependency(
 							parentPackage,
 							name,
@@ -1805,7 +1829,23 @@ export async function resolvePinnedRuntimeDependencies(
 							bundleRoot: source.bundleRoot ?? source.directory,
 						};
 
-					if (!child && peer && optional) continue;
+					// pnpm's lockfile pins the variants it skipped on this host.
+					const pin =
+						pnpmDirectories && !inBundle
+							? (
+									await pnpmLocalBindings(pnpmDirectories)
+								).registryPin(pnpmOwner, name)
+							: undefined;
+					const pinned =
+						pin &&
+						compatible({
+							version: pin.version,
+							registryName: pin.name,
+						})
+							? pin
+							: undefined;
+					// An optional peer that pnpm did not pin may stay absent.
+					if (!child && peer && optional && !pinned) continue;
 					if (
 						!inBundle &&
 						requirement.local &&
@@ -1823,21 +1863,6 @@ export async function resolvePinnedRuntimeDependencies(
 							throw unresolved(name, packageName, range);
 						child = undefined;
 					}
-					// pnpm's lockfile pins the variants it skipped on this host.
-					const pin =
-						pnpmDirectories && !inBundle
-							? (
-									await pnpmLocalBindings(pnpmDirectories)
-								).registryPin(pnpmOwner, name)
-							: undefined;
-					const pinned =
-						pin &&
-						compatible({
-							version: pin.version,
-							registryName: pin.name,
-						})
-							? pin
-							: undefined;
 					// The lookup past a skipped variant, or for a skipped owner, can
 					// reach another version that a farther folder holds, which is not
 					// this owner's. An added edge names no range to check it by.
