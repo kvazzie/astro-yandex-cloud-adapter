@@ -1207,13 +1207,19 @@ async function readPnpmLocalBindingsOnce(
 		importer: unknown,
 	) => {
 		// YAML reads an importer without entries as null.
-		const published = (
-			importer as { publishDirectory?: unknown } | null
-		)?.publishDirectory;
+		const { publishDirectory, linkDirectory } =
+			(importer as {
+				publishDirectory?: unknown;
+				linkDirectory?: unknown;
+			} | null) ?? {};
+		// linkDirectory: false links the project folder itself.
 		return resolve(
 			lockRoot,
 			project,
-			typeof published === "string" ? published : "",
+			typeof publishDirectory === "string" &&
+				linkDirectory !== false
+				? publishDirectory
+				: "",
 		);
 	};
 	const workspaceProject = (
@@ -1828,7 +1834,16 @@ export async function readInstalledProvenance(
 				((bundled?.includes(name) === true &&
 					within(directory)) ||
 					(inBundle && within(bundleRoot)));
-			const override = context.forDependency(name, requested);
+			// An npm rule that cannot apply here, such as a reference to an
+			// unset value in a pnpm installation, leaves the edge as declared.
+			let override: ReturnType<
+				ApplicationOverrides["forDependency"]
+			>;
+			try {
+				override = context.forDependency(name, requested);
+			} catch {
+				override = { spec: requested, context };
+			}
 			// The resolver checks these edges against the raw range, so their provenance must too.
 			const requirement =
 				childInBundle ||
@@ -2039,6 +2054,8 @@ export function parseRuntimeRequirement(
 	| { requirement?: string; local: true }
 	| { requirement: string; local: false }
 ) {
+	// npm-package-arg trims a requirement before it reads its kind.
+	value = value.trim();
 	if (/^(file|link):/.test(value)) return { name, local: true };
 	if (value.startsWith("workspace:")) {
 		const reference = value.slice("workspace:".length);
