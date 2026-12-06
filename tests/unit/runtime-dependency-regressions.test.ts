@@ -2435,6 +2435,52 @@ describe("runtime dependency regressions", () => {
 		20_000,
 	);
 
+	// On Windows chmod leaves a folder traversable.
+	it.skipIf(windows)(
+		"plans beside an unused package whose index it cannot reach",
+		async () => {
+			// Root traverses every folder; the case needs an ordinary user.
+			if (process.getuid?.() === 0) return;
+			const root = await realpath(
+				await mkdtemp(
+					join(tmpdir(), "yandex-unreachable-index-"),
+				),
+			);
+			const locked = join(root, "locked");
+			try {
+				await writeManifests(root, {
+					"": {
+						name: "app",
+						dependencies: { ms: "2.1.3" },
+						devDependencies: { tool: "1.0.0" },
+					},
+					"node_modules/ms": { name: "ms", version: "2.1.3" },
+				});
+				// tool has no manifest, and its index leads into a folder the
+				// build user cannot traverse.
+				await mkdir(join(root, "node_modules/tool"));
+				await mkdir(locked);
+				await writeFile(join(locked, "index.js"), "");
+				await symlink(
+					"../../locked/index.js",
+					join(root, "node_modules/tool/index.js"),
+				);
+				await chmod(locked, 0o000);
+				const graph = await resolveWithLocalSources(
+					pathToFileURL(`${root}/`),
+					new Set(["ms"]),
+					registryStub(),
+				);
+				expect(
+					graph.find(({ name }) => name === "ms"),
+				).toMatchObject({ version: "2.1.3" });
+			} finally {
+				await chmod(locked, 0o700).catch(() => {});
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
 	// On Windows chmod leaves a file readable.
 	it.skipIf(windows)(
 		"plans registry dependencies beside a pnpm marker it cannot read",
@@ -8628,6 +8674,56 @@ describe("runtime dependency regressions", () => {
 						name: "api",
 						range: "^2.0.0",
 						optional: true,
+					},
+				]);
+		},
+	);
+
+	it.each([undefined, "1.0.0"])(
+		"does not take a bundled child's own nested copy as its peer (sibling %s)",
+		(sibling) => {
+			// Arborist marks a peer edge that only the child's own node_modules
+			// could satisfy as PEER LOCAL, which is unsatisfied.
+			const archive = tarball([
+				[
+					"package/package.json",
+					'{"name":"owner","version":"1.0.0"}',
+				],
+				[
+					"package/node_modules/panel/package.json",
+					JSON.stringify({
+						name: "panel",
+						version: "1.0.0",
+						peerDependencies: { api: "^2.0.0" },
+					}),
+				],
+				[
+					"package/node_modules/panel/node_modules/api/package.json",
+					'{"name":"api","version":"2.0.0"}',
+				],
+				...(sibling
+					? ([
+							[
+								"package/node_modules/api/package.json",
+								JSON.stringify({
+									name: "api",
+									version: sibling,
+								}),
+							],
+						] as const)
+					: []),
+			]);
+			if (sibling)
+				expect(() => externalBundledPeers(archive)).toThrow(
+					/api@\^2\.0\.0.*api@1\.0\.0/,
+				);
+			else
+				expect(externalBundledPeers(archive)).toEqual([
+					{
+						child: "node_modules/panel",
+						name: "api",
+						range: "^2.0.0",
+						optional: false,
 					},
 				]);
 		},
