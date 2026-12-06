@@ -6,6 +6,9 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { resolvePinnedRuntimeDependencies } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency";
+// The active resolver, until #113 switches builds to the staged one.
+import { resolvePinnedRuntimeDependencies as resolveActiveRuntimeDependencies } from "../../packages/adapter/src/function/dependencies.js";
+import { formatFunctionPackageJson as formatActiveFunctionPackageJson } from "../../packages/adapter/src/install-lockfile.js";
 import {
 	formatFunctionPackageJson,
 	formatNpmLockfile,
@@ -182,55 +185,68 @@ describe("install dependency resolution", () => {
 		}
 	});
 
-	it("keeps a dependency required when an optional edge discovers it first", async () => {
-		const app = await mkdtemp(
-			join(tmpdir(), "astro-yandex-required-"),
-		);
-		try {
-			await writeFile(
-				join(app, "package.json"),
-				JSON.stringify({ name: "app" }),
+	it.each([
+		{
+			resolver: "staged",
+			resolve: resolvePinnedRuntimeDependencies,
+			format: formatFunctionPackageJson,
+		},
+		{
+			resolver: "active",
+			resolve: resolveActiveRuntimeDependencies,
+			format: formatActiveFunctionPackageJson,
+		},
+	])(
+		"keeps a dependency required when an optional edge discovers it first ($resolver resolver)",
+		async ({ resolve, format }) => {
+			const app = await mkdtemp(
+				join(tmpdir(), "astro-yandex-required-"),
 			);
-			for (const name of ["alpha", "beta", "shared", "leaf"]) {
-				const directory = join(app, "node_modules", name);
-				await mkdir(directory, { recursive: true });
+			try {
 				await writeFile(
-					join(directory, "package.json"),
-					JSON.stringify({ name, version: "1.0.0" }),
+					join(app, "package.json"),
+					JSON.stringify({ name: "app" }),
 				);
-			}
-			const registry: Registry = {
-				resolve(name): Promise<RegistryVersionMetadata> {
-					return Promise.resolve<RegistryVersionMetadata>(
-						name === "alpha"
-							? { optionalDependencies: { shared: "1.0.0" } }
-							: name === "beta"
-								? { dependencies: { shared: "1.0.0" } }
-								: name === "shared"
-									? { dependencies: { leaf: "1.0.0" } }
-									: {},
+				for (const name of ["alpha", "beta", "shared", "leaf"]) {
+					const directory = join(app, "node_modules", name);
+					await mkdir(directory, { recursive: true });
+					await writeFile(
+						join(directory, "package.json"),
+						JSON.stringify({ name, version: "1.0.0" }),
 					);
-				},
-			};
-			const dependencies =
-				await resolvePinnedRuntimeDependencies(
+				}
+				const registry: Registry = {
+					resolve(name): Promise<RegistryVersionMetadata> {
+						return Promise.resolve<RegistryVersionMetadata>(
+							name === "alpha"
+								? { optionalDependencies: { shared: "1.0.0" } }
+								: name === "beta"
+									? { dependencies: { shared: "1.0.0" } }
+									: name === "shared"
+										? { dependencies: { leaf: "1.0.0" } }
+										: {},
+						);
+					},
+				};
+				const dependencies = await resolve(
 					pathToFileURL(`${app}/`),
 					new Set(["alpha", "beta"]),
 					registry,
 				);
-			const packageJson = JSON.parse(
-				formatFunctionPackageJson(dependencies),
-			) as {
-				dependencies: Record<string, string>;
-				optionalDependencies?: unknown;
-			};
-			expect(packageJson.dependencies).toMatchObject({
-				shared: "1.0.0",
-				leaf: "1.0.0",
-			});
-			expect(packageJson.optionalDependencies).toBeUndefined();
-		} finally {
-			await rm(app, { recursive: true, force: true });
-		}
-	});
+				const packageJson = JSON.parse(
+					format(dependencies as never),
+				) as {
+					dependencies: Record<string, string>;
+					optionalDependencies?: unknown;
+				};
+				expect(packageJson.dependencies).toMatchObject({
+					shared: "1.0.0",
+					leaf: "1.0.0",
+				});
+				expect(packageJson.optionalDependencies).toBeUndefined();
+			} finally {
+				await rm(app, { recursive: true, force: true });
+			}
+		},
+	);
 });

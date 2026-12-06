@@ -15,6 +15,7 @@ import pack from "libnpmpack";
 import ssri from "ssri";
 
 import type { PlannedFile } from "../.types.ts";
+import { declared } from "./.overrides.ts";
 import type { ResolvedRuntimeDependency } from "./Metadata.ts";
 import type { ModuleRequest, RuntimeTrace } from "./Trace.ts";
 import { readFileText, stripJsonBom } from "./Source.ts";
@@ -425,8 +426,8 @@ export function externalBundledPeers(
 					name,
 					range,
 					optional:
-						metadata.peerDependenciesMeta?.[name]?.optional ===
-						true,
+						declared(metadata.peerDependenciesMeta, name)
+							?.optional === true,
 				});
 		}
 	return external;

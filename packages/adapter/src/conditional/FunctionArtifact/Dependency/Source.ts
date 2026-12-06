@@ -1194,12 +1194,10 @@ async function readPnpmLocalBindingsOnce(
 				manifest.name !== name.slice(0, at))
 		)
 			return undefined;
-		// A GitHub codeload tarball of a commit is pnpm's record of a Git
-		// dependency; another codeload URL, such as a tag's, is a plain tarball.
-		if (
-			lock?.packages?.[name]?.resolution?.gitHosted === true ||
-			gitOrigin(directory, location, manifest) !== undefined
-		)
+		// pnpm 10.34.9 marks its record of a hosted Git dependency gitHosted;
+		// a direct tarball request for the same URL has no flag. An older
+		// unflagged Git record still serves a Git request through gitOrigin.
+		if (lock?.packages?.[name]?.resolution?.gitHosted === true)
 			return undefined;
 		// pnpm 10.33.2 keys an immutable redirect by the requested URL and keeps
 		// the final one in resolution.tarball (probe).
@@ -1286,8 +1284,10 @@ async function readPnpmLocalBindingsOnce(
 			return undefined;
 		const childKey = locator(child.directory, child.location);
 		const reference =
-			snapshots[ownerKey]?.optionalDependencies?.[slot] ??
-			snapshots[ownerKey]?.dependencies?.[slot];
+			declared(
+				snapshots[ownerKey]?.optionalDependencies,
+				slot,
+			) ?? declared(snapshots[ownerKey]?.dependencies, slot);
 		// A readable lockfile can still hold a value pnpm never writes here.
 		if (typeof reference !== "string" || !reference)
 			return false;
@@ -1517,8 +1517,8 @@ async function readPnpmLocalBindingsOnce(
 	): PnpmPin | undefined => {
 		const edges: Edges | undefined = lockedEdges(owner);
 		const value =
-			edges?.optionalDependencies?.[slot] ??
-			edges?.dependencies?.[slot];
+			declared(edges?.optionalDependencies, slot) ??
+			declared(edges?.dependencies, slot);
 		const reference =
 			typeof value === "string" ? value : value?.version;
 		if (typeof reference !== "string") return undefined;
@@ -2004,7 +2004,7 @@ export async function inspectInstalledSource(
 	const effectiveRequirement =
 		runtimeRequirement ??
 		(isApplication
-			? binding?.rootRequirements[name]
+			? declared(binding?.rootRequirements, name)
 			: undefined) ??
 		requirement;
 	const parent = dirname(directory);
