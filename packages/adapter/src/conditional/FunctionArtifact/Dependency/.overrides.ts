@@ -4,19 +4,35 @@ import npa from "npm-package-arg";
 import semver from "semver";
 import { parseRegistryRequirement } from "./Registry.ts";
 
+/**
+ * A dependency field's own entry for a name; a parsed manifest inherits
+ * Object.prototype, so `constructor` would otherwise read a function.
+ */
+export function declared(
+	field: Record<string, string> | undefined,
+	name: string,
+): string | undefined {
+	return field !== undefined && Object.hasOwn(field, name)
+		? field[name]
+		: undefined;
+}
+
 /** The declared requirement for a root edge in the detected installation. */
 export function applicationDependencyRequirement(
 	application: PackageJson | undefined,
 	name: string,
 	developmentFirst = true,
 ): string | undefined {
-	const development = application?.devDependencies?.[name];
+	const development = declared(
+		application?.devDependencies,
+		name,
+	);
 	return (
 		(developmentFirst ? development : undefined) ??
-		application?.optionalDependencies?.[name] ??
-		application?.dependencies?.[name] ??
+		declared(application?.optionalDependencies, name) ??
+		declared(application?.dependencies, name) ??
 		development ??
-		application?.peerDependencies?.[name]
+		declared(application?.peerDependencies, name)
 	);
 }
 
@@ -31,7 +47,7 @@ function overrideReference(
 		"dependencies",
 		"peerDependencies",
 	] as const) {
-		const value = application[field]?.[name];
+		const value = declared(application[field], name);
 		if (value) return value;
 	}
 	return undefined;
