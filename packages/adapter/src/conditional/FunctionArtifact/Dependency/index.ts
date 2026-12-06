@@ -65,6 +65,7 @@ import {
 import {
 	ApplicationOverrides,
 	applicationDependencyRequirement,
+	declared,
 	PnpmOverrides,
 } from "./.overrides.ts";
 
@@ -1383,7 +1384,8 @@ export async function resolvePinnedRuntimeDependencies(
 						locked.peerDependencies,
 					).filter(
 						([name]) =>
-							metadata.peerDependencies?.[name] === undefined,
+							declared(metadata.peerDependencies, name) ===
+							undefined,
 					);
 					for (const [name] of added) lockedPeers.add(name);
 					if (added.length > 0)
@@ -1397,8 +1399,9 @@ export async function resolvePinnedRuntimeDependencies(
 						locked.peerDependenciesMeta,
 					).filter(
 						([name]) =>
-							metadata.peerDependencies?.[name] !== undefined &&
-							metadata.peerDependenciesMeta?.[name] ===
+							declared(metadata.peerDependencies, name) !==
+								undefined &&
+							declared(metadata.peerDependenciesMeta, name) ===
 								undefined,
 					);
 					if (meta.length > 0)
@@ -1427,8 +1430,8 @@ export async function resolvePinnedRuntimeDependencies(
 					ranges.set(name, {
 						range,
 						optional:
-							metadata.peerDependenciesMeta?.[name]?.optional ===
-							true,
+							declared(metadata.peerDependenciesMeta, name)
+								?.optional === true,
 						peer: true,
 						...(lockedPeers.has(name)
 							? { added: true as const }
@@ -2278,8 +2281,9 @@ export async function resolvePinnedRuntimeDependencies(
 		const peers = Object.keys(metadata.peerDependencies ?? {})
 			.filter(
 				(peer) =>
-					metadata.dependencies?.[peer] === undefined &&
-					metadata.optionalDependencies?.[peer] === undefined,
+					declared(metadata.dependencies, peer) === undefined &&
+					declared(metadata.optionalDependencies, peer) ===
+						undefined,
 			)
 			.map((peer) => {
 				const child = children.find(({ name }) => name === peer);
@@ -2376,7 +2380,7 @@ export async function resolvePinnedRuntimeDependencies(
 						unresolved(
 							peer,
 							name,
-							metadata.peerDependencies?.[peer],
+							declared(metadata.peerDependencies, peer),
 						),
 					);
 				reserve(slot, undefined);
@@ -2479,18 +2483,21 @@ export async function resolvePinnedRuntimeDependencies(
 			const dependencies: Record<string, string> =
 				Object.fromEntries(
 					(metadata.bundleDependencies ?? []).flatMap((name) =>
-						metadata.dependencies?.[name] === undefined ||
-						metadata.optionalDependencies?.[name] !== undefined
+						declared(metadata.dependencies, name) ===
+							undefined ||
+						declared(metadata.optionalDependencies, name) !==
+							undefined
 							? []
-							: [[name, metadata.dependencies[name]]],
+							: [[name, metadata.dependencies![name]!]],
 					),
 				);
 			const optionalDependencies: Record<string, string> =
 				Object.fromEntries(
 					(metadata.bundleDependencies ?? []).flatMap((name) =>
-						metadata.optionalDependencies?.[name] === undefined
+						declared(metadata.optionalDependencies, name) ===
+						undefined
 							? []
-							: [[name, metadata.optionalDependencies[name]]],
+							: [[name, metadata.optionalDependencies![name]!]],
 					),
 				);
 			const peerDependencies = { ...metadata.peerDependencies };

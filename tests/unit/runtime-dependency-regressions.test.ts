@@ -5802,6 +5802,74 @@ describe("runtime dependency regressions", () => {
 		},
 	);
 
+	it("binds a pnpm file: edge named constructor from the field that declares it", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-pnpm-binding-own-")),
+		);
+		try {
+			const key = "constructor@file:constructor.tgz";
+			await mkdir(join(root, "node_modules/.pnpm"), {
+				recursive: true,
+			});
+			await writeFile(
+				join(root, "node_modules/.modules.yaml"),
+				JSON.stringify({
+					nodeLinker: "hoisted",
+					hoistedLocations: {
+						"carrier@file:carrier": ["node_modules/carrier"],
+						[key]: ["node_modules/constructor"],
+					},
+				}),
+			);
+			await writeFile(
+				join(root, "node_modules/.pnpm/lock.yaml"),
+				JSON.stringify({
+					lockfileVersion: "9.0",
+					packages: {
+						"carrier@file:carrier": {
+							resolution: {
+								directory: "carrier",
+								type: "directory",
+							},
+						},
+						[key]: {
+							resolution: { tarball: "file:constructor.tgz" },
+							version: "1.0.0",
+						},
+					},
+					snapshots: {
+						// optionalDependencies inherits a "constructor" member.
+						"carrier@file:carrier": {
+							dependencies: {
+								constructor: "file:constructor.tgz",
+							},
+							optionalDependencies: { other: "1.0.0" },
+						},
+						[key]: {},
+					},
+				}),
+			);
+			const bindings = await readPnpmLocalBindings(
+				join(root, "node_modules"),
+			);
+			const child = join(root, "node_modules/constructor");
+			expect(
+				bindings(
+					join(root, "node_modules/carrier"),
+					"constructor",
+					{
+						directory: child,
+						location: child,
+						manifest: { name: "constructor", version: "1.0.0" },
+					} as Parameters<typeof bindings>[2],
+					() => join(root, "constructor.tgz"),
+				),
+			).toBe(true);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it.each([
 		[{ name: "leaf", version: "1.0.0" }, true],
 		// A later install replaced the slot's contents under the old key.
@@ -6625,12 +6693,14 @@ describe("runtime dependency regressions", () => {
 
 	it.each([
 		// A tag's tarball is a plain remote tarball.
-		["a tag", "refs/tags/v1.0.0", true],
-		// A commit's tarball is pnpm's record of a Git dependency.
-		["a commit", "1".repeat(40), false],
+		["a tag", "refs/tags/v1.0.0", false, true],
+		// pnpm 10.34.9 records a direct tarball request without gitHosted.
+		["a commit", "1".repeat(40), false, true],
+		// A gitHosted record is pnpm's record of a Git dependency.
+		["a commit marked gitHosted", "1".repeat(40), true, false],
 	] as const)(
 		"reads a GitHub codeload tarball of %s as a remote origin only when it is no Git record",
-		async (_case, ref, remote) => {
+		async (_case, ref, gitHosted, remote) => {
 			const root = await realpath(
 				await mkdtemp(
 					join(tmpdir(), "yandex-pnpm-codeload-tag-"),
@@ -6655,7 +6725,10 @@ describe("runtime dependency regressions", () => {
 						lockfileVersion: "9.0",
 						packages: {
 							[key]: {
-								resolution: { tarball: url },
+								resolution: {
+									tarball: url,
+									...(gitHosted ? { gitHosted } : {}),
+								},
 								version: "1.0.0",
 							},
 						},
@@ -6666,12 +6739,16 @@ describe("runtime dependency regressions", () => {
 					join(root, "node_modules"),
 				);
 				const leaf = join(root, "node_modules/leaf");
-				expect(
-					bindings.remoteOrigin(leaf, leaf, {
-						name: "leaf",
-						version: "1.0.0",
-					}),
-				).toBe(remote ? url : undefined);
+				const manifest = { name: "leaf", version: "1.0.0" };
+				expect(bindings.remoteOrigin(leaf, leaf, manifest)).toBe(
+					remote ? url : undefined,
+				);
+				// A Git request for the commit still reads the record as Git.
+				expect(bindings.gitOrigin(leaf, leaf, manifest)).toBe(
+					ref.startsWith("refs/")
+						? undefined
+						: `github:owner/leaf#${ref}`,
+				);
 			} finally {
 				await rm(root, { recursive: true, force: true });
 			}
@@ -22245,6 +22322,27 @@ try {
 		},
 	);
 
+	it("names an override context apart from a nested one that a slash would spell alike", () => {
+		const read = (overrides: Record<string, unknown>) =>
+			new ApplicationOverrides({
+				overrides,
+			} as ConstructorParameters<
+				typeof ApplicationOverrides
+			>[0]);
+		const direct = read({
+			"parent@file:../vendor/child": { leaf: "1.0.0" },
+		}).forDependency("parent", "file:../vendor/child").context;
+		const nested = read({
+			"parent@file:../vendor": { child: { leaf: "2.0.0" } },
+		})
+			.forDependency("parent", "file:../vendor")
+			.context.forDependency("child", "1.0.0").context;
+		expect(direct.forDependency("leaf", "*").spec).toBe("1.0.0");
+		expect(nested.forDependency("leaf", "*").spec).toBe("2.0.0");
+		// The caches key dependency contexts by this identity.
+		expect(direct.identity).not.toBe(nested.identity);
+	});
+
 	it.each([
 		{ first: "alpha", second: "beta", direct: false },
 		{ first: "beta", second: "alpha", direct: false },
@@ -22310,6 +22408,59 @@ try {
 			}
 		},
 	);
+
+	it("keeps an absent optional peer named constructor when its owner has other dependencies", async () => {
+		const root = await realpath(
+			await mkdtemp(
+				join(tmpdir(), "yandex-absent-peer-constructor-"),
+			),
+		);
+		try {
+			await writeManifests(root, {
+				"": { name: "app" },
+				"node_modules/alpha": {
+					name: "alpha",
+					version: "1.0.0",
+					dependencies: { constructor: "2.0.0" },
+				},
+				"node_modules/alpha/node_modules/constructor": {
+					name: "constructor",
+					version: "2.0.0",
+				},
+				"node_modules/beta": {
+					name: "beta",
+					version: "1.0.0",
+					dependencies: { consumer: "1.0.0" },
+				},
+				// A dependencies object inherits a "constructor" member.
+				"node_modules/beta/node_modules/consumer": {
+					name: "consumer",
+					version: "1.0.0",
+					dependencies: { other: "1.0.0" },
+					peerDependencies: { constructor: "^1.0.0" },
+					peerDependenciesMeta: {
+						constructor: { optional: true },
+					},
+				},
+				"node_modules/beta/node_modules/other": {
+					name: "other",
+					version: "1.0.0",
+				},
+			});
+			const graph = await resolvePinnedRuntimeDependencies(
+				pathToFileURL(`${root}/`),
+				new Set(["alpha", "beta"]),
+				registryStub(),
+			);
+			expect(
+				graph
+					.filter(({ name }) => name === "constructor")
+					.map(({ location }) => location),
+			).toEqual(["node_modules/alpha/node_modules/constructor"]);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 
 	it("keeps a plugin and its peer private beside an optional peer that another package lacks", async () => {
 		const root = await realpath(

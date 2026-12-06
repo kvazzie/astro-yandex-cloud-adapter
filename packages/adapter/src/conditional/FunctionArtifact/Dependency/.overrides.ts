@@ -5,14 +5,14 @@ import semver from "semver";
 import { parseRegistryRequirement } from "./Registry.ts";
 
 /**
- * A dependency field's own entry for a name; a parsed manifest inherits
+ * A dependency field's own entry for a name. A parsed manifest inherits
  * Object.prototype, so `constructor` would otherwise read a function.
  */
-export function declared(
-	field: Record<string, string> | undefined,
+export function declared<T>(
+	field: Readonly<Record<string, T>> | null | undefined,
 	name: string,
-): string | undefined {
-	return field !== undefined && Object.hasOwn(field, name)
+): T | undefined {
+	return field != null && Object.hasOwn(field, name)
 		? field[name]
 		: undefined;
 }
@@ -96,7 +96,10 @@ export class ApplicationOverrides {
 				: parent
 					? this.range
 					: undefined;
-		this.identity = parent ? `${parent.identity}/${key}` : "";
+		// A key can hold "/", so each one is encoded.
+		this.identity = parent
+			? `${parent.identity}/${JSON.stringify(key)}`
+			: "";
 		this.children = Object.entries(object)
 			.filter(([name]) => name !== ".")
 			.map(

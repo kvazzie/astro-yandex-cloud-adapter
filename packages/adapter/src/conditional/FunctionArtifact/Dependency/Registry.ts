@@ -294,7 +294,16 @@ function npmSelection(
 				...(before ? { before } : {}),
 			},
 		)?.version;
-	} catch {
+	} catch (cause) {
+		// npm-pick-manifest's ETARGET: the registry answered, and no version
+		// qualifies. The before cutoff reports its own reason.
+		if (
+			!before &&
+			(cause as { code?: unknown } | null)?.code === "ETARGET"
+		)
+			throw new NoEligibleVersion(
+				`The "install" dependency strategy found no version of ${packageName} that npm would install for ${requirement}.`,
+			);
 		return undefined;
 	}
 }
