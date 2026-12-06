@@ -778,8 +778,9 @@ async function verifyTracedFilesArePacked(
 				for (const request of requests
 					.get(real)
 					?.get(await canonical(parent)) ?? []) {
-					if (!("path" in request)) continue;
+					// A fixed lookup base fails after deployment, by name too.
 					if (request.fixed) throw fixedPathLoad(file);
+					if (!("path" in request)) continue;
 					if (
 						!(await everyLocation((from) =>
 							reachesFrom(
