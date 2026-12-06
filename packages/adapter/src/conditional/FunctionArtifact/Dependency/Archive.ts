@@ -392,7 +392,12 @@ export function externalBundledPeers(
 				Object.hasOwn(metadata.optionalDependencies ?? {}, name)
 			)
 				continue;
-			let scope = child;
+			// npm looks for a peer beside the child, never in its own
+			// node_modules (Arborist's PEER LOCAL edge is unsatisfied).
+			let scope =
+				/^(.*?)\/?node_modules\/(?:@[^/]+\/)?[^/]+$/.exec(
+					child,
+				)?.[1] || ".";
 			let provider: RegistryVersionMetadata | undefined;
 			while (true) {
 				provider = manifests.get(

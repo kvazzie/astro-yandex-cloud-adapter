@@ -1193,13 +1193,19 @@ export async function traceRuntimeDependencies(
         : [],
     );
     if (new Set(loaded.map(({ copy }) => copy)).size > 1) bindings.set(name, null);
-    // Links in several folders can reach the one copy; the outermost names it.
+    // Links in several folders can reach the one copy; the outermost names it,
+    // and the path order breaks a tie whatever order the lookups finished in.
     else if (loaded.length)
       bindings.set(
         name,
         loaded
           .map(({ binding }) => binding)
-          .reduce((outer, next) => (next.length < outer.length ? next : outer)),
+          .reduce((outer, next) =>
+            next.length < outer.length ||
+            (next.length === outer.length && next < outer)
+              ? next
+              : outer,
+          ),
       );
   }
   return { packages, bindings, files: traced, parents: parentsOf, requests };

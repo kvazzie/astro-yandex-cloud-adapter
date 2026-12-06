@@ -86,8 +86,12 @@ describe.each(formatters)(
 				nanoid: "3.3.17",
 			});
 			expect(
-				lockfile.packages?.["node_modules/nanoid"]?.version,
-			).toBe("3.3.17");
+				lockfile.packages?.["node_modules/nanoid"],
+			).toMatchObject({
+				version: "3.3.17",
+				resolved: nanoid.resolved,
+				integrity: nanoid.integrity,
+			});
 			for (const entry of Object.values(
 				lockfile.packages ?? {},
 			)) {

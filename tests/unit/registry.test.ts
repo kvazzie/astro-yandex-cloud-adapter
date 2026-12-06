@@ -56,25 +56,37 @@ vi.mock("node:child_process", async (original) => {
 							options as Parameters<typeof actual.execFile>[2],
 						)
 					: // npm exec, as runNpm launches it on either platform, runs
-						// the host's npm.
-						(file === "npm" && args[0] === "exec") ||
-						  (file === process.execPath && args[1] === "exec")
+						// the host's npm: through the npm CLI that runNpm chose, or
+						// the one beside Node for a bare npm on Windows.
+						file === process.execPath && args[1] === "exec"
 						? promisify(actual.execFile)(
-								windows ? process.execPath : "npm",
-								[
-									...(windows
-										? [
-												path.join(
-													path.dirname(process.execPath),
-													"node_modules/npm/bin/npm-cli.js",
-												),
-											]
-										: []),
-									...args.slice(file === "npm" ? 0 : 1),
-								],
+								file,
+								args,
 								options as Parameters<typeof actual.execFile>[2],
 							)
-						: (command(file, args, options) as Promise<unknown>),
+						: file === "npm" && args[0] === "exec"
+							? promisify(actual.execFile)(
+									windows ? process.execPath : "npm",
+									[
+										...(windows
+											? [
+													path.join(
+														path.dirname(process.execPath),
+														"node_modules/npm/bin/npm-cli.js",
+													),
+												]
+											: []),
+										...args,
+									],
+									options as Parameters<
+										typeof actual.execFile
+									>[2],
+								)
+							: (command(
+									file,
+									args,
+									options,
+								) as Promise<unknown>),
 		},
 	);
 	return { execFile };
@@ -2423,15 +2435,20 @@ describe("install registry metadata", () => {
 							stdout: `${args[2] === "before" ? cutoff.toString() : "next"}\n`,
 							stderr: "",
 						});
+					const first = reads++ === 0;
 					const tags = {
 						latest: "1.2.0",
-						next: reads++ === 0 ? "1.0.0" : "1.1.0",
+						next: first ? "1.0.0" : "1.1.0",
 					};
 					const version = viewed(args[args.indexOf("--") + 1]!);
 					const rows = Object.keys(dated).map((entry) => ({
 						version: entry,
 						"dist-tags": tags,
 						time: dated,
+						// The move lifts 1.0.0's deprecation.
+						...(first && entry === "1.0.0"
+							? { deprecated: "use 1.1.0" }
+							: {}),
 					}));
 					return reply(
 						version === "*"
