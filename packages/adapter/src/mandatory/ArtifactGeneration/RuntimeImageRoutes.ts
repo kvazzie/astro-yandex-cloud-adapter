@@ -107,6 +107,26 @@ export async function hasRuntimeImageCalls(
 		const binding = readIdentifierBindings(syntax);
 		// Manifest property names survive identifier minification.
 		visitSyntax(syntax, (node, ancestors) => {
+			// Astro's separately emitted island manifest exports its map as default,
+			// as build completion reads it.
+			if (url.includes("server-island-manifest")) {
+				const local =
+					node.type === "ExportDefaultDeclaration"
+						? node.declaration
+						: node.type === "ExportSpecifier" &&
+							  isSyntaxNode(node.exported) &&
+							  (node.exported.name ??
+									getStaticString(node.exported)) === "default"
+							? node.local
+							: undefined;
+				if (
+					isSyntaxNode(local) &&
+					local.type === "Identifier" &&
+					typeof local.name === "string" &&
+					binding(local) === declarations.get(local.name)?.id
+				)
+					dispatchNames.set(local.name, "island");
+			}
 			if (node.type !== "Property" || !isSyntaxNode(node.key))
 				return;
 			const key = propertyKey(node);
@@ -434,6 +454,14 @@ export async function hasRuntimeImageCalls(
 			const size = forwarded.size;
 			for (const node of syntax.body as unknown[]) {
 				if (!isSyntaxNode(node)) continue;
+				// `export default getImage` forwards an imported wrapper.
+				if (
+					node.type === "ExportDefaultDeclaration" &&
+					isSyntaxNode(node.declaration) &&
+					node.declaration.type === "Identifier" &&
+					imported.has(nameOf(node.declaration) ?? "")
+				)
+					forwarded.add("default");
 				if (
 					node.type === "ExportAllDeclaration" &&
 					!node.exported

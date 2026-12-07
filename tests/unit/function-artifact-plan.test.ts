@@ -42,6 +42,7 @@ import * as FunctionArtifact from "../../packages/adapter/src/conditional/Functi
 import * as Options from "../../packages/adapter/src/Options";
 import type { RoutePlan } from "../../packages/adapter/src/mandatory/ArtifactGeneration/RouteRequirements";
 import { hasRuntimeImageCalls } from "../../packages/adapter/src/mandatory/ArtifactGeneration/RuntimeImageRoutes";
+import { hasServerIslandEntries } from "../../packages/adapter/src/mandatory/ArtifactGeneration/index.ts";
 import {
 	planPackageFiles,
 	validateFunctionEntrypoint,
@@ -1195,6 +1196,13 @@ describe("Function Artifact mutation plans", () => {
 			accepted: false,
 		},
 		{
+			loader: "a data file read at runtime",
+			source:
+				"import { readFileSync } from 'node:fs'; export const data = readFileSync(new URL('../data.json', import.meta.url), 'utf8');",
+			accepted: false,
+			message: /data\.json from outside the server output/,
+		},
+		{
 			loader: "only builtins",
 			source:
 				"const load = createRequire(import.meta.url); load('node:fs');",
@@ -1202,12 +1210,16 @@ describe("Function Artifact mutation plans", () => {
 		},
 	])(
 		"checks bundle loads outside the server output ($loader)",
-		async ({ source, accepted }) => {
+		async ({ source, accepted, message }) => {
 			const f = await fixture();
 			// The addon sits beside the server output, which the artifact does not ship.
 			await writeFile(
 				new URL("addon.node", new URL("../", f.server)),
 				Buffer.from([0x7f, 0x45, 0x4c, 0x46]),
+			);
+			await writeFile(
+				new URL("data.json", new URL("../", f.server)),
+				"{}",
 			);
 			await writeFile(
 				new URL("index.js", f.server),
@@ -1228,7 +1240,8 @@ describe("Function Artifact mutation plans", () => {
 			expect(result._tag).toBe(accepted ? "Right" : "Left");
 			if (result._tag === "Left")
 				expect(result.left.message).toMatch(
-					/native runtime module.*addon\.node.*dependencyStrategy: "install"/s,
+					message ??
+						/native runtime module.*addon\.node.*dependencyStrategy: "install"/s,
 				);
 		},
 	);
@@ -6655,6 +6668,44 @@ ${f.index}`,
 		},
 	);
 
+	it.each<{
+		name: string;
+		files: Record<string, string>;
+		expected: boolean;
+	}>([
+		{
+			name: "the manifest's empty map beside a nested map of the same name",
+			files: {
+				"index.js":
+					"const a=new Map([]);export const m={serverIslandMap:a};function f(){const a=new Map([['X',()=>import('./x.js')]]);return a}",
+			},
+			expected: false,
+		},
+		{
+			name: "a separate island manifest's default export",
+			files: {
+				"index.js": "export const m={};",
+				"chunks/_virtual_astro_server-island-manifest-x.js":
+					"const a=new Map([['Card',()=>import('../card.js')]]);export {a as default};",
+			},
+			expected: true,
+		},
+	])(
+		"reads island entries from $name",
+		async ({ files, expected }) => {
+			const f = await fixture();
+			for (const [file, contents] of Object.entries(files)) {
+				await mkdir(new URL(".", new URL(file, f.server)), {
+					recursive: true,
+				});
+				await writeFile(new URL(file, f.server), contents);
+			}
+			expect(await hasServerIslandEntries(f.server)).toBe(
+				expected,
+			);
+		},
+	);
+
 	it("parses a reachable CommonJS file under a commonjs package scope as CommonJS", async () => {
 		const f = await fixture();
 		await mkdir(new URL("support/", f.server), {
@@ -6832,6 +6883,30 @@ ${f.index}`,
 			expected: true,
 		},
 		{
+			name: "default export of a wrapper imported from astro:assets",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import image from './barrel.mjs'; export const x = image({});",
+			files: {
+				"barrel.mjs":
+					"import { getImage } from 'astro:assets'; export default getImage;",
+			},
+			expected: true,
+		},
+		{
+			name: "loader in a separately emitted island manifest",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b,serverIslandMap:()=>import('./chunks/_virtual_astro_server-island-manifest-x.js')};",
+			page: "export const page = true;",
+			files: {
+				"chunks/_virtual_astro_server-island-manifest-x.js":
+					"const a=new Map([['Card',()=>import('../card.js')]]);export {a as default};",
+				"card.js":
+					"import * as images from './assets.mjs'; export const image = images.renderImage({});",
+			},
+			expected: true,
+		},
+		{
 			name: "unselected loader in a selected dispatch chunk",
 			index:
 				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
@@ -6848,8 +6923,14 @@ ${f.index}`,
 		"finds runtime image calls from manifest roots: $name",
 		async ({ index, page, files, expected }) => {
 			const f = await fixture();
-			for (const [file, contents] of Object.entries(files ?? {}))
+			for (const [file, contents] of Object.entries(
+				files ?? {},
+			)) {
+				await mkdir(new URL(".", new URL(file, f.server)), {
+					recursive: true,
+				});
 				await writeFile(new URL(file, f.server), contents);
+			}
 			await writeFile(
 				new URL("index.js", f.server),
 				`${index}\nfunction h(e,x,p,q){return q}export{h as handler};`,
@@ -8121,7 +8202,8 @@ console.log(JSON.stringify({ type: globalThis.handlerType, ${expression} }));`,
 						},
 					),
 				);
-			const lock = (await plan("install")).mutations.find(
+			const installed = await plan("install");
+			const lock = installed.mutations.find(
 				(m) =>
 					m.kind === "writeFile" &&
 					m.path.pathname.endsWith("package-lock.json"),
@@ -8139,6 +8221,21 @@ console.log(JSON.stringify({ type: globalThis.handlerType, ${expression} }));`,
 				expect(packages).not.toHaveProperty(
 					"node_modules/helper",
 				);
+				// The generated package.json keeps the null target, so Node still
+				// blocks the import instead of reaching the default target.
+				const manifest = installed.mutations.find(
+					(m) =>
+						m.kind === "writeFile" &&
+						m.path.pathname.endsWith("/package.json"),
+				);
+				expect(
+					manifest?.kind === "writeFile" &&
+						(
+							JSON.parse(manifest.contents) as {
+								imports?: unknown;
+							}
+						).imports,
+				).toEqual({ [key]: JSON.parse(target) as unknown });
 				await expect(plan("bundle")).resolves.toBeDefined();
 				return;
 			}
@@ -8449,6 +8546,44 @@ console.log(JSON.stringify(m.helped));`,
 		expect([...trace.packages]).toEqual(["ext"]);
 	});
 
+	it("keeps a server output that a client directory link's target contains", async () => {
+		const f = await fixture();
+		const outDir = f.build.config.outDir;
+		const server = new URL("shared/function/", outDir);
+		await mkdir(server, { recursive: true });
+		await writeFile(new URL("logo.svg", server), "<svg/>");
+		const client = new URL("client/", outDir);
+		await mkdir(client, { recursive: true });
+		// client/assets/function/logo.svg reaches the server output.
+		await symlink(
+			"../shared",
+			fileURLToPath(new URL("assets", client)),
+			"dir",
+		);
+		const build = {
+			...f.build,
+			config: {
+				...f.build.config,
+				build: { ...f.build.config.build, client, server },
+			},
+		};
+		const routePlan = {
+			...f.routePlan,
+			routes: f.routePlan.routes.filter(
+				(route) => route.kind === "prerendered",
+			),
+		};
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					build,
+					routePlan,
+					settings,
+				),
+			),
+		).rejects.toThrow(/overlaps the client output/);
+	});
+
 	it("writes the wrapped entrypoint only after every other mutation", async () => {
 		const f = await fixture();
 		const source = new URL(
@@ -8624,7 +8759,7 @@ console.log(JSON.stringify({ directory: policy.artifactDirectory.href, page: Obj
 					settings,
 				),
 			),
-		).rejects.toThrow(/links outside the server output/);
+		).rejects.toThrow(/outside the server output/);
 		expect(await readFile(outside, "utf8")).toBe(f.index);
 	});
 
