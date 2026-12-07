@@ -47,7 +47,11 @@ import {
 	validateFunctionEntrypoint,
 } from "../../packages/adapter/src/conditional/FunctionArtifact/Prepare.ts";
 import { externalBundledPeers } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Archive.ts";
-import { parseRegistryRequirement } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
+import {
+	npmRegistry,
+	parseRegistryRequirement,
+} from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
+import { applicationRegistry } from "../../packages/adapter/src/conditional/FunctionArtifact/.plan.ts";
 import { parseRuntimeRequirement } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Source.ts";
 import { traceRuntimeDependencies } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Trace.ts";
 
@@ -6651,6 +6655,42 @@ ${f.index}`,
 		},
 	);
 
+	it("parses a reachable CommonJS file under a commonjs package scope as CommonJS", async () => {
+		const f = await fixture();
+		await mkdir(new URL("support/", f.server), {
+			recursive: true,
+		});
+		await writeFile(
+			new URL("support/package.json", f.server),
+			'{"type":"commonjs"}',
+		);
+		// Top-level return is valid CommonJS and a syntax error in ESM.
+		await writeFile(
+			new URL("support/tool.js", f.server),
+			"if (require.main !== module) return; module.exports = 1;",
+		);
+		await writeFile(
+			new URL("foo.js", f.server),
+			"import tool from './support/tool.js'; export const page = tool;",
+		);
+		await expect(
+			hasRuntimeImageCalls(
+				f.server,
+				[
+					{
+						entrypoint: "page:foo",
+						origin: "project",
+						pattern: "/foo",
+						isPrerendered: false,
+					} as Parameters<
+						typeof hasRuntimeImageCalls
+					>[1][number],
+				],
+				new Map(),
+			),
+		).resolves.toBe(false);
+	});
+
 	it("names a reachable emitted module that does not parse", async () => {
 		const f = await fixture();
 		await writeFile(
@@ -6673,6 +6713,25 @@ ${f.index}`,
 				new Map(),
 			),
 		).rejects.toThrow(/foo\.js/);
+	});
+
+	it("keeps npm's cutoff for a fresh pick through the default registry", async () => {
+		const resolve = vi
+			.spyOn(npmRegistry, "resolve")
+			.mockResolvedValue({ version: "1.0.0" });
+		const root = new URL("file:///app/");
+		await applicationRegistry(root).resolve(
+			"leaf",
+			"1.0.0",
+			undefined,
+			true,
+		);
+		expect(resolve).toHaveBeenCalledWith(
+			"leaf",
+			"1.0.0",
+			root,
+			true,
+		);
 	});
 
 	it.each<{
@@ -6739,6 +6798,36 @@ ${f.index}`,
 					"import * as images from './assets.mjs'; const serverIslandMap=new Map([['Island',()=>import('./island.js')]]); export const render = async () => images.renderImage({}); export {serverIslandMap};",
 				"island.js":
 					"import { render } from './islands.js'; export default render;",
+			},
+			expected: true,
+		},
+		{
+			name: "pageMap under a template-literal key",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={[`pageMap`]:b};",
+			page: "import * as images from './assets.mjs'; export const image = images.renderImage({});",
+			expected: true,
+		},
+		{
+			name: "default import of a forwarded image wrapper",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import image from './barrel.mjs'; export const x = image({});",
+			files: {
+				"barrel.mjs":
+					"export {renderImage as default} from './assets.mjs';",
+			},
+			expected: true,
+		},
+		{
+			// A minifier reuses short names in nested scopes.
+			name: "island map name reused by a nested page map",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);const c=new Map([['Island',()=>import('./island.js')]]);export const m={pageMap:b,serverIslandMap:c};function f(){const c=new Map([]);return {pageMap:c}}",
+			page: "export const page = true;",
+			files: {
+				"island.js":
+					"import * as images from './assets.mjs'; export const image = images.renderImage({});",
 			},
 			expected: true,
 		},
@@ -8374,12 +8463,12 @@ console.log(JSON.stringify(m.helped));`,
 				settings,
 			),
 		);
-		const writes = plan.mutations.flatMap((m) =>
-			m.kind === "writeFile" ? [m.path.href] : [],
-		);
-		expect(writes.at(-1)).toBe(
-			new URL("index.js", f.server).href,
-		);
+		// The wrapper follows every mutation, binary archive writes included.
+		const last = plan.mutations.at(-1);
+		expect(last?.kind).toBe("writeFile");
+		expect(
+			last && "path" in last ? last.path.href : undefined,
+		).toBe(new URL("index.js", f.server).href);
 		// A 404 copy fails, so application stops before the wrapper is written.
 		await rm(source);
 		await expect(
