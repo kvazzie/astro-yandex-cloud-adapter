@@ -8745,6 +8745,30 @@ console.log(JSON.stringify(m.helped));`,
 		},
 	);
 
+	it("finds no Sharp image endpoint for a configuration without an image service", () => {
+		expect(
+			bundledSharpImageEndpoint(
+				"bundle",
+				{ image: {} },
+				{
+					base: "/",
+					trailingSlash: "ignore",
+					routes: [
+						{
+							kind: "on-demand",
+							routeKind: "endpoint",
+							pattern: "/_image",
+							priority: 0,
+							patternRegex: "^$",
+							origin: "internal",
+							artifactId: "function:shared" as never,
+						},
+					],
+				},
+			),
+		).toBeUndefined();
+	});
+
 	it.each([
 		{ base: "/", pattern: "/404", expected: true },
 		{ base: "/", pattern: "/blog/404/", expected: true },

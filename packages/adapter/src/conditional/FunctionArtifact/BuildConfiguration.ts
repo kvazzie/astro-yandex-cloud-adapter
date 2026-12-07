@@ -53,12 +53,13 @@ export function sharpImageService(
  */
 export function bundledSharpImageEndpoint(
 	strategy: DependencyStrategy,
-	config: Pick<AstroConfig, "image">,
+	// Hooks called with a partial configuration may omit the image service.
+	config: { image: { service?: { entrypoint: string } } },
 	routePlan: RoutePlan,
 ): string | undefined {
 	if (
 		strategy !== "bundle" ||
-		config.image.service.entrypoint !==
+		config.image.service?.entrypoint !==
 			"astro/assets/services/sharp"
 	)
 		return undefined;
