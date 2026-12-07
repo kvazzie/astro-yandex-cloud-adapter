@@ -7,6 +7,7 @@ import {
 	sep,
 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import type { Comment } from "acorn";
 import { glob } from "tinyglobby";
 import type { RoutePlan } from "../../mandatory/ArtifactGeneration/RouteRequirements";
 import type {
@@ -75,45 +76,148 @@ export async function readFunctionOutput(
 	};
 }
 
+const wrapperMarker =
+	"/* @astro-yandex-cloud/adapter: 404 policy wrapper */";
+
+/** Reads an export or import name spelled as an identifier or a string literal. */
+function moduleExportName(node: unknown): string | undefined {
+	if (!isSyntaxNode(node)) return undefined;
+	if (
+		node.type === "Identifier" &&
+		typeof node.name === "string"
+	)
+		return node.name;
+	if (node.type === "Literal" && typeof node.value === "string")
+		return node.value;
+	return undefined;
+}
+
+/** Names the bindings a declaration pattern declares, skipping defaults and computed keys. */
+function patternBindings(pattern: unknown): string[] {
+	if (!isSyntaxNode(pattern)) return [];
+	switch (pattern.type) {
+		case "Identifier":
+			return typeof pattern.name === "string"
+				? [pattern.name]
+				: [];
+		case "AssignmentPattern":
+			return patternBindings(pattern.left);
+		case "RestElement":
+			return patternBindings(pattern.argument);
+		case "ArrayPattern":
+			return Array.isArray(pattern.elements)
+				? pattern.elements.flatMap(patternBindings)
+				: [];
+		case "ObjectPattern":
+			return Array.isArray(pattern.properties)
+				? pattern.properties.flatMap((property: unknown) =>
+						isSyntaxNode(property)
+							? patternBindings(
+									property.type === "RestElement"
+										? property.argument
+										: property.value,
+								)
+							: [],
+					)
+				: [];
+		default:
+			return [];
+	}
+}
+
 /** Computes a wrapped handler without changing the emitted file. */
 export function wrapFunctionPolicy(
 	source: string,
 	policy: Omit<FunctionArtifactPolicy, "artifactDirectory">,
+	/** The artifact root relative to the wrapped module, ending in `/`. */
+	artifactDirectory = "./",
 ): string {
+	const comments: Comment[] = [];
+	const program = parseModule(source, "module", comments);
+	// A prepared entrypoint carries the marker comment; a binding name or the
+	// same text inside a string literal proves nothing.
+	if (
+		comments.some(
+			(comment) =>
+				comment.type === "Block" &&
+				`/*${comment.value}*/` === wrapperMarker,
+		)
+	)
+		throw new Error(
+			"The emitted handler export is missing or already wrapped.",
+		);
 	let handlerName: string | undefined;
-	let wrapperName = "__yandexArtifactHandler";
-	while (source.includes(wrapperName)) wrapperName += "_";
-	let urlName = "__yandexArtifactURL";
-	while (source.includes(urlName)) urlName += "_";
+	// Identifiers may use escapes, so compare decoded names as well as source text.
+	const identifiers = new Set<string>();
+	visitSyntax(program, (node) => {
+		if (
+			node.type === "Identifier" &&
+			typeof node.name === "string"
+		)
+			identifiers.add(node.name);
+	});
+	const unusedName = (base: string) => {
+		let name = base;
+		while (source.includes(name) || identifiers.has(name))
+			name += "_";
+		return name;
+	};
+	const wrapperName = unusedName("__yandexArtifactHandler");
+	const urlName = unusedName("__yandexArtifactURL");
 	// One generated rest parameter cannot shadow the original handler binding.
-	let argumentsName = "__yandexArtifactArguments";
-	while (source.includes(argumentsName)) argumentsName += "_";
+	const argumentsName = unusedName("__yandexArtifactArguments");
 	const edits: Array<{
 		start: number;
 		end: number;
 		value: string;
 	}> = [];
-	visitSyntax(parseModule(source), (node) => {
-		if (
-			node.type !== "ExportNamedDeclaration" ||
-			!Array.isArray(node.specifiers)
-		)
+	const trailingExports: string[] = [];
+	visitSyntax(program, (node) => {
+		if (node.type !== "ExportNamedDeclaration") return;
+		// An inline declaration stays local, and the wrapper takes its export name.
+		const declaration = node.declaration;
+		if (isSyntaxNode(declaration)) {
+			const names: string[] = [];
+			if (
+				declaration.type === "FunctionDeclaration" ||
+				declaration.type === "ClassDeclaration"
+			) {
+				if (isSyntaxNode(declaration.id))
+					names.push(String(declaration.id.name));
+			} else if (
+				declaration.type === "VariableDeclaration" &&
+				Array.isArray(declaration.declarations)
+			)
+				for (const declarator of declaration.declarations as unknown[])
+					if (isSyntaxNode(declarator))
+						names.push(...patternBindings(declarator.id));
+			if (!names.includes("handler")) return;
+			handlerName = "handler";
+			edits.push({
+				start: node.start,
+				end: declaration.start,
+				value: "",
+			});
+			const others = names.filter((name) => name !== "handler");
+			if (others.length)
+				trailingExports.push(`export { ${others.join(", ")} };`);
+			trailingExports.push(
+				`export { ${wrapperName} as handler };`,
+			);
 			return;
+		}
+		if (!Array.isArray(node.specifiers)) return;
 		for (const specifier of node.specifiers as unknown[]) {
 			if (
 				isSyntaxNode(specifier) &&
-				isSyntaxNode(specifier.exported) &&
-				specifier.exported.name === "handler" &&
+				moduleExportName(specifier.exported) === "handler" &&
 				isSyntaxNode(specifier.local) &&
-				typeof specifier.local.name === "string"
+				moduleExportName(specifier.local) !== undefined
 			) {
-				handlerName = specifier.local.name;
+				// A string-literal local name appears only in a re-export, which is renamed below.
+				handlerName = moduleExportName(specifier.local);
 				if (isSyntaxNode(node.source)) {
-					if (handlerName === "__yandexArtifactHandler")
-						continue;
-					handlerName = "__yandexOriginalHandler";
-					while (source.includes(handlerName))
-						handlerName += "_";
+					handlerName = unusedName("__yandexOriginalHandler");
 					const imported = source.slice(
 						specifier.local.start,
 						specifier.local.end,
@@ -149,15 +253,20 @@ export function wrapFunctionPolicy(
 			}
 		}
 	});
-	if (!handlerName || handlerName === "__yandexArtifactHandler")
+	if (!handlerName)
 		throw new Error(
 			"The emitted handler export is missing or already wrapped.",
 		);
 	const serialized = JSON.stringify(policy);
+	// A hoisted declaration is initialized at link time, so cyclic importers can read the export early.
 	const wrapper =
-		`\nimport { URL as ${urlName} } from "node:url";\nconst ${wrapperName} = (...${argumentsName}) => ` +
-		`${handlerName}(${argumentsName}[0], ${argumentsName}[1], ${argumentsName}[2], {...${serialized}, artifactDirectory: new ${urlName}('./', import.meta.url)});\n`;
-	return applyEdits(source, edits) + wrapper;
+		`\n${wrapperMarker}\nimport { URL as ${urlName} } from "node:url";\nfunction ${wrapperName}(...${argumentsName}) { return ` +
+		`${handlerName}(${argumentsName}[0], ${argumentsName}[1], ${argumentsName}[2], {...${serialized}, artifactDirectory: new ${urlName}(${JSON.stringify(artifactDirectory)}, import.meta.url)}); }\n`;
+	return (
+		applyEdits(source, edits) +
+		wrapper +
+		trailingExports.map((line) => `${line}\n`).join("")
+	);
 }
 
 /** Applies non-overlapping AST edits from the end to preserve original offsets. */

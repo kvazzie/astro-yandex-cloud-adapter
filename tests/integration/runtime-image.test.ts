@@ -197,7 +197,11 @@ it.each([
 				),
 			) as EncodedDeploymentManifestV1;
 			expect(manifest.routes.prerendered).toEqual([]);
-			if (runtimeImages)
+			// Minified output puts Astro's createComponent beside its image
+			// components, so every page reaches them and the scan declares the
+			// endpoint. It errs toward an extra route, never a missing one.
+			const declared = runtimeImages || minify === true;
+			if (declared)
 				expect(manifest.routes.onDemand).toEqual(
 					expect.arrayContaining([
 						expect.objectContaining({
@@ -218,7 +222,7 @@ it.each([
 					"utf8",
 				),
 			) as { paths: Record<string, unknown> };
-			if (runtimeImages)
+			if (declared)
 				expect(gateway.paths).toHaveProperty(
 					`/docs${imageEndpoint}`,
 				);

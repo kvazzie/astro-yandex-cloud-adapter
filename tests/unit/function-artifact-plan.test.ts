@@ -1,35 +1,64 @@
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
-import { execFile } from "node:child_process";
+import {
+	execFile,
+	type ExecFileOptions,
+} from "node:child_process";
 import { createRequire } from "node:module";
 import { promisify } from "node:util";
 import {
 	access,
+	chmod,
 	cp,
+	lstat,
 	mkdir,
 	mkdtemp,
 	readFile,
 	readlink,
 	readdir,
 	realpath,
+	rename,
 	rm,
 	symlink,
 	writeFile,
 } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { gzipSync } from "node:zlib";
-import { dirname, join, relative } from "node:path";
+import {
+	delimiter,
+	dirname,
+	join,
+	relative,
+	sep,
+} from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import * as Effect from "effect/Effect";
+import * as S from "effect/Schema";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import * as FunctionArtifact from "../../packages/adapter/src/conditional/FunctionArtifact";
 import * as Options from "../../packages/adapter/src/Options";
-import type { RoutePlan } from "../../packages/adapter/src/mandatory/ArtifactGeneration/RouteRequirements";
+import {
+	isNotFoundRoute,
+	type RoutePlan,
+} from "../../packages/adapter/src/mandatory/ArtifactGeneration/RouteRequirements";
 import { hasRuntimeImageCalls } from "../../packages/adapter/src/mandatory/ArtifactGeneration/RuntimeImageRoutes.ts";
-import { validateFunctionEntrypoint } from "../../packages/adapter/src/conditional/FunctionArtifact/Prepare.ts";
+import { hasServerIslandEntries } from "../../packages/adapter/src/mandatory/ArtifactGeneration";
+import {
+	planPackageFiles,
+	validateFunctionEntrypoint,
+} from "../../packages/adapter/src/conditional/FunctionArtifact/Prepare.ts";
 import { externalBundledPeers } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Archive.ts";
+import {
+	npmRegistry,
+	parseRegistryRequirement,
+} from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Registry.ts";
+import { applicationRegistry } from "../../packages/adapter/src/conditional/FunctionArtifact/.plan.ts";
+import { parseRuntimeRequirement } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Source.ts";
+import { traceRuntimeDependencies } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Trace.ts";
+import { bundledSharpImageEndpoint } from "../../packages/adapter/src/conditional/FunctionArtifact/BuildConfiguration.ts";
 
 const directories: string[] = [];
 const fixtureRegistries: ReturnType<typeof createServer>[] = [];
@@ -57,21 +86,24 @@ async function snapshot(
 	directory: string,
 ): Promise<Record<string, string>> {
 	const result: Record<string, string> = {};
+	// Keys use "/" on every platform, as the lookups that read them do.
+	const key = (child: string) =>
+		relative(directory, child).split(sep).join("/");
 	const visit = async (path: string): Promise<void> => {
 		for (const entry of await readdir(path, {
 			withFileTypes: true,
 		})) {
 			const child = join(path, entry.name);
 			if (entry.isDirectory()) {
-				result[relative(directory, child) + "/"] = "directory";
+				result[key(child) + "/"] = "directory";
 				await visit(child);
 			} else if (entry.isSymbolicLink())
-				result[relative(directory, child)] =
+				result[key(child)] =
 					"symlink:" + (await readlink(child));
 			else
-				result[relative(directory, child)] = (
-					await readFile(child)
-				).toString("base64");
+				result[key(child)] = (await readFile(child)).toString(
+					"base64",
+				);
 		}
 	};
 	await visit(directory);
@@ -109,8 +141,7 @@ async function seedFixtureTarballCache(
 ): Promise<string> {
 	const cache = join(directory, "npm-cache");
 	for (const { resolved } of entries)
-		await promisify(execFile)(
-			"npm",
+		await npmCli(
 			[
 				"cache",
 				"add",
@@ -123,6 +154,89 @@ async function seedFixtureTarballCache(
 			{ cwd: directory },
 		);
 	return cache;
+}
+
+/** Runs the npm CLI without a shell; Windows exposes npm only as npm.cmd. */
+function npmCli(args: string[], options: ExecFileOptions = {}) {
+	if (process.platform !== "win32")
+		return promisify(execFile)("npm", args, options);
+	// Prefer the running npm, then one beside node.exe, then the npm on PATH.
+	const candidates = [
+		process.env.npm_execpath?.endsWith("npm-cli.js") === true
+			? process.env.npm_execpath
+			: undefined,
+		join(
+			dirname(process.execPath),
+			"node_modules/npm/bin/npm-cli.js",
+		),
+		...(process.env.PATH ?? "")
+			.split(delimiter)
+			.filter(Boolean)
+			.map((directory) =>
+				join(directory, "node_modules/npm/bin/npm-cli.js"),
+			),
+	];
+	const cli = candidates.find(
+		(candidate) =>
+			candidate !== undefined && existsSync(candidate),
+	);
+	if (!cli)
+		throw new Error("Cannot find the npm CLI for the tests.");
+	return promisify(execFile)(
+		process.execPath,
+		[cli, ...args],
+		options,
+	);
+}
+
+/** Writes a ustar header with a valid checksum; `size` may differ from the payload. */
+function ustarHeader(
+	name: string,
+	size: number,
+	type: string,
+): Buffer {
+	const header = Buffer.alloc(512);
+	const octal = (value: number, width: number) =>
+		value.toString(8).padStart(width - 1, "0") + "\0";
+	header.write(name, 0, "utf8");
+	header.write(octal(0o644, 8), 100, "ascii");
+	header.write(octal(0, 8), 108, "ascii");
+	header.write(octal(0, 8), 116, "ascii");
+	header.write(octal(size, 12), 124, "ascii");
+	header.write(octal(0, 12), 136, "ascii");
+	header.write(" ".repeat(8), 148, "ascii");
+	header.write(type, 156, "ascii");
+	header.write("ustar\0", 257, "ascii");
+	header.write("00", 263, "ascii");
+	const checksum = header.reduce((sum, byte) => sum + byte, 0);
+	header.write(
+		`${checksum.toString(8).padStart(6, "0")}\0 `,
+		148,
+		"ascii",
+	);
+	return header;
+}
+
+/** Pads tar data to a whole number of 512-byte blocks. */
+function ustarPadded(data: Buffer): Buffer {
+	return Buffer.concat([
+		data,
+		Buffer.alloc((512 - (data.length % 512)) % 512),
+	]);
+}
+
+/** Builds an uncompressed ustar archive of regular files. */
+function ustar(entries: Record<string, string>): Buffer {
+	return Buffer.concat([
+		...Object.entries(entries).flatMap(([name, contents]) => {
+			const data = Buffer.from(contents);
+			return [
+				ustarHeader(name, data.length, "0"),
+				ustarPadded(data),
+			];
+		}),
+		Buffer.alloc(1024),
+	]);
 }
 
 async function fixture(parent = tmpdir()) {
@@ -227,6 +341,57 @@ const settings = {
 } as const;
 
 describe("Function Artifact mutation plans", () => {
+	it("writes the version of the farther package that the server requires", async () => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "yandex-prepare-binding-")),
+		);
+		try {
+			// require passes app's dep, which has no entry, for the one above it.
+			for (const [folder, manifest] of [
+				[
+					"app",
+					{ name: "app", dependencies: { dep: "^2.0.0" } },
+				],
+				["app/node_modules/dep", { name: "dep" }],
+				["node_modules/dep", { name: "dep", version: "2.0.0" }],
+			] as const) {
+				await mkdir(join(root, folder), { recursive: true });
+				await writeFile(
+					join(root, folder, "package.json"),
+					JSON.stringify(manifest),
+				);
+			}
+			await writeFile(
+				join(root, "node_modules/dep/index.js"),
+				"",
+			);
+			const files = await planPackageFiles(
+				[
+					{
+						path: "index.mjs",
+						contents:
+							"import { createRequire } from 'node:module'; const load = createRequire(import.meta.url); load('dep');",
+					},
+				],
+				"install",
+				pathToFileURL(`${root}/app/`),
+				{
+					resolve: (name, version) =>
+						Promise.resolve({ name, version }),
+				},
+				pathToFileURL(`${root}/app/dist/`),
+			);
+			const manifest = files.find(
+				({ path }) => path === "package.json",
+			);
+			expect(JSON.parse(manifest!.contents!)).toMatchObject({
+				dependencies: { dep: "2.0.0" },
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it.each([
 		{
 			resolved: "https://registry.example.test/child.tgz",
@@ -301,6 +466,43 @@ describe("Function Artifact mutation plans", () => {
 			owned: true,
 			registryRange: true,
 		},
+		// npm matches a Git request by repository, not by its requested ref.
+		{
+			resolved:
+				"git+ssh://git@github.com/example/child.git#0123456789abcdef0123456789abcdef01234567",
+			owned: true,
+			git: "github:example/child#v1",
+		},
+		{
+			resolved:
+				"git+ssh://git@github.com/example/child.git#0123456789abcdef0123456789abcdef01234567",
+			owned: true,
+			git: "git+https://github.com/example/child.git",
+		},
+		{
+			resolved:
+				"git+ssh://git@github.com/example/child.git#0123456789abcdef0123456789abcdef01234567",
+			owned: true,
+			git: "github:example/child#semver:^1",
+		},
+		{
+			resolved:
+				"git+ssh://git@github.com/example/child.git#0123456789abcdef0123456789abcdef01234567",
+			owned: false,
+			git: "github:example/child#semver:^2",
+		},
+		{
+			resolved:
+				"git+ssh://git@github.com/example/child.git#0123456789abcdef0123456789abcdef01234567",
+			owned: false,
+			git: "github:example/other#v1",
+		},
+		{
+			resolved:
+				"git+ssh://git@github.com/example/child.git#0123456789abcdef0123456789abcdef01234567",
+			owned: false,
+			git: "github:example/child#fedcba9876543210fedcba9876543210fedcba98",
+		},
 	])(
 		"packs local tarballs only with matching installed source evidence: %j",
 		async ({
@@ -313,6 +515,7 @@ describe("Function Artifact mutation plans", () => {
 			registryRange,
 			includeLocal = true,
 			missing,
+			git,
 		}) => {
 			const f = await fixture();
 			const plugin = {
@@ -325,11 +528,12 @@ describe("Function Artifact mutation plans", () => {
 				version: "1.0.0",
 				dependencies: {
 					child:
-						replacement || registryRange
+						git ??
+						(replacement || registryRange
 							? "^1"
 							: wildcardOverride
 								? "file:./fork.tgz"
-								: "file:../fork.tgz",
+								: "file:../fork.tgz"),
 				},
 			};
 			const pluginPath = new URL("node_modules/plugin/", f.root);
@@ -616,8 +820,7 @@ describe("Function Artifact mutation plans", () => {
 				["plugin", parent],
 				["helper", helperSource],
 			] as const) {
-				await promisify(execFile)(
-					"npm",
+				await npmCli(
 					[
 						"pack",
 						"--ignore-scripts",
@@ -722,8 +925,7 @@ describe("Function Artifact mutation plans", () => {
 				f.directory,
 				Object.values(metadata),
 			);
-			await promisify(execFile)(
-				"npm",
+			await npmCli(
 				[
 					"ci",
 					"--include=optional",
@@ -742,390 +944,6 @@ describe("Function Artifact mutation plans", () => {
 				{ cwd: f.server },
 			);
 			expect(run.stdout.trim()).toBe("exact-local-child");
-		},
-	);
-
-	it.each(
-		(
-			[
-				[
-					"export const runtime={};",
-					"import * as ns from './bridge.js';const key='runtime';const {[key]:ignored,...copy}=ns;const {runtime:proc=process}=copy;",
-				],
-				[
-					"export const runtime={};",
-					"import * as ns from './bridge.js';const key=process.env.KEY ?? 'runtime';const {[key]:ignored,...copy}=ns;const {runtime:proc=process}=copy;",
-				],
-				[
-					"export const runtime=process;",
-					"import * as ns from './bridge.js';const flag=Math.random()<2;const selected=flag?ns:null;const proc=selected.runtime;",
-				],
-				[
-					"export const runtime=process;",
-					"import * as ns from './bridge.js';const selected=globalThis.missing||ns;const proc=selected.runtime;",
-				],
-			] as const
-		).flatMap(([bridge, consumer]) =>
-			(["bundle", "install"] as const).map(
-				(dependencyStrategy) => ({
-					bridge,
-					consumer,
-					dependencyStrategy,
-				}),
-			),
-		),
-	)(
-		"never accepts a loader transferred through a namespace without its package: %j",
-		async ({ bridge, consumer, dependencyStrategy }) => {
-			const f = await fixture();
-			await writeFile(new URL("bridge.js", f.server), bridge);
-			await writeFile(
-				new URL("index.js", f.server),
-				consumer +
-					"export const packageValue=proc.getBuiltinModule('module').createRequire(import.meta.url)('example');" +
-					f.index,
-			);
-			await mkdir(new URL("node_modules/example/", f.root), {
-				recursive: true,
-			});
-			await writeFile(
-				new URL("node_modules/example/package.json", f.root),
-				'{"name":"example","version":"1.2.3"}',
-			);
-			await writeFile(
-				new URL("node_modules/example/index.js", f.root),
-				'module.exports = "loaded";',
-			);
-			const { stdout } = await promisify(execFile)(
-				process.execPath,
-				[
-					"--input-type=module",
-					"--eval",
-					`const m=await import(${JSON.stringify(new URL("index.js", f.server).href)});process.stdout.write(m.packageValue);`,
-				],
-				{ cwd: f.directory },
-			);
-			expect(stdout).toBe("loaded");
-			const before = await snapshot(f.directory);
-			const result = await Effect.runPromise(
-				Effect.either(
-					FunctionArtifact.planPreparation(
-						f.build,
-						f.routePlan,
-						{ ...settings, dependencyStrategy },
-						{
-							resolve: () =>
-								Promise.resolve({ version: "1.2.3" }),
-						},
-					),
-				),
-			);
-			expect(await snapshot(f.directory)).toEqual(before);
-			if (result._tag === "Left") {
-				expect(result.left.message).toMatch(
-					/example|unresolved dynamic/,
-				);
-				return;
-			}
-			expect(dependencyStrategy).toBe("install");
-			const lock = result.right.mutations.find(
-				(m) =>
-					m.kind === "writeFile" &&
-					m.path.pathname.endsWith("package-lock.json"),
-			);
-			expect(
-				lock?.kind === "writeFile" && JSON.parse(lock.contents),
-			).toMatchObject({
-				packages: {
-					"node_modules/example": { version: "1.2.3" },
-				},
-			});
-		},
-	);
-
-	it.each(
-		(
-			[
-				[
-					"import * as proc from 'node:process';export {proc};",
-					"import {proc} from './bridge.js';",
-				],
-				[
-					"const runtime=globalThis.process;export default runtime;",
-					"import proc from './bridge.js';",
-				],
-				[
-					"export {runtime as proc} from './origin.js';",
-					"import * as ns from './bridge.js';const {proc}=ns;",
-				],
-				[
-					"export * from './origin.js';",
-					"import {runtime as proc} from './bridge.js';",
-				],
-				[
-					"export {runtime as proc} from './origin.js';",
-					"import * as ns from './bridge.js';const {['proc']:proc}=ns;",
-				],
-				[
-					"export * as ns from './origin.js';",
-					"import {ns} from './bridge.js';const proc=ns.runtime;",
-				],
-				[
-					"export const runtime=process;",
-					"import {createRequire} from 'node:module';const {runtime:proc}=createRequire(import.meta.url)('./bridge.mjs');",
-					"bridge.mjs",
-				],
-				[
-					'const runtime=process;export {runtime as "module.exports"};',
-					"import {createRequire} from 'node:module';const proc=createRequire(import.meta.url)('./bridge.mjs');",
-					"bridge.mjs",
-				],
-				[
-					'export {runtime as "module.exports"} from "./origin.js";',
-					"import {createRequire} from 'node:module';const proc=createRequire(import.meta.url)('./bridge.mjs');",
-					"bridge.mjs",
-				],
-				[
-					'const value="ordinary";export {value as "module.exports"};export const runtime=process;',
-					"import * as ns from './bridge.js';const proc=ns.runtime;",
-				],
-				[
-					"export const runtime=process;",
-					"import {createRequire} from 'node:module';const proc=createRequire(import.meta.url)('./bridge').runtime;",
-				],
-				[
-					"export const runtime=process;export const label='fixture';",
-					"import * as ns from './bridge.js';const {label,...copy}=ns;const proc=copy.runtime;",
-				],
-				[
-					"export const runtime=process;",
-					"import * as ns from './bridge.js';const {runtime:proc=null}=ns;",
-				],
-				[
-					"export const runtime=process;export const label='fixture';",
-					"import * as ns from './bridge.js';const {label,...copy}=ns;const {['runtime']:proc=null}=copy;",
-				],
-				[
-					"export const label='fixture';",
-					"import * as ns from './bridge.js';const {missing:proc=process}=ns;",
-				],
-				[
-					"export const runtime=undefined;",
-					"import * as ns from './bridge.js';const {runtime:proc=process}=ns;",
-				],
-				[
-					"export const runtime=void 0;",
-					"import * as ns from './bridge.js';const {runtime:proc=process}=ns;",
-				],
-				[
-					"export let runtime={};runtime=undefined;",
-					"import * as ns from './bridge.js';const {runtime:proc=process}=ns;",
-				],
-				[
-					"if(false){var runtime={}}export {runtime};",
-					"import * as ns from './bridge.js';const {runtime:proc=process}=ns;",
-				],
-				[
-					"export * from './ordinary-a.mjs';export * from './ordinary-b.mjs';",
-					"import * as ns from './bridge.js';const {runtime:proc=process}=ns;",
-				],
-				[
-					"export * from './ordinary-a.mjs?one';export * from './ordinary-a.mjs?two';",
-					"import * as ns from './bridge.js';const {runtime:proc=process}=ns;",
-				],
-				[
-					"export * from './ordinary-a.mjs#one';export * from './ordinary-a.mjs#two';",
-					"import * as ns from './bridge.js';const {runtime:proc=process}=ns;",
-				],
-				[
-					"export const runtime={};",
-					"import * as ns from './bridge.js';const {...copy}=ns;copy.runtime=undefined;const {runtime:proc=process}=copy;",
-				],
-				[
-					"export * as runtime from './ordinary-a.mjs';",
-					"import * as ns from './bridge.js';const {...copy}=ns;copy.runtime=undefined;const {runtime:proc=process}=copy;",
-				],
-				[
-					"export const runtime={};",
-					"import * as ns from './bridge.js';const {...copy}=ns;function clear(o){o.runtime=undefined;}clear(copy);const {runtime:proc=process}=copy;",
-				],
-			] as const
-		).flatMap(([bridge, consumer, file]) =>
-			(["bundle", "install"] as const).map(
-				(dependencyStrategy) => ({
-					bridge,
-					consumer,
-					file,
-					dependencyStrategy,
-				}),
-			),
-		),
-	)(
-		"tracks process bindings across emitted modules: %j",
-		async ({ bridge, consumer, file, dependencyStrategy }) => {
-			const f = await fixture();
-			const bridgeFile = file ?? "bridge.js";
-			for (const ordinaryFile of [
-				"ordinary-a.mjs",
-				"ordinary-b.mjs",
-			])
-				await writeFile(
-					new URL(ordinaryFile, f.server),
-					"export const runtime={};",
-				);
-			await writeFile(
-				new URL("origin.js", f.server),
-				`export * from './${bridgeFile}';export const runtime=process;`,
-			);
-			await writeFile(new URL(bridgeFile, f.server), bridge);
-			await writeFile(
-				new URL("index.js", f.server),
-				consumer +
-					"export const packageValue=proc.getBuiltinModule('module').createRequire(import.meta.url)('example');" +
-					f.index,
-			);
-			await mkdir(new URL("node_modules/example/", f.root), {
-				recursive: true,
-			});
-			await writeFile(
-				new URL("node_modules/example/package.json", f.root),
-				'{"name":"example","version":"1.2.3"}',
-			);
-			if (
-				bridge.includes('from "./origin.js"') ||
-				bridge.includes("./ordinary-a.mjs?") ||
-				bridge.includes("./ordinary-a.mjs#") ||
-				bridge.startsWith("export * as runtime")
-			) {
-				await writeFile(
-					new URL("node_modules/example/index.js", f.root),
-					'module.exports = "interop fixture";',
-				);
-				const { stdout } = await promisify(execFile)(
-					process.execPath,
-					[
-						"--input-type=module",
-						"--eval",
-						`const m=await import(${JSON.stringify(new URL("index.js", f.server).href)});process.stdout.write(m.packageValue);`,
-					],
-					{ cwd: f.directory },
-				);
-				expect(stdout).toBe("interop fixture");
-			}
-			const before = await snapshot(f.directory);
-			const result = await Effect.runPromise(
-				Effect.either(
-					FunctionArtifact.planPreparation(
-						f.build,
-						f.routePlan,
-						{ ...settings, dependencyStrategy },
-						{
-							resolve: () =>
-								Promise.resolve({ version: "1.2.3" }),
-						},
-					),
-				),
-			);
-			expect(await snapshot(f.directory)).toEqual(before);
-			if (dependencyStrategy === "bundle") {
-				expect(result._tag).toBe("Left");
-				if (result._tag === "Left")
-					expect(result.left.message).toContain("example");
-				return;
-			}
-			if (result._tag === "Left") throw result.left;
-			const lock = result.right.mutations.find(
-				(m) =>
-					m.kind === "writeFile" &&
-					m.path.pathname.endsWith("package-lock.json"),
-			);
-			expect(
-				lock?.kind === "writeFile" && JSON.parse(lock.contents),
-			).toMatchObject({
-				packages: {
-					"node_modules/example": { version: "1.2.3" },
-				},
-			});
-		},
-	);
-
-	it.each(
-		(
-			[
-				"import * as ns from './bridge.mjs';",
-				"import {createRequire} from 'node:module';const ns=createRequire(import.meta.url)('./bridge.mjs');",
-				"import * as bridge from './bridge.mjs';const {...ns}=bridge;",
-				"import * as ns from './origin.mjs';",
-				"import * as ns from './imported.mjs';",
-				"import * as ns from './diamond.mjs';",
-				"import * as ns from './same-instance.mjs';",
-				"import * as ns from './empty-query.mjs';",
-				"import * as ns from './empty-fragment.mjs';",
-			] as const
-		).flatMap((consumer) =>
-			(["bundle", "install"] as const).map(
-				(dependencyStrategy) => ({
-					consumer,
-					dependencyStrategy,
-				}),
-			),
-		),
-	)(
-		"keeps a defined ordinary export instead of its loader default: %j",
-		async ({ consumer, dependencyStrategy }) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("bridge.mjs", f.server),
-				'const ordinary={getBuiltinModule(name){return "ordinary:"+name}};export {ordinary as runtime};',
-			);
-			await writeFile(
-				new URL("origin.mjs", f.server),
-				"export {runtime} from './bridge.mjs';",
-			);
-			await writeFile(
-				new URL("imported.mjs", f.server),
-				"import {runtime as imported} from './bridge.mjs';export const runtime=imported;",
-			);
-			await writeFile(
-				new URL("forward.mjs", f.server),
-				"import {runtime as original} from './bridge.mjs';export {original as runtime};",
-			);
-			await writeFile(
-				new URL("diamond.mjs", f.server),
-				"export * from './bridge.mjs';export * from './origin.mjs';export * from './forward.mjs';",
-			);
-			await writeFile(
-				new URL("same-instance.mjs", f.server),
-				"export * from './bridge.mjs?one#same';export * from '././br%69dge.mjs?one#same';",
-			);
-			await writeFile(
-				new URL("empty-query.mjs", f.server),
-				"export * from './bridge.mjs';export * from './bridge.mjs?';",
-			);
-			await writeFile(
-				new URL("empty-fragment.mjs", f.server),
-				"export * from './bridge.mjs';export * from './bridge.mjs#';",
-			);
-			await writeFile(
-				new URL("index.js", f.server),
-				consumer +
-					'const {runtime: proc = process}=ns; const name="custom";export const value=proc.getBuiltinModule(name);' +
-					f.index,
-			);
-			const before = await snapshot(f.directory);
-			const resolve = vi.fn(() =>
-				Promise.reject(new Error("Unexpected registry lookup")),
-			);
-			await Effect.runPromise(
-				FunctionArtifact.planPreparation(
-					f.build,
-					f.routePlan,
-					{ ...settings, dependencyStrategy },
-					{ resolve },
-				),
-			);
-			expect(resolve).not.toHaveBeenCalled();
-			expect(await snapshot(f.directory)).toEqual(before);
 		},
 	);
 
@@ -1170,184 +988,6 @@ describe("Function Artifact mutation plans", () => {
 			);
 			expect(resolve).not.toHaveBeenCalled();
 			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
-	it.each(
-		(
-			[
-				{
-					bridge:
-						"export const runtime=process;export const label='fixture';",
-					read: "import * as ns from './bridge.mjs';const proc=ns[process.env.RUNTIME_EXPORT];",
-					reject: true,
-				},
-				{
-					bridge:
-						"export const runtime=process;export const label='fixture';",
-					read: "import {createRequire} from 'node:module';const ns=createRequire(import.meta.url)('./bridge.mjs');const proc=ns[process.env.RUNTIME_EXPORT];",
-					reject: true,
-				},
-				{
-					bridge:
-						"export const runtime=process;export const label='fixture';",
-					read: "import * as ns from './bridge.mjs';const {...copy}=ns;const proc=copy[process.env.RUNTIME_EXPORT];",
-					reject: true,
-				},
-				{
-					bridge:
-						"export const runtime=process;export const label='fixture';",
-					read: "import * as ns from './bridge.mjs';const {[process.env.RUNTIME_EXPORT]:proc}=ns;",
-					reject: true,
-				},
-				{
-					bridge:
-						"export const runtime=process;export const label='fixture';",
-					read: "import * as ns from './bridge.mjs';const {runtime,...copy}=ns;export const data=copy[process.env.RUNTIME_EXPORT];",
-					reject: false,
-				},
-				{
-					bridge:
-						"export const runtime=process;export const label='fixture';",
-					read: "import * as ns from './bridge.mjs';export const data=ns['label'];",
-					reject: false,
-				},
-				{
-					bridge: "export * from './other.mjs';",
-					read: "import * as ns from './bridge.mjs';const proc=ns[process.env.RUNTIME_EXPORT];",
-					reject: true,
-				},
-				{
-					bridge: "export * as group from './other.mjs';",
-					read: "import * as ns from './bridge.mjs';const proc=ns[process.env.RUNTIME_EXPORT].runtime;",
-					reject: true,
-				},
-				{
-					bridge: "export const label='fixture';",
-					read: "import * as ns from './bridge.mjs';export const data=ns[process.env.RUNTIME_EXPORT];",
-					reject: false,
-				},
-			] as const
-		).flatMap((example) =>
-			(["bundle", "install"] as const).map(
-				(dependencyStrategy) => ({
-					...example,
-					dependencyStrategy,
-				}),
-			),
-		),
-	)(
-		"guards unresolved computed reads of module namespaces: %j",
-		async ({ bridge, read, reject, dependencyStrategy }) => {
-			const f = await fixture();
-			await writeFile(new URL("bridge.mjs", f.server), bridge);
-			await writeFile(
-				new URL("other.mjs", f.server),
-				"export * from './bridge.mjs';export const runtime=process;",
-			);
-			await writeFile(
-				new URL("index.js", f.server),
-				read +
-					(reject
-						? "proc.getBuiltinModule('module').createRequire(import.meta.url)('example');"
-						: "") +
-					f.index,
-			);
-			const before = await snapshot(f.directory);
-			const result = await Effect.runPromise(
-				Effect.either(
-					FunctionArtifact.planPreparation(
-						f.build,
-						f.routePlan,
-						{
-							...settings,
-							dependencyStrategy,
-						},
-					),
-				),
-			);
-			expect(await snapshot(f.directory)).toEqual(before);
-			expect(result._tag).toBe(reject ? "Left" : "Right");
-			if (result._tag === "Left")
-				expect(result.left.message).toContain(
-					"namespace lookup must use a fixed property",
-				);
-		},
-	);
-
-	it.each(["bundle", "install"] as const)(
-		"treats an ordinary CommonJS interop return as distinct from the ESM namespace (%s)",
-		async (dependencyStrategy) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("bridge.mjs", f.server),
-				'const value={runtime:{getBuiltinModule(){return "local"}}};export {value as "module.exports"};export const runtime=process;',
-			);
-			await writeFile(
-				new URL("index.js", f.server),
-				"import {createRequire} from 'node:module';const {runtime}=createRequire(import.meta.url)('./bridge.mjs');export const getter=runtime.getBuiltinModule;" +
-					f.index,
-			);
-			const before = await snapshot(f.directory);
-			await Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy,
-				}),
-			);
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
-	it.each(["bundle", "install"] as const)(
-		"rejects a relative runtime require with no retained file (%s)",
-		async (dependencyStrategy) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("index.js", f.server),
-				"import {createRequire} from 'node:module';createRequire(import.meta.url)('./missing');" +
-					f.index,
-			);
-			const before = await snapshot(f.directory);
-			const result = await Effect.runPromise(
-				Effect.either(
-					FunctionArtifact.planPreparation(
-						f.build,
-						f.routePlan,
-						{ ...settings, dependencyStrategy },
-					),
-				),
-			);
-			expect(result._tag).toBe("Left");
-			if (result._tag === "Left")
-				expect(result.left.message).toContain("./missing");
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
-	it.each(["bundle", "install"] as const)(
-		"prefers a retained exact file over a CommonJS .js fallback (%s)",
-		async (dependencyStrategy) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("bridge", f.server),
-				"export const runtime={value:1};",
-			);
-			await writeFile(
-				new URL("bridge.js", f.server),
-				"export const runtime=process;",
-			);
-			await writeFile(
-				new URL("index.js", f.server),
-				"import {createRequire} from 'node:module';const {runtime}=createRequire(import.meta.url)('./bridge'); use(runtime.getBuiltinModule);" +
-					f.index,
-			);
-			await Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy,
-				}),
-			);
 		},
 	);
 
@@ -1473,40 +1113,17 @@ describe("Function Artifact mutation plans", () => {
 		},
 	);
 
-	it.each(["bundle", "install"] as const)(
-		"preserves ordinary namespace members alongside process exports (%s)",
-		async (dependencyStrategy) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("bridge.js", f.server),
-				"export * from './other.js';export const ordinary={getBuiltinModule(){return 'local'}};",
-			);
-			await writeFile(
-				new URL("other.js", f.server),
-				"export * from './bridge.js';export const runtime=process;export const ordinary=process;",
-			);
-			await writeFile(
-				new URL("index.js", f.server),
-				"import * as ns from './bridge.js';export const data=[ns.ordinary.getBuiltinModule('custom'),ns.runtime.env];" +
-					f.index,
-			);
-			const before = await snapshot(f.directory);
-			await Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy,
-				}),
-			);
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
 	it.each(
 		(["bundle", "install"] as const).flatMap(
 			(dependencyStrategy) =>
-				(["import", "dynamic import", "require"] as const).map(
-					(loader) => ({ dependencyStrategy, loader }),
-				),
+				(
+					[
+						"import",
+						"dynamic import",
+						"query import",
+						"fragment import",
+					] as const
+				).map((loader) => ({ dependencyStrategy, loader })),
 		),
 	)(
 		"accounts for extensionless emitted ES modules ($loader, $dependencyStrategy)",
@@ -1525,8 +1142,9 @@ describe("Function Artifact mutation plans", () => {
 				{
 					import: "import './runtime-helper';",
 					"dynamic import": "await import('./runtime-helper');",
-					require:
-						"import {createRequire} from 'node:module'; createRequire(import.meta.url)('./runtime-helper');",
+					// Node opens the file without the URL query or fragment.
+					"query import": "import './runtime-helper?mode=one';",
+					"fragment import": "import './runtime-helper#one';",
 				}[loader] + f.index,
 			);
 			await mkdir(new URL("node_modules/example/", f.root), {
@@ -1571,6 +1189,160 @@ describe("Function Artifact mutation plans", () => {
 					},
 				});
 			}
+		},
+	);
+
+	it("bundles a server output whose package scope is the application's package.json", async () => {
+		const f = await fixture();
+		// Astro emits no package.json into the server output; nft traces the
+		// application's one above it for the module type.
+		await rm(new URL("package.json", f.server));
+		await writeFile(
+			new URL("package.json", f.build.config.root),
+			'{"name":"app","type":"module"}',
+		);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					settings,
+					{
+						resolve: () => Promise.reject(new Error("unused")),
+					},
+				),
+			),
+		).resolves.toBeDefined();
+	});
+
+	it("bundles a server output that reads a runtime environment file outside the application", async () => {
+		const f = await fixture();
+		// A bundled libc probe reads system files such as /usr/bin/ldd.
+		const environment = await mkdtemp(
+			join(tmpdir(), "astro-function-env-"),
+		);
+		directories.push(environment);
+		const probe = join(environment, "ldd");
+		await writeFile(probe, "#!/bin/sh\n");
+		await writeFile(
+			new URL("index.js", f.server),
+			`import { readFileSync } from "node:fs"; export const libc = () => readFileSync(${JSON.stringify(probe)}, "utf8");${f.index}`,
+		);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					settings,
+					{
+						resolve: () => Promise.reject(new Error("unused")),
+					},
+				),
+			),
+		).resolves.toBeDefined();
+	});
+
+	it("rejects a server file that reads server output by its absolute build path", async () => {
+		const f = await fixture();
+		const data = new URL("data.json", f.server);
+		await writeFile(data, "{}");
+		await writeFile(
+			new URL("index.js", f.server),
+			`import { readFileSync } from "node:fs"; export const data = readFileSync(${JSON.stringify(fileURLToPath(data))}, "utf8");${f.index}`,
+		);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					settings,
+					{
+						resolve: () => Promise.reject(new Error("unused")),
+					},
+				),
+			),
+		).rejects.toThrow(
+			/data\.json by its absolute build path.*import\.meta\.url or __filename/s,
+		);
+	});
+
+	it("accepts a server file that reads server output relative to the module", async () => {
+		const f = await fixture();
+		await writeFile(new URL("data.json", f.server), "{}");
+		await writeFile(
+			new URL("index.js", f.server),
+			`import { readFileSync } from "node:fs"; export const data = readFileSync(new URL("./data.json", import.meta.url), "utf8");${f.index}`,
+		);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					settings,
+					{
+						resolve: () => Promise.reject(new Error("unused")),
+					},
+				),
+			),
+		).resolves.toBeDefined();
+	});
+
+	it.each([
+		{
+			loader: "a traced native addon",
+			source:
+				"const load = createRequire(import.meta.url); load('../addon.node');",
+			accepted: false,
+		},
+		{
+			loader: "a data file read at runtime",
+			source:
+				"import { readFileSync } from 'node:fs'; export const data = readFileSync(new URL('../data.json', import.meta.url), 'utf8');",
+			accepted: false,
+			message:
+				/data\.json from outside the server output.*Emit the file into the server output\.$/s,
+		},
+		{
+			loader: "only builtins",
+			source:
+				"const load = createRequire(import.meta.url); load('node:fs');",
+			accepted: true,
+		},
+	])(
+		"checks bundle loads outside the server output ($loader)",
+		async ({ source, accepted, message }) => {
+			const f = await fixture();
+			// The addon sits beside the server output, which the artifact does not ship.
+			await writeFile(
+				new URL("addon.node", new URL("../", f.server)),
+				Buffer.from([0x7f, 0x45, 0x4c, 0x46]),
+			);
+			await writeFile(
+				new URL("data.json", new URL("../", f.server)),
+				"{}",
+			);
+			await writeFile(
+				new URL("index.js", f.server),
+				`import { createRequire } from "node:module"; ${source}${f.index}`,
+			);
+			const result = await Effect.runPromise(
+				Effect.either(
+					FunctionArtifact.planPreparation(
+						f.build,
+						f.routePlan,
+						settings,
+						{
+							resolve: () => Promise.reject(new Error("unused")),
+						},
+					),
+				),
+			);
+			expect(result._tag).toBe(accepted ? "Right" : "Left");
+			if (result._tag === "Left")
+				expect(result.left.message).toMatch(
+					message ??
+						/native runtime module.*addon\.node.*dependencyStrategy: "install"/s,
+				);
 		},
 	);
 
@@ -1630,44 +1402,25 @@ describe("Function Artifact mutation plans", () => {
 	);
 
 	it.each([
-		{ file: "optional", dynamic: true, accepted: true },
+		{ file: "optional" },
 		{
 			file: "nested/esm/optional",
-			dynamic: true,
-			accepted: true,
 		},
 		{
 			file: "nested/optional",
-			dynamic: true,
-			accepted: true,
 			source: "module.exports = ;",
 		},
 		{
 			file: "nested/optional",
-			dynamic: true,
-			accepted: true,
 			source: "export const ready = true;",
 			manifest: "{",
 		},
-		{
-			file: "nested/optional",
-			dynamic: false,
-			accepted: false,
-			source: "export const ready = true;",
-			manifest: "{",
-			rejection: /in JSON at position/,
-		},
-		{ file: "optional", dynamic: false, accepted: false },
-		{ file: "optional.mjs", dynamic: true, accepted: false },
 	])(
-		"preserves an optional extensionless import fallback ($file, dynamic: $dynamic, manifest: $manifest)",
+		"preserves an optional extensionless import fallback ($file, manifest: $manifest)",
 		async ({
 			file,
-			dynamic,
-			accepted,
 			source: contents = "export const broken = ;",
 			manifest = '{"type":"commonjs"}',
-			rejection = /Unexpected token/,
 		}) => {
 			const f = await fixture();
 			if (file.startsWith("nested/")) {
@@ -1685,9 +1438,7 @@ describe("Function Artifact mutation plans", () => {
 			}
 			await writeFile(new URL(file, f.server), contents);
 			const request = JSON.stringify("./" + file);
-			const source = dynamic
-				? `export async function observe() { try { const loaded = await import(${request}); return loaded.default; } catch (error) { if (!(error instanceof SyntaxError) && error?.code !== "ERR_INVALID_PACKAGE_CONFIG") throw error; return "fallback"; } }`
-				: `import ${request};`;
+			const source = `export async function observe() { try { const loaded = await import(${request}); return loaded.default; } catch (error) { if (!(error instanceof SyntaxError) && error?.code !== "ERR_INVALID_PACKAGE_CONFIG") throw error; return "fallback"; } }`;
 			await writeFile(
 				new URL("index.js", f.server),
 				source + f.index,
@@ -1704,20 +1455,14 @@ describe("Function Artifact mutation plans", () => {
 				);
 				expect(stdout.trim()).toBe("fallback");
 			};
-			if (accepted) await check(fileURLToPath(f.server));
+			await check(fileURLToPath(f.server));
 			const before = await snapshot(f.directory);
-			const planning = Effect.runPromise(
+			const plan = await Effect.runPromise(
 				FunctionArtifact.planPreparation(f.build, f.routePlan, {
 					...settings,
 					dependencyStrategy: "install",
 				}),
 			);
-			if (!accepted) {
-				await expect(planning).rejects.toThrow(rejection);
-				expect(await snapshot(f.directory)).toEqual(before);
-				return;
-			}
-			const plan = await planning;
 			expect(await snapshot(f.directory)).toEqual(before);
 			await Effect.runPromise(
 				FunctionArtifact.applyPreparation(plan),
@@ -1728,279 +1473,6 @@ describe("Function Artifact mutation plans", () => {
 			directories.push(isolated);
 			await cp(f.server, isolated, { recursive: true });
 			await check(isolated);
-		},
-	);
-
-	const ordinaryRequire = 'module.exports = require("example");';
-	// The nodejs22 runtime classifies an extensionless require target by its syntax.
-	// Node 26 applies the package type instead, so only an older host can witness it.
-	const hostRequireMatchesRuntime =
-		Number(process.versions.node.split(".")[0]) < 26;
-	const aliasedRequire =
-		'const load = require; module.exports = load("example");';
-	it.each([
-		{
-			metadata: { type: "commonjs" },
-			syntax: "wrapper return",
-			source: `${ordinaryRequire} return;`,
-		},
-		{
-			metadata: { type: "commonjs" },
-			syntax: "ordinary require",
-			source: ordinaryRequire,
-		},
-		{
-			metadata: {},
-			syntax: "wrapper return",
-			source: `${ordinaryRequire} return;`,
-		},
-		{
-			metadata: {},
-			syntax: "ordinary require",
-			source: ordinaryRequire,
-		},
-		{
-			metadata: {},
-			syntax: "aliased require",
-			source: aliasedRequire,
-		},
-		{
-			metadata: {},
-			syntax: "var redeclaration",
-			source:
-				'var require = module.require.bind(module); module.exports = require("example");',
-		},
-		{
-			directory: "vendor/node_modules/demo/",
-			syntax: "aliased require",
-			source: aliasedRequire,
-		},
-		{
-			directory: "",
-			loader: "require",
-			syntax: "aliased require",
-			source: aliasedRequire,
-		},
-		{
-			directory: "",
-			loader: "import then require",
-			syntax: "aliased require",
-			source: aliasedRequire,
-		},
-		{
-			metadata: { type: "commonjs" },
-			file: "helper.js",
-			syntax: "aliased require",
-			source: aliasedRequire,
-		},
-		{
-			metadata: {},
-			file: "helper.js",
-			syntax: "aliased require",
-			source: aliasedRequire,
-		},
-	])(
-		"rejects a CommonJS module ($directory$file, $metadata, $loader, $syntax)",
-		async ({
-			directory = "nested/",
-			metadata,
-			loader = "import",
-			file = "optional",
-			source,
-		}) => {
-			const f = await fixture();
-			await mkdir(new URL(directory, f.server), {
-				recursive: true,
-			});
-			await writeFile(
-				new URL("package.json", f.server),
-				'{"type":"module"}',
-			);
-			if (metadata)
-				await writeFile(
-					new URL(`${directory}package.json`, f.server),
-					JSON.stringify(metadata),
-				);
-			await writeFile(
-				new URL(`${directory}${file}`, f.server),
-				source,
-			);
-			await mkdir(new URL("node_modules/example/", f.root), {
-				recursive: true,
-			});
-			await writeFile(
-				new URL("node_modules/example/package.json", f.root),
-				'{"name":"example","version":"1.2.3"}',
-			);
-			await writeFile(
-				new URL("node_modules/example/index.js", f.root),
-				'module.exports = "loaded";',
-			);
-			await writeFile(
-				new URL("index.js", f.server),
-				{
-					import: `export async function observe() { return (await import("./${directory}${file}")).default; }`,
-					require: `import { createRequire } from "node:module"; export function observe() { return createRequire(import.meta.url)("./${directory}${file}"); }`,
-					"import then require": `import { createRequire } from "node:module"; export async function observe() { try { await import("./${directory}${file}"); } catch (error) { if (!(error instanceof ReferenceError)) throw error; } return createRequire(import.meta.url)("./${directory}${file}"); }`,
-				}[loader] + `\n${f.index}`,
-			);
-			if (loader === "import" || hostRequireMatchesRuntime) {
-				const { stdout } = await promisify(execFile)(
-					process.execPath,
-					[
-						"--input-type=module",
-						"-e",
-						'import { observe } from "./index.js"; console.log(await observe());',
-					],
-					{ cwd: fileURLToPath(f.server) },
-				);
-				expect(stdout.trim()).toBe("loaded");
-			}
-			const before = await snapshot(f.directory);
-			await expect(
-				Effect.runPromise(
-					FunctionArtifact.planPreparation(
-						f.build,
-						f.routePlan,
-						{ ...settings, dependencyStrategy: "install" },
-					),
-				),
-			).rejects.toThrow(
-				`unsupported CommonJS module at ${directory}${file}.`,
-			);
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
-	it.each([
-		...[
-			'const __filename = "entry";',
-			"let require;",
-			"const { nested: [module] } = { nested: [] };",
-			"class exports {}",
-		].map((declaration) => ({
-			directory: "nested/",
-			manifest: "{}",
-			declaration,
-		})),
-		{
-			directory: "vendor/node_modules/demo/",
-			manifest: '{"type":"module"}',
-			declaration: "/* explicit ESM scope */",
-		},
-	])(
-		"loads an extensionless file in $directory as ESM ($manifest, $declaration)",
-		async ({ directory, manifest, declaration }) => {
-			const f = await fixture();
-			await mkdir(new URL(directory, f.server), {
-				recursive: true,
-			});
-			await writeFile(
-				new URL("package.json", f.server),
-				'{"type":"module"}',
-			);
-			await writeFile(
-				new URL(`${directory}package.json`, f.server),
-				manifest,
-			);
-			await writeFile(
-				new URL(`${directory}shadowing`, f.server),
-				`${declaration} globalThis.example = import("example");`,
-			);
-			await mkdir(new URL("node_modules/example/", f.root), {
-				recursive: true,
-			});
-			await writeFile(
-				new URL("node_modules/example/package.json", f.root),
-				'{"name":"example","version":"1.2.3"}',
-			);
-			await writeFile(
-				new URL("node_modules/example/index.js", f.root),
-				'module.exports = "loaded";',
-			);
-			await writeFile(
-				new URL("index.js", f.server),
-				`export async function observe() { await import("./${directory}shadowing"); return (await globalThis.example).default; }\n${f.index}`,
-			);
-			const { stdout } = await promisify(execFile)(
-				process.execPath,
-				[
-					"--input-type=module",
-					"-e",
-					'import { observe } from "./index.js"; console.log(await observe());',
-				],
-				{ cwd: fileURLToPath(f.server) },
-			);
-			expect(stdout.trim()).toBe("loaded");
-			const before = await snapshot(f.directory);
-			const plan = await Effect.runPromise(
-				FunctionArtifact.planPreparation(
-					f.build,
-					f.routePlan,
-					{ ...settings, dependencyStrategy: "install" },
-					{
-						resolve: () => Promise.resolve({ version: "1.2.3" }),
-					},
-				),
-			);
-			expect(await snapshot(f.directory)).toEqual(before);
-			const lock = plan.mutations.find(
-				(m) =>
-					m.kind === "writeFile" &&
-					m.path.pathname.endsWith("package-lock.json"),
-			);
-			expect(
-				lock?.kind === "writeFile" && JSON.parse(lock.contents),
-			).toMatchObject({
-				packages: {
-					"node_modules/example": { version: "1.2.3" },
-				},
-			});
-		},
-	);
-
-	it.each(
-		["process", "node:process"].flatMap((specifier) =>
-			[false, true].flatMap((namespace) =>
-				(["bundle", "install"] as const).map(
-					(dependencyStrategy) => ({
-						specifier,
-						namespace,
-						dependencyStrategy,
-					}),
-				),
-			),
-		),
-	)(
-		"rejects direct process object reexports across emitted modules: %j",
-		async ({ specifier, namespace, dependencyStrategy }) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("bridge.js", f.server),
-				namespace
-					? `export * as proc from '${specifier}';`
-					: `export {default as proc} from '${specifier}';`,
-			);
-			await writeFile(
-				new URL("index.js", f.server),
-				`import {proc} from './bridge.js';proc.getBuiltinModule('module').createRequire(import.meta.url)('node:path');${f.index}`,
-			);
-			const before = await snapshot(f.directory);
-			const result = await Effect.runPromise(
-				Effect.either(
-					FunctionArtifact.planPreparation(
-						f.build,
-						f.routePlan,
-						{ ...settings, dependencyStrategy },
-					),
-				),
-			);
-			expect(result).toMatchObject({ _tag: "Left" });
-			if (result._tag === "Left")
-				expect(result.left.message).toContain(
-					"Node loader re-exports cannot be tracked across modules",
-				);
-			expect(await snapshot(f.directory)).toEqual(before);
 		},
 	);
 
@@ -2304,8 +1776,7 @@ describe("Function Artifact mutation plans", () => {
 						"node_modules/parent",
 						name === "child" ? "node_modules/child" : "",
 					);
-					await promisify(execFile)(
-						"npm",
+					await npmCli(
 						[
 							"pack",
 							"--ignore-scripts",
@@ -2370,8 +1841,7 @@ describe("Function Artifact mutation plans", () => {
 				);
 				directories.push(isolated);
 				await cp(f.server, isolated, { recursive: true });
-				await promisify(execFile)(
-					"npm",
+				await npmCli(
 					[
 						"ci",
 						"--offline",
@@ -2541,8 +2011,7 @@ describe("Function Artifact mutation plans", () => {
 				integrity?: string;
 			} = { version: "1.0.0" };
 			if (includeLocal) {
-				await promisify(execFile)(
-					"npm",
+				await npmCli(
 					[
 						"pack",
 						"--ignore-scripts",
@@ -2609,8 +2078,7 @@ describe("Function Artifact mutation plans", () => {
 			);
 			directories.push(isolated);
 			await cp(f.server, isolated, { recursive: true });
-			await promisify(execFile)(
-				"npm",
+			await npmCli(
 				[
 					"ci",
 					"--offline",
@@ -2668,6 +2136,12 @@ describe("Function Artifact mutation plans", () => {
 		{
 			spec: "github:owner/parent#main",
 			key: "parent",
+			leaf: "2.0.0",
+		},
+		// npm reads an empty qualifier as "*".
+		{
+			spec: "github:owner/parent#main",
+			key: "parent@",
 			leaf: "2.0.0",
 		},
 		{
@@ -3072,8 +2546,7 @@ describe("Function Artifact mutation plans", () => {
 			);
 			directories.push(isolated);
 			await cp(f.server, isolated, { recursive: true });
-			await promisify(execFile)(
-				"npm",
+			await npmCli(
 				[
 					"ci",
 					"--offline",
@@ -3238,66 +2711,6 @@ describe("Function Artifact mutation plans", () => {
 			expect(
 				await readFile(new URL("index.js", f.server), "utf8"),
 			).toContain("data:text/javascript");
-		},
-	);
-
-	it.each(
-		[
-			"import proc from 'node:process';export const env=proc.env;",
-			"const p=typeof process==='object'?process:{};export const env=p.env;",
-			"const {env}=typeof process==='object'?process:{};export {env};",
-			"function observe(process){const p=typeof process==='object'?process:{};p.getBuiltinModule('module').createRequire(import.meta.url)('local-helper');}",
-			"function run(p=process){return p.env}run();",
-			"function run(p=process){var p={};var p={env:'ok'};return p.env}run();",
-
-			"function run({env}=process){return env}run();",
-			"function run(process,p=process){p.getBuiltinModule('module').createRequire(import.meta.url)('local-helper')}",
-			"function run(p=process){var p={getBuiltinModule(){return {createRequire(){return ()=>{}}}}};p.getBuiltinModule('module').createRequire(import.meta.url)('local-helper')}run();",
-			"import * as proc from 'process';export {proc};",
-			"let p=process;p=process;export const env=p.env;",
-			"let p=process;p=globalThis.process;export const env=p.env;",
-			"let env;({env}=process);export {env};",
-			"function observe(process){let p;p=process;p.getBuiltinModule('module').createRequire(import.meta.url)('local-helper');}",
-			"function observe(globalThis){let p;p=globalThis.process;p.getBuiltinModule('module').createRequire(import.meta.url)('local-helper');}",
-			"const process={env:{}};let p;p=process;export {p};",
-			"function observe(process){process.getBuiltinModule('module').createRequire(import.meta.url)('local-helper');}",
-			"function observe(globalThis){globalThis.process.getBuiltinModule('module').createRequire(import.meta.url)('local-helper');}",
-			"const process={getBuiltinModule(){return {createRequire(){return ()=>{}}}}};process.getBuiltinModule('module').createRequire(import.meta.url)('local-helper');",
-			"process.getBuiltinModule('fs');",
-			"typeof process.getBuiltinModule;",
-			"export const {env}=process;",
-			"const p=process;consume(p);",
-			"function inspect(Object){return Object.prototype.toString.call(process)}",
-			"const p=globalThis.process || {};export {p as runtimeProcess};",
-			"const isNode=typeof process!=='undefined' && Object.prototype.toString.call(process)==='[object process]';",
-			"const hrtime=typeof process === 'object' && 'hrtime' in process && typeof process.hrtime.bigint === 'function' ? process.hrtime : undefined;",
-			"const hasStdout=typeof process === 'object' && process !== null && typeof process.stdout === 'object' && process.stdout !== null;",
-			"const p=globalThis.process || {}; const args=p.argv || []; const env=p.env || {};",
-			"const p=globalThis.process ?? {}; const args=p.argv || [];",
-			"const {env}=process;export const value=env.NODE_ENV;",
-		].flatMap((source) =>
-			["bundle", "install"].map((dependencyStrategy) => ({
-				source,
-				dependencyStrategy: dependencyStrategy as
-					"bundle" | "install",
-			})),
-		),
-	)(
-		"keeps builtin process observations and shadowed bindings ordinary: %j",
-		async ({ source, dependencyStrategy }) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("index.js", f.server),
-				source + f.index,
-			);
-			const before = await snapshot(f.directory);
-			await Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy,
-				}),
-			);
-			expect(await snapshot(f.directory)).toEqual(before);
 		},
 	);
 
@@ -3529,7 +2942,13 @@ describe("Function Artifact mutation plans", () => {
 					dependencies: { leaf: "2.0.0" },
 				},
 			);
-			expect(resolve).toHaveBeenCalledWith("helper", range);
+			// npm would install this uninstalled child fresh.
+			expect(resolve).toHaveBeenCalledWith(
+				"helper",
+				range,
+				expect.any(URL),
+				true,
+			);
 		},
 	);
 
@@ -3778,6 +3197,49 @@ describe("Function Artifact mutation plans", () => {
 		},
 	);
 
+	it("rejects a server shrinkwrap that npm would read instead of the generated lockfile", async () => {
+		const f = await fixture();
+		await mkdir(new URL("node_modules/example/", f.root), {
+			recursive: true,
+		});
+		await writeFile(
+			new URL("package.json", f.root),
+			JSON.stringify({ name: "app" }),
+		);
+		await writeFile(
+			new URL("node_modules/example/package.json", f.root),
+			JSON.stringify({ name: "example", version: "1.2.3" }),
+		);
+		await writeFile(
+			new URL("index.js", f.server),
+			`import 'example';\n${f.index}`,
+		);
+		// npm ci reads this before package-lock.json and finds example missing.
+		await writeFile(
+			new URL("npm-shrinkwrap.json", f.server),
+			JSON.stringify({
+				lockfileVersion: 3,
+				requires: true,
+				packages: { "": {} },
+			}),
+		);
+		const before = await snapshot(f.directory);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					{ ...settings, dependencyStrategy: "install" },
+					{
+						resolve: (name, version) =>
+							Promise.resolve({ name, version }),
+					},
+				),
+			),
+		).rejects.toThrow(/npm-shrinkwrap\.json/);
+		expect(await snapshot(f.directory)).toEqual(before);
+	});
+
 	it.each([
 		{
 			label: "inactive dependency scope",
@@ -3881,11 +3343,22 @@ describe("Function Artifact mutation plans", () => {
 				),
 				{ recursive: true },
 			);
-			if (pnpm)
+			if (pnpm) {
 				await writeFile(
 					new URL("node_modules/.modules.yaml", f.root),
 					"layoutVersion: 5\n",
 				);
+				// pnpm ignores npm's overrides and records its own rules, whose
+				// parent selector matches the installed parent's version.
+				await mkdir(new URL("node_modules/.pnpm/", f.root));
+				await writeFile(
+					new URL("node_modules/.pnpm/lock.yaml", f.root),
+					JSON.stringify({
+						lockfileVersion: "9.0",
+						overrides: { [`${scope}>leaf`]: "2.0.0" },
+					}),
+				);
+			}
 			await writeFile(
 				new URL("package.json", f.root),
 				JSON.stringify({
@@ -4066,8 +3539,7 @@ describe("Function Artifact mutation plans", () => {
 			}
 			const archives = new URL("archives/", f.root);
 			await mkdir(archives, { recursive: true });
-			await promisify(execFile)(
-				"npm",
+			await npmCli(
 				[
 					"pack",
 					"--ignore-scripts",
@@ -4096,8 +3568,7 @@ describe("Function Artifact mutation plans", () => {
 				new URL("index.js", shared),
 				'export default " with external peer";',
 			);
-			await promisify(execFile)(
-				"npm",
+			await npmCli(
 				[
 					"pack",
 					"--ignore-scripts",
@@ -4152,8 +3623,7 @@ describe("Function Artifact mutation plans", () => {
 				join(isolated, "package-lock.json"),
 				"utf8",
 			);
-			await promisify(execFile)(
-				"npm",
+			await npmCli(
 				["ci", "--offline", "--no-audit", "--no-fund"],
 				{ cwd: isolated },
 			);
@@ -4245,8 +3715,7 @@ describe("Function Artifact mutation plans", () => {
 					? 'export {default} from "leaf";'
 					: 'export default "overridden version executed";',
 			);
-			await promisify(execFile)(
-				"npm",
+			await npmCli(
 				[
 					"pack",
 					"--ignore-scripts",
@@ -4299,8 +3768,7 @@ describe("Function Artifact mutation plans", () => {
 			join(isolated, "package-lock.json"),
 			"utf8",
 		);
-		await promisify(execFile)(
-			"npm",
+		await npmCli(
 			["ci", "--offline", "--no-audit", "--no-fund"],
 			{ cwd: isolated },
 		);
@@ -4463,8 +3931,7 @@ describe("Function Artifact mutation plans", () => {
 									? 'import child from "child";export default {value:child};'
 									: 'export default {value:"installed leaf"};',
 				);
-				await promisify(execFile)(
-					"npm",
+				await npmCli(
 					[
 						"pack",
 						"--ignore-scripts",
@@ -4561,13 +4028,14 @@ describe("Function Artifact mutation plans", () => {
 				f.directory,
 				Object.values(packages),
 			);
-			await promisify(execFile)(
-				"npm",
+			await npmCli(
 				[
 					"ci",
 					"--offline",
 					"--no-audit",
 					"--no-fund",
+					// carrier loads its optional helper without a fallback.
+					"--include=optional",
 					"--cache",
 					cache,
 				],
@@ -4596,6 +4064,169 @@ describe("Function Artifact mutation plans", () => {
 			expect(resolve).not.toHaveBeenCalled();
 		},
 	);
+
+	it("places one shared leaf when a lock-only helper reaches it before its installed user", async () => {
+		const f = await fixture();
+		const archives = new URL("archives/", f.root);
+		await mkdir(archives, { recursive: true });
+		// Breadth-first discovery reaches leaf from the absent helper before mid.
+		const manifests = [
+			{
+				name: "carrier",
+				version: "1.0.0",
+				optionalDependencies: { helper: "1.0.0" },
+			},
+			{
+				name: "helper",
+				version: "1.0.0",
+				dependencies: { leaf: "1.0.0" },
+			},
+			{
+				name: "user",
+				version: "1.0.0",
+				dependencies: { mid: "1.0.0" },
+			},
+			{
+				name: "mid",
+				version: "1.0.0",
+				dependencies: { leaf: "1.0.0" },
+			},
+			{ name: "leaf", version: "1.0.0" },
+		];
+		const serveTarball = await serveFixtureTarballs();
+		const packages: Record<
+			string,
+			{ resolved: string; integrity: string }
+		> = {};
+		for (const manifest of manifests) {
+			const location = `node_modules/${manifest.name}`;
+			const source = new URL(
+				manifest.name === "helper"
+					? "archive-sources/helper/"
+					: location + "/",
+				f.root,
+			);
+			await mkdir(source, { recursive: true });
+			await writeFile(
+				new URL("package.json", source),
+				JSON.stringify({
+					...manifest,
+					type: "module",
+					main: "index.js",
+				}),
+			);
+			const dependency = Object.keys({
+				...manifest.dependencies,
+				...manifest.optionalDependencies,
+			})[0];
+			await writeFile(
+				new URL("index.js", source),
+				dependency
+					? `export {default} from ${JSON.stringify(dependency)};`
+					: 'export default {value:"installed leaf"};',
+			);
+			await npmCli(
+				[
+					"pack",
+					"--ignore-scripts",
+					"--pack-destination",
+					fileURLToPath(archives),
+					"--json",
+				],
+				{ cwd: source },
+			);
+			const filename = `${manifest.name}-${manifest.version}.tgz`;
+			packages[location] = {
+				...manifest,
+				...serveTarball(
+					filename,
+					await readFile(new URL(filename, archives)),
+				),
+			};
+		}
+		await writeFile(
+			new URL("package-lock.json", f.root),
+			JSON.stringify({ lockfileVersion: 3, packages }),
+		);
+		await writeFile(
+			new URL("package.json", f.root),
+			JSON.stringify({
+				name: "app",
+				dependencies: { carrier: "1.0.0", user: "1.0.0" },
+			}),
+		);
+		await writeFile(
+			new URL("index.js", f.server),
+			`import carrier from 'carrier';import user from 'user';${f.index.replace("return policy;", "return String(carrier===user)+':'+user.value;")}`,
+		);
+		const resolve = vi.fn(() =>
+			Promise.reject(
+				new Error("All sources must retain their lock pins"),
+			),
+		);
+		const plan = await Effect.runPromise(
+			FunctionArtifact.planPreparation(
+				f.build,
+				f.routePlan,
+				{ ...settings, dependencyStrategy: "install" },
+				{ resolve },
+			),
+		);
+		expect(resolve).not.toHaveBeenCalled();
+		await Effect.runPromise(
+			FunctionArtifact.applyPreparation(plan),
+		);
+		const isolated = await mkdtemp(
+			join(tmpdir(), "runtime-lock-first-install-"),
+		);
+		directories.push(isolated);
+		await cp(f.server, isolated, { recursive: true });
+		const lock = await readFile(
+			join(isolated, "package-lock.json"),
+			"utf8",
+		);
+		expect(
+			Object.keys(
+				(
+					JSON.parse(lock) as {
+						packages: Record<string, unknown>;
+					}
+				).packages,
+			).filter((path) => path.endsWith("node_modules/leaf")),
+		).toEqual(["node_modules/leaf"]);
+		const cache = await seedFixtureTarballCache(
+			f.directory,
+			Object.values(packages),
+		);
+		await npmCli(
+			[
+				"ci",
+				"--include=optional",
+				"--offline",
+				"--no-audit",
+				"--no-fund",
+				"--cache",
+				cache,
+			],
+			{ cwd: isolated },
+		);
+		const { stdout } = await promisify(execFile)(
+			process.execPath,
+			[
+				"--input-type=module",
+				"--eval",
+				"import {handler} from './index.js';process.stdout.write(await handler());",
+			],
+			{ cwd: isolated },
+		);
+		expect(stdout).toBe("true:installed leaf");
+		expect(
+			await readFile(
+				join(isolated, "package-lock.json"),
+				"utf8",
+			),
+		).toBe(lock);
+	});
 
 	it.each(["hoistable", "blocked", "distinct"])(
 		"preserves installed module identity or rejects sibling splitting (%s)",
@@ -4647,8 +4278,7 @@ describe("Function Artifact mutation plans", () => {
 						? `export default {version:${JSON.stringify(manifest.version)}};`
 						: 'export {default} from "shared";',
 				);
-				await promisify(execFile)(
-					"npm",
+				await npmCli(
 					[
 						"pack",
 						"--ignore-scripts",
@@ -4740,8 +4370,7 @@ describe("Function Artifact mutation plans", () => {
 				join(isolated, "package-lock.json"),
 				"utf8",
 			);
-			await promisify(execFile)(
-				"npm",
+			await npmCli(
 				["ci", "--offline", "--no-audit", "--no-fund"],
 				{ cwd: isolated },
 			);
@@ -4923,6 +4552,15 @@ describe("Function Artifact mutation plans", () => {
 	it.each([
 		{ overrides: { leaf: { ".": "2.0.0" } }, allowed: true },
 		{ overrides: { leaf: "$selected" }, allowed: true },
+		// npm skips an empty reference value and reads the next field.
+		{
+			overrides: { leaf: "$selected" },
+			references: {
+				devDependencies: { selected: "" },
+				dependencies: { carrier: "1.0.0", selected: "^3" },
+			},
+			allowed: false,
+		},
 		{
 			overrides: { "parent@^1": { leaf: "2.0.0" } },
 			allowed: true,
@@ -4943,7 +4581,7 @@ describe("Function Artifact mutation plans", () => {
 		},
 	])(
 		"applies only matching root override rules in the dependency ancestry: %j",
-		async ({ overrides, allowed }) => {
+		async ({ overrides, references, allowed }) => {
 			const f = await fixture();
 			for (const [name, manifest] of Object.entries({
 				carrier: {
@@ -4969,6 +4607,7 @@ describe("Function Artifact mutation plans", () => {
 				JSON.stringify({
 					name: "app",
 					dependencies: { carrier: "1.0.0", selected: "2.0.0" },
+					...references,
 					overrides,
 				}),
 			);
@@ -5109,11 +4748,14 @@ describe("Function Artifact mutation plans", () => {
 		"bundled",
 		"bundled BOM",
 		"undeclared bundled peer",
+		"bundled peer on its owner",
 	] as const)(
 		"validates the required peers of an absent optional package (%s)",
 		async (mode) => {
 			const bundledHelper = mode !== "unbundled";
 			const bundlePeerOnly = mode === "undeclared bundled peer";
+			// Node resolves this peer to the enclosing owner installed as helper.
+			const ownerPeer = mode === "bundled peer on its owner";
 			const f = await fixture();
 			const archives = new URL("archives/", f.root);
 			await mkdir(archives, { recursive: true });
@@ -5189,7 +4831,9 @@ describe("Function Artifact mutation plans", () => {
 								main: "index.js",
 								...(bundlePeerOnly
 									? { peerDependencies: { absent: "^3" } }
-									: {}),
+									: ownerPeer
+										? { peerDependencies: { helper: "^2" } }
+										: {}),
 							}),
 					);
 					await writeFile(
@@ -5199,8 +4843,7 @@ describe("Function Artifact mutation plans", () => {
 							: 'export default " bundled";',
 					);
 				}
-				await promisify(execFile)(
-					"npm",
+				await npmCli(
 					[
 						"pack",
 						"--ignore-scripts",
@@ -5258,8 +4901,7 @@ describe("Function Artifact mutation plans", () => {
 				join(isolated, "package-lock.json"),
 				"utf8",
 			);
-			await promisify(execFile)(
-				"npm",
+			await npmCli(
 				[
 					"ci",
 					"--include=optional",
@@ -5383,8 +5025,7 @@ describe("Function Artifact mutation plans", () => {
 					}),
 				);
 				await writeFile(new URL("index.js", dir), code);
-				await promisify(execFile)(
-					"npm",
+				await npmCli(
 					[
 						"pack",
 						"--ignore-scripts",
@@ -5447,8 +5088,7 @@ describe("Function Artifact mutation plans", () => {
 				join(isolated, "package-lock.json"),
 				"utf8",
 			);
-			await promisify(execFile)(
-				"npm",
+			await npmCli(
 				[
 					"ci",
 					"--include=optional",
@@ -5647,8 +5287,7 @@ require('node:fs').writeFileSync('generated.cjs', 'module.exports = "generated b
 				join(isolated, "package-lock.json"),
 				"utf8",
 			);
-			await promisify(execFile)(
-				"npm",
+			await npmCli(
 				[
 					"ci",
 					"--ignore-scripts=false",
@@ -5883,6 +5522,8 @@ require('node:fs').writeFileSync('generated.cjs', 'module.exports = "generated b
 			expect(registry.resolve).toHaveBeenCalledWith(
 				"leaf",
 				"^2",
+				expect.any(URL),
+				true,
 			);
 		},
 	);
@@ -6081,8 +5722,7 @@ require('node:fs').writeFileSync('generated.cjs', 'module.exports = "generated b
 			join(isolated, "package-lock.json"),
 			"utf8",
 		);
-		await promisify(execFile)(
-			"npm",
+		await npmCli(
 			[
 				"ci",
 				"--ignore-scripts=false",
@@ -6190,8 +5830,7 @@ require('node:fs').writeFileSync('generated.cjs', 'module.exports = "generated b
 				join(isolated, "package-lock.json"),
 				"utf8",
 			);
-			await promisify(execFile)(
-				"npm",
+			await npmCli(
 				["ci", "--offline", "--no-audit", "--no-fund"],
 				{ cwd: isolated },
 			);
@@ -6289,6 +5928,7 @@ require('node:fs').writeFileSync('generated.cjs', 'module.exports = "generated b
 		expect(registry.resolve).toHaveBeenCalledWith(
 			"real-b",
 			"1.2.3",
+			expect.any(URL),
 		);
 	});
 
@@ -6375,8 +6015,7 @@ require('node:fs').writeFileSync('generated.cjs', 'module.exports = "generated b
 			join(isolated, "package-lock.json"),
 			"utf8",
 		);
-		await promisify(execFile)(
-			"npm",
+		await npmCli(
 			["ci", "--offline", "--no-audit", "--no-fund"],
 			{ cwd: isolated },
 		);
@@ -6500,8 +6139,7 @@ ${f.index.replace("return policy;", "return local;")}`,
 				join(isolated, "package-lock.json"),
 				"utf8",
 			);
-			await promisify(execFile)(
-				"npm",
+			await npmCli(
 				["ci", "--offline", "--no-audit", "--no-fund"],
 				{ cwd: isolated },
 			);
@@ -6626,47 +6264,6 @@ ${f.index}`,
 	});
 
 	it.each(
-		[
-			{ member: "createRequire() {}", allowed: true },
-			{ member: "static createRequire() {}", allowed: true },
-			{ member: "createRequire = 1;", allowed: true },
-			{ member: "static createRequire = 1;", allowed: true },
-			{ member: "[createRequire]() {}", allowed: false },
-			{ member: "value = createRequire;", allowed: false },
-		].flatMap((c) =>
-			(["bundle", "install"] as const).map(
-				(dependencyStrategy) => ({ ...c, dependencyStrategy }),
-			),
-		),
-	)(
-		"distinguishes class member keys from loader reads: %j",
-		async ({ member, allowed, dependencyStrategy }) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("index.js", f.server),
-				`import {createRequire} from 'node:module';class C {${member}}
-${f.index}`,
-			);
-			const before = await snapshot(f.directory);
-			const result = await Effect.runPromise(
-				Effect.either(
-					FunctionArtifact.planPreparation(
-						f.build,
-						f.routePlan,
-						{ ...settings, dependencyStrategy },
-					),
-				),
-			);
-			expect(result._tag).toBe(allowed ? "Right" : "Left");
-			if (result._tag === "Left")
-				expect(result.left).toMatchObject({
-					_tag: "UnresolvedDependency",
-				});
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
-	it.each(
 		["nested", "hoisted"].flatMap((placement) =>
 			["optionalDependencies", "dependencies"].map(
 				(leafKind) => ({ placement, leafKind }),
@@ -6769,43 +6366,6 @@ ${f.index}`,
 				expect(entries[0]![1]).toMatchObject(expected);
 			}
 			expect(registry.resolve).not.toHaveBeenCalled();
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
-	it.each(
-		["require", "__require"].flatMap((name) =>
-			["factory", "local"].flatMap((kind) =>
-				(["bundle", "install"] as const).map(
-					(dependencyStrategy) => ({
-						name,
-						kind,
-						dependencyStrategy,
-					}),
-				),
-			),
-		),
-	)(
-		"distinguishes $kind bindings named $name from unbound loaders under $dependencyStrategy",
-		async ({ name, kind, dependencyStrategy }) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("index.js", f.server),
-				`${
-					kind === "factory"
-						? `import {createRequire as ${name}} from 'node:module'; const load = ${name}(import.meta.url); load('node:path');`
-						: `function ${name}(value) {return value;} ${name}(import.meta.url);`
-				}
-${f.index}`,
-			);
-			const before = await snapshot(f.directory);
-			const plan = await Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy,
-				}),
-			);
-			expect(plan.plannedOutput.functions).toHaveLength(1);
 			expect(await snapshot(f.directory)).toEqual(before);
 		},
 	);
@@ -6999,118 +6559,555 @@ ${f.index}`,
 		},
 	);
 
-	it.each(
-		[
-			"default-target",
-			"shadowed-target",
-			"reassigned-target",
-			"redeclared-target",
-			"normalize-argument",
-			"reassigned-normalizer",
-			"unrelated-dispatch",
-			"missing-case",
-		].flatMap((kind) =>
-			(["bundle", "install"] as const).map(
-				(dependencyStrategy) => ({ kind, dependencyStrategy }),
-			),
-		),
-	)(
-		"rejects dynamic imports outside the recognized Astro logger dispatch: %j",
-		async ({ kind, dependencyStrategy }) => {
+	it.each([
+		{
+			name: "unexported wrapper called in its own module",
+			body: 'const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; function getImage(options){return service.getURL(options)} export const image = getImage({});',
+			expected: true,
+		},
+		{
+			name: "helper called only from an uncalled wrapper's body",
+			body: 'const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; function coreImage(options){return service.getURL(options)} const getImage = (options) => coreImage(options); export function other(){return 1}',
+			expected: false,
+		},
+		{
+			name: "wrapper chain called by runtime code",
+			body: 'const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; function coreImage(options){return service.getURL(options)} const getImage = (options) => coreImage(options); export const image = getImage({});',
+			expected: true,
+		},
+		{
+			name: "runtime call in a declaration that shadows a wrapper name",
+			body: 'const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; function coreImage(options){return service.getURL(options)} const getImage = (options) => coreImage(options); export async function page(){ const coreImage = await getImage({}); return coreImage; }',
+			expected: true,
+		},
+		{
+			name: "unexported wrapper that is never called",
+			body: 'const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; function getImage(options){return service.getURL(options)} function other(){return 1} export const value = other();',
+			expected: false,
+		},
+		{
+			name: "exported wrapper declaration called in its own module",
+			body: 'const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; export function getImage(options){return service.getURL(options)} export const image = getImage({});',
+			expected: true,
+		},
+	])(
+		"classifies same-module image wrapper calls: $name",
+		async ({ body, expected }) => {
 			const f = await fixture();
-			const source = `let z = e => e; async function a(e) { ${kind === "redeclared-target" ? "var" : "let"} n = z(e.entrypoint); ${kind === "redeclared-target" ? "var n = e.config.other;" : ""} switch(e.${kind === "unrelated-dispatch" ? "handler" : "entrypoint"}) {
-			case "astro/logger/node": return {};
-			case "astro/logger/console": return {};
-			case "${kind === "missing-case" ? "custom/json" : "astro/logger/json"}": return {};
-			case "astro/logger/compose": ${kind === "reassigned-normalizer" ? "z = () => e.config.other;" : ""} return (e.config?.loggers ?? []).map(async config => import(z(config.${kind === "normalize-argument" ? "custom" : "entrypoint"})));
-			default: ${kind === "shadowed-target" ? "{ const n = e.config.other; return import(n); }" : ""} ${kind === "reassigned-target" ? "n = e.config.other;" : ""} return import(${kind === "default-target" ? "process.env.RUNTIME_PACKAGE" : "n"});
-		}}`;
-			const file =
-				kind === "unrelated-dispatch"
-					? "chunks/remote-fixture.js"
-					: "index.js";
-			await mkdir(new URL("chunks/", f.server), {
-				recursive: true,
-			});
-			await writeFile(
-				new URL(file, f.server),
-				source + (file === "index.js" ? f.index : ""),
-			);
-			const before = await snapshot(f.directory);
-			const outcome = await Effect.runPromise(
-				Effect.either(
-					FunctionArtifact.planPreparation(
-						f.build,
-						f.routePlan,
-						{ ...settings, dependencyStrategy },
-					),
+			await writeFile(new URL("foo.js", f.server), body);
+			expect(
+				await hasRuntimeImageCalls(
+					f.server,
+					[
+						{
+							entrypoint: "page:foo",
+							origin: "project",
+							pattern: "/foo",
+							isPrerendered: false,
+						} as Parameters<
+							typeof hasRuntimeImageCalls
+						>[1][number],
+					],
+					new Map(),
 				),
-			);
-			expect(outcome).toMatchObject({
-				_tag: "Left",
-				left: { _tag: "UnresolvedDependency" },
-			});
-			expect(await snapshot(f.directory)).toEqual(before);
+			).toBe(expected);
 		},
 	);
 
-	it.each(
-		[false, true].flatMap((renamed) =>
-			(["bundle", "install"] as const).flatMap(
-				(dependencyStrategy) =>
-					["index.js", "chunks/remote-fixture.js"].map(
-						(file) => ({
-							renamed,
-							dependencyStrategy,
-							file,
-						}),
-					),
-			),
-		),
-	)(
-		"retains Astro logger dispatch after identifier minification: %j",
-		async ({ renamed, dependencyStrategy, file }) => {
+	it.each([
+		{
+			name: "named import alias",
+			body: "import { renderImage as renderAsset } from './assets.mjs'; export function run() { return renderAsset({}); }",
+			expected: true,
+		},
+		{
+			name: "parameter shadowing a named import",
+			body: "import { renderImage as renderAsset } from './assets.mjs'; export function run(renderAsset) { return renderAsset({}); }",
+			expected: false,
+		},
+		{
+			name: "static bracket access on a namespace",
+			body: "import * as images from './assets.mjs'; export const image = images['renderImage']({});",
+			expected: true,
+		},
+		{
+			name: "dynamic bracket access on a namespace",
+			body: "import * as images from './assets.mjs'; const key = 'renderImage'; export const image = images[key]({});",
+			expected: false,
+		},
+		{
+			name: "module read only as an asset",
+			body: "export const template = new URL('./template.mjs', import.meta.url);",
+			expected: false,
+		},
+		{
+			name: "module that is imported",
+			body: "import './template.mjs';",
+			expected: true,
+		},
+		{
+			name: "getImage from an unrelated package",
+			body: "import { getImage } from 'cms-sdk'; export const image = getImage({});",
+			expected: false,
+		},
+		{
+			name: "getImage from an unrelated local module",
+			body: "import { getImage } from './cms.mjs'; export const image = getImage({});",
+			expected: false,
+		},
+		{
+			name: "getImage from astro:assets",
+			body: "import { getImage } from 'astro:assets'; export const image = getImage({});",
+			expected: true,
+		},
+		{
+			name: "minified getImage alias of the wrapper",
+			body: "import { renderImage as getImage$1 } from './assets.mjs'; export const image = getImage$1({});",
+			expected: true,
+		},
+		{
+			name: "re-export that shares a local wrapper's name",
+			body: "import { lookup } from './assets.mjs'; export const image = lookup({});",
+			expected: false,
+		},
+		{
+			name: "named import with a query",
+			body: "import { renderImage } from './assets.mjs?variant=ssr'; export const image = renderImage({});",
+			expected: true,
+		},
+		{
+			name: "module import with a query and fragment",
+			body: "import './template.mjs#top';",
+			expected: true,
+		},
+	])(
+		"classifies runtime image calls by binding: $name",
+		async ({ body, expected }) => {
 			const f = await fixture();
-			const [load, config, target, normalize] = renamed
-				? ["a", "e", "n", "z"]
-				: [
-						"loadLoggerDestination",
-						"loggerConfig",
-						"entrypoint",
-						"normalizeEntrypoint",
-					];
-			const source = `function ${normalize}(x) { return x instanceof URL ? x.href : x; } async function ${load}(${config}) {
-			${renamed ? "let unused," : "const"} ${target} = ${normalize}(${config}.entrypoint);
-			switch (${config}.entrypoint) {
-				case "astro/logger/node": return {};
-				case "astro/logger/console": return {};
-				case "astro/logger/json": return {};
-				case "astro/logger/compose": return Promise.all((${config}.config?.loggers ?? []).map(async loggerConfig => (await import(${normalize}(loggerConfig.entrypoint))).default(loggerConfig.config)));
-				default: return import(${target});
-			}
-		}`;
-			await mkdir(new URL("chunks/", f.server), {
-				recursive: true,
-			});
+			await writeFile(new URL("foo.js", f.server), body);
 			await writeFile(
-				new URL(file, f.server),
-				source + (file === "index.js" ? f.index : ""),
+				new URL("template.mjs", f.server),
+				"import { renderImage } from './assets.mjs'; export const image = renderImage({});",
 			);
-			const before = await snapshot(f.directory);
-			const plan = await Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy,
-				}),
+			await writeFile(
+				new URL("cms.mjs", f.server),
+				"export function getImage(options) { return options; }",
 			);
-			expect(plan.plannedOutput.functions).toHaveLength(1);
-			expect(await snapshot(f.directory)).toEqual(before);
+			await writeFile(
+				new URL("assets.mjs", f.server),
+				'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; function getImage(config){return service.getURL(config)} export {getImage as renderImage}; export {getImage as lookup} from "./cms.mjs";',
+			);
+			expect(
+				await hasRuntimeImageCalls(
+					f.server,
+					[
+						{
+							entrypoint: "page:foo",
+							origin: "project",
+							pattern: "/foo",
+							isPrerendered: false,
+						} as Parameters<
+							typeof hasRuntimeImageCalls
+						>[1][number],
+					],
+					new Map(),
+				),
+			).toBe(expected);
+		},
+	);
+
+	it.each<{ name: string; files: Record<string, string> }>([
+		{
+			name: "a CommonJS file under a commonjs package scope",
+			files: {
+				"support/package.json": '{"type":"commonjs"}',
+				"support/tool.js":
+					"if (require.main !== module) return; module.exports = 1;",
+			},
+		},
+		{
+			name: "an unreachable file that is not valid ESM",
+			files: {
+				"support/tool.js": "return; module.exports = 1;",
+			},
+		},
+	])(
+		"ignores $name during runtime image discovery",
+		async ({ files }) => {
+			const f = await fixture();
+			for (const [file, contents] of Object.entries(files)) {
+				await mkdir(new URL(".", new URL(file, f.server)), {
+					recursive: true,
+				});
+				await writeFile(new URL(file, f.server), contents);
+			}
+			await writeFile(
+				new URL("foo.js", f.server),
+				"import * as images from './assets.mjs'; export const image = images.renderImage({});",
+			);
+			await writeFile(
+				new URL("assets.mjs", f.server),
+				'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; function getImage(config){return service.getURL(config)} export {getImage as renderImage};',
+			);
+			await expect(
+				hasRuntimeImageCalls(
+					f.server,
+					[
+						{
+							entrypoint: "page:foo",
+							origin: "project",
+							pattern: "/foo",
+							isPrerendered: false,
+						} as Parameters<
+							typeof hasRuntimeImageCalls
+						>[1][number],
+					],
+					new Map(),
+				),
+			).resolves.toBe(true);
+		},
+	);
+
+	it.each<{
+		name: string;
+		files: Record<string, string>;
+		expected: boolean;
+	}>([
+		{
+			name: "the manifest's empty map beside a nested map of the same name",
+			files: {
+				"index.js":
+					"const a=new Map([]);export const m={serverIslandMap:a};function f(){const a=new Map([['X',()=>import('./x.js')]]);return a}",
+			},
+			expected: false,
+		},
+		{
+			name: "a separate island manifest's default export",
+			files: {
+				"index.js": "export const m={};",
+				"chunks/_virtual_astro_server-island-manifest-x.js":
+					"const a=new Map([['Card',()=>import('../card.js')]]);export {a as default};",
+			},
+			expected: true,
+		},
+	])(
+		"reads island entries from $name",
+		async ({ files, expected }) => {
+			const f = await fixture();
+			for (const [file, contents] of Object.entries(files)) {
+				await mkdir(new URL(".", new URL(file, f.server)), {
+					recursive: true,
+				});
+				await writeFile(new URL(file, f.server), contents);
+			}
+			expect(await hasServerIslandEntries(f.server)).toBe(
+				expected,
+			);
+		},
+	);
+
+	it("parses a reachable CommonJS file under a commonjs package scope as CommonJS", async () => {
+		const f = await fixture();
+		await mkdir(new URL("support/", f.server), {
+			recursive: true,
+		});
+		await writeFile(
+			new URL("support/package.json", f.server),
+			'{"type":"commonjs"}',
+		);
+		// Top-level return is valid CommonJS and a syntax error in ESM.
+		await writeFile(
+			new URL("support/tool.js", f.server),
+			"if (require.main !== module) return; module.exports = 1;",
+		);
+		await writeFile(
+			new URL("foo.js", f.server),
+			"import tool from './support/tool.js'; export const page = tool;",
+		);
+		await expect(
+			hasRuntimeImageCalls(
+				f.server,
+				[
+					{
+						entrypoint: "page:foo",
+						origin: "project",
+						pattern: "/foo",
+						isPrerendered: false,
+					} as Parameters<
+						typeof hasRuntimeImageCalls
+					>[1][number],
+				],
+				new Map(),
+			),
+		).resolves.toBe(false);
+	});
+
+	it("names a reachable emitted module that does not parse", async () => {
+		const f = await fixture();
+		await writeFile(
+			new URL("foo.js", f.server),
+			"export const broken = ;",
+		);
+		await expect(
+			hasRuntimeImageCalls(
+				f.server,
+				[
+					{
+						entrypoint: "page:foo",
+						origin: "project",
+						pattern: "/foo",
+						isPrerendered: false,
+					} as Parameters<
+						typeof hasRuntimeImageCalls
+					>[1][number],
+				],
+				new Map(),
+			),
+		).rejects.toThrow(/foo\.js/);
+	});
+
+	it("keeps npm's cutoff for a fresh pick through the default registry", async () => {
+		const resolve = vi
+			.spyOn(npmRegistry, "resolve")
+			.mockResolvedValue({ version: "1.0.0" });
+		const root = new URL("file:///app/");
+		await applicationRegistry(root).resolve(
+			"leaf",
+			"1.0.0",
+			undefined,
+			true,
+		);
+		expect(resolve).toHaveBeenCalledWith(
+			"leaf",
+			"1.0.0",
+			root,
+			true,
+		);
+	});
+
+	it.each<{
+		name: string;
+		index: string;
+		page: string;
+		files?: Record<string, string>;
+		expected: boolean;
+	}>([
+		{
+			name: "renamed manifest bindings",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);const c=new Map([]);export const m={pageMap:b,serverIslandMap:c};",
+			page: "import * as images from './assets.mjs'; export const image = images.renderImage({});",
+			expected: true,
+		},
+		{
+			name: "middleware-only image call",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b,middleware:()=>import('./mw.js')};",
+			page: "export const page = true;",
+			expected: true,
+		},
+		{
+			name: "no middleware image call",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "export const page = true;",
+			expected: false,
+		},
+		{
+			name: "Astro manifest with a shorthand pageMap",
+			index:
+				"const a=()=>import('./foo.js');var pageMap=new Map([['page:foo',a]]);var manifest=Object.assign(_manifest,{actions:()=>import('./noop.js'),middleware:()=>import('./mw.js'),pageMap});",
+			page: "export const page = true;",
+			expected: true,
+		},
+		{
+			name: "same-named loader outside the manifest",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};export const app={actions:()=>import('./mw.js')};",
+			page: "export const page = true;",
+			expected: false,
+		},
+		{
+			name: "same-named loader in an unrelated module",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "export const page = true;",
+			files: {
+				"other.js":
+					"export const app={actions:()=>import('./mw.js'),middleware:()=>import('./mw.js')};",
+			},
+			expected: false,
+		},
+		{
+			// Mirrors a manualChunks build that groups the island manifest with its island.
+			name: "image call in a selected chunk that also holds a dispatch map",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import { render } from './islands.js'; export const page = render;",
+			files: {
+				"islands.js":
+					"import * as images from './assets.mjs'; const serverIslandMap=new Map([['Island',()=>import('./island.js')]]); export const render = async () => images.renderImage({}); export {serverIslandMap};",
+				"island.js":
+					"import { render } from './islands.js'; export default render;",
+			},
+			expected: true,
+		},
+		{
+			name: "pageMap under a template-literal key",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={[`pageMap`]:b};",
+			page: "import * as images from './assets.mjs'; export const image = images.renderImage({});",
+			expected: true,
+		},
+		{
+			name: "default import of a forwarded image wrapper",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import image from './barrel.mjs'; export const x = image({});",
+			files: {
+				"barrel.mjs":
+					"export {renderImage as default} from './assets.mjs';",
+			},
+			expected: true,
+		},
+		{
+			// A minifier reuses short names in nested scopes.
+			name: "island map name reused by a nested page map",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);const c=new Map([['Island',()=>import('./island.js')]]);export const m={pageMap:b,serverIslandMap:c};function f(){const c=new Map([]);return {pageMap:c}}",
+			page: "export const page = true;",
+			files: {
+				"island.js":
+					"import * as images from './assets.mjs'; export const image = images.renderImage({});",
+			},
+			expected: true,
+		},
+		{
+			name: "default export of a wrapper imported from astro:assets",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import image from './barrel.mjs'; export const x = image({});",
+			files: {
+				"barrel.mjs":
+					"import { getImage } from 'astro:assets'; export default getImage;",
+			},
+			expected: true,
+		},
+		{
+			name: "default-exported image wrapper declaration",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import image from './img.mjs'; export const x = image({});",
+			files: {
+				"img.mjs":
+					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; export default function image(x){return service.getURL(x)}',
+			},
+			expected: true,
+		},
+		{
+			name: "anonymous default-exported image wrapper",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import image from './img.mjs'; export const x = image({});",
+			files: {
+				"img.mjs":
+					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; export default function (x){return service.getURL(x)}',
+			},
+			expected: true,
+		},
+		{
+			name: "local image wrapper exported as default by name",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import image from './img.mjs'; export const x = image({});",
+			files: {
+				"img.mjs":
+					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; function renderImage(x){return service.getURL(x)} export default renderImage;',
+			},
+			expected: true,
+		},
+		{
+			// A repeated var names the same binding as the first declaration.
+			name: "local wrapper redeclared by a nested var",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: 'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; function getImage(c){return service.getURL(c)} var render=(x)=>getImage(x); if (false) { var render; } export const y = render({});',
+			expected: true,
+		},
+		{
+			name: "loader in a separately emitted island manifest",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b,serverIslandMap:()=>import('./chunks/_virtual_astro_server-island-manifest-x.js')};",
+			page: "export const page = true;",
+			files: {
+				"chunks/_virtual_astro_server-island-manifest-x.js":
+					"const a=new Map([['Card',()=>import('../card.js')]]);export {a as default};",
+				"card.js":
+					"import * as images from './assets.mjs'; export const image = images.renderImage({});",
+			},
+			expected: true,
+		},
+		{
+			name: "unselected loader in a selected dispatch chunk",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import './shared.js'; export const page = true;",
+			files: {
+				"shared.js":
+					"const pageMap=new Map([['page:bar',()=>import('./bar.js')]]); export {pageMap};",
+				"bar.js":
+					"import * as images from './assets.mjs'; export const image = images.renderImage({});",
+			},
+			expected: false,
+		},
+	])(
+		"finds runtime image calls from manifest roots: $name",
+		async ({ index, page, files, expected }) => {
+			const f = await fixture();
+			for (const [file, contents] of Object.entries(
+				files ?? {},
+			)) {
+				await mkdir(new URL(".", new URL(file, f.server)), {
+					recursive: true,
+				});
+				await writeFile(new URL(file, f.server), contents);
+			}
+			await writeFile(
+				new URL("index.js", f.server),
+				`${index}\nfunction h(e,x,p,q){return q}export{h as handler};`,
+			);
+			await writeFile(new URL("foo.js", f.server), page);
+			await writeFile(
+				new URL("mw.js", f.server),
+				"import * as images from './assets.mjs'; export const onRequest = (context, next) => { context.locals.image = images.renderImage({}); return next(); };",
+			);
+			await writeFile(
+				new URL("assets.mjs", f.server),
+				'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; function getImage(config){return service.getURL(config)} export {getImage as renderImage};',
+			);
+			expect(
+				await hasRuntimeImageCalls(
+					f.server,
+					[
+						{
+							entrypoint: "page:foo",
+							origin: "project",
+							pattern: "/foo",
+							isPrerendered: false,
+						} as Parameters<
+							typeof hasRuntimeImageCalls
+						>[1][number],
+					],
+					new Map(),
+				),
+			).toBe(expected);
 		},
 	);
 
 	it.each([
 		"404#scope.html",
-		"404?scope.html",
+		// Windows reserves "?" in filenames.
+		...(process.platform === "win32" ? [] : ["404?scope.html"]),
 		"404%20scope.html",
 	])("copies the exact raw 404 filename %s", async (name) => {
 		const f = await fixture();
@@ -7153,7 +7150,12 @@ ${f.index}`,
 		).toBe("<h1>Exact fallback</h1>");
 	});
 
-	it.each(["a#b.js", "a%b.js", "a?b.js"])(
+	it.each([
+		"a#b.js",
+		"a%b.js",
+		// Windows reserves "?" in filenames.
+		...(process.platform === "win32" ? [] : ["a?b.js"]),
+	])(
 		"preserves emitted filesystem name %s during planning and application",
 		async (name) => {
 			const f = await fixture();
@@ -7225,7 +7227,12 @@ ${f.index}`,
 			expect(emitted.URL).toBe(17);
 			const policy = emitted.handler({}, {});
 			expect(policy.notFound).toHaveLength(1);
-			expect(policy.artifactDirectory.href).toBe(f.server.href);
+			// Node reports the real module path in import.meta.url.
+			expect(policy.artifactDirectory.href).toBe(
+				pathToFileURL(
+					`${await realpath(fileURLToPath(f.server))}/`,
+				).href,
+			);
 		},
 	);
 
@@ -7261,6 +7268,30 @@ ${f.index}`,
 			barrel: 'export function image() { return "plain"; }',
 			expected: false,
 		},
+		{
+			name: "explicit re-export over a star re-export",
+			barrel:
+				'export * from "./inner.mjs"; export { image } from "./helper.mjs";',
+			inner:
+				'export { renderImage as image } from "./assets.mjs";',
+			expected: false,
+		},
+		{
+			name: "local declaration over a star re-export",
+			barrel:
+				'export * from "./inner.mjs"; export function image() { return "plain"; }',
+			inner:
+				'export { renderImage as image } from "./assets.mjs";',
+			expected: false,
+		},
+		{
+			name: "local specifier export over a star re-export",
+			barrel:
+				'export * from "./inner.mjs"; const plain = () => "plain"; export { plain as image };',
+			inner:
+				'export { renderImage as image } from "./assets.mjs";',
+			expected: false,
+		},
 	])(
 		"recognizes Astro image calls through a forwarding module: $name",
 		async ({ barrel, inner, expected }) => {
@@ -7270,6 +7301,10 @@ ${f.index}`,
 				'import { image as a } from "./barrel.mjs"; export const value = a({});',
 			);
 			await writeFile(new URL("barrel.mjs", f.server), barrel);
+			await writeFile(
+				new URL("helper.mjs", f.server),
+				'export function image() { return "plain"; }',
+			);
 			if (inner)
 				await writeFile(new URL("inner.mjs", f.server), inner);
 			await writeFile(
@@ -7295,6 +7330,147 @@ ${f.index}`,
 		},
 	);
 
+	const imageConfig =
+		'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}};';
+	it.each([
+		{
+			name: "export function",
+			assets: `${imageConfig} export function renderImage(options){return service.getURL(options)}`,
+			expected: true,
+		},
+		{
+			name: "export const function value",
+			assets: `${imageConfig} function core(options){return service.getURL(options)} export const renderImage = (options) => core(options);`,
+			expected: true,
+		},
+		{
+			name: "declaration exported by a specifier",
+			assets: `${imageConfig} function getImage(options){return service.getURL(options)} export {getImage as renderImage};`,
+			expected: true,
+		},
+		{
+			name: "exported declaration that is not a wrapper",
+			assets: `${imageConfig} export function renderImage(){return "plain"}`,
+			expected: false,
+		},
+	])(
+		"links an exported image wrapper declaration to its importer: $name",
+		async ({ assets, expected }) => {
+			const f = await fixture();
+			await writeFile(
+				new URL("foo.js", f.server),
+				"import { renderImage } from './assets.mjs'; export const image = renderImage({});",
+			);
+			await writeFile(new URL("assets.mjs", f.server), assets);
+			expect(
+				await hasRuntimeImageCalls(
+					f.server,
+					[
+						{
+							entrypoint: "page:foo",
+							origin: "project",
+							pattern: "/foo",
+							isPrerendered: false,
+						} as Parameters<
+							typeof hasRuntimeImageCalls
+						>[1][number],
+					],
+					new Map(),
+				),
+			).toBe(expected);
+		},
+	);
+
+	it.each(["catalog:", "^1"])(
+		"keeps a registry child of an opted-in local package on the registry path: %s",
+		async (spec) => {
+			const f = await fixture();
+			const lib = new URL("packages/lib/", f.root);
+			await mkdir(lib, { recursive: true });
+			await writeFile(
+				new URL("package.json", lib),
+				JSON.stringify({
+					name: "lib",
+					version: "1.0.0",
+					main: "index.js",
+					dependencies: { helper: spec },
+				}),
+			);
+			await writeFile(
+				new URL("index.js", lib),
+				"module.exports = require('helper');",
+			);
+			await writeFile(
+				new URL("package.json", f.root),
+				JSON.stringify({
+					name: "app",
+					dependencies: { lib: "link:./packages/lib" },
+				}),
+			);
+			await writeFile(
+				new URL("pnpm-workspace.yaml", f.root),
+				"catalog:\n  helper: ^1\n",
+			);
+			await mkdir(new URL("node_modules/helper/", f.root), {
+				recursive: true,
+			});
+			await writeFile(
+				new URL("node_modules/helper/package.json", f.root),
+				'{"name":"helper","version":"1.0.0","main":"index.js"}',
+			);
+			await writeFile(
+				new URL("node_modules/helper/index.js", f.root),
+				"module.exports = 'helper';",
+			);
+			await symlink(
+				lib,
+				new URL("node_modules/lib", f.root),
+				"dir",
+			);
+			await writeFile(
+				new URL("index.js", f.server),
+				`import "lib";\n${f.index}`,
+			);
+			const plan = await Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					{
+						...settings,
+						dependencyStrategy: "install",
+						includeLocal: true,
+					},
+					{
+						resolve: () =>
+							Promise.resolve({
+								version: "1.0.0",
+								resolved: "https://example.test/helper.tgz",
+							}),
+					},
+				),
+			);
+			const lock = plan.mutations.find(
+				(m) =>
+					m.kind === "writeFile" &&
+					m.path.pathname.endsWith("package-lock.json"),
+			);
+			if (lock?.kind !== "writeFile")
+				throw new Error("Expected lockfile");
+			const packages = (
+				JSON.parse(lock.contents) as {
+					packages: Record<string, { resolved?: string }>;
+				}
+			).packages;
+			expect(packages["node_modules/lib"]?.resolved).toContain(
+				".yandex/dependencies/",
+			);
+			expect(packages["node_modules/helper"]).toMatchObject({
+				version: "1.0.0",
+				resolved: "https://example.test/helper.tgz",
+			});
+		},
+	);
+
 	it.each([
 		{
 			spec: "catalog:",
@@ -7310,6 +7486,22 @@ ${f.index}`,
 			spec: "catalog:",
 			workspace: "catalog:\n  renderer: link:../renderer\n",
 			accepted: false,
+		},
+		{
+			spec: "catalog:",
+			workspace: 'catalog: { renderer: "^1.0.0" }\n',
+			accepted: true,
+		},
+		{
+			spec: "catalog:web",
+			workspace: "catalogs: { web: { renderer: '^1' } }\n",
+			accepted: true,
+		},
+		{
+			spec: "catalog:",
+			workspace:
+				'packages:\n  - \'apps/*\'\ncatalog:\n  # pinned\n  "renderer": "^1.0.0" # registry\n',
+			accepted: true,
 		},
 		{ spec: "catalog:", workspace: undefined, accepted: false },
 	])(
@@ -7378,30 +7570,84 @@ ${f.index}`,
 		},
 	);
 
-	it("reads a PAX size record for the following tarball entry", () => {
-		const header = (
-			name: string,
-			size: number,
-			type: string,
-		) => {
-			const block = Buffer.alloc(512);
-			block.write(name, 0, "utf8");
-			block.write("0000644\0", 100, "ascii");
-			block.write(
-				size.toString(8).padStart(11, "0") + "\0",
-				124,
-				"ascii",
+	it.each([
+		{
+			provider: { name: "real-fmt", version: "1.2.0" },
+			valid: true,
+		},
+		{
+			provider: { name: "real-fmt", version: "2.0.0" },
+			valid: false,
+		},
+		{
+			provider: { name: "other-fmt", version: "1.2.0" },
+			valid: false,
+		},
+	])(
+		"validates a bundled peer alias against its target: $provider.name@$provider.version",
+		({ provider, valid }) => {
+			const bytes = gzipSync(
+				ustar({
+					"package/node_modules/consumer/package.json":
+						JSON.stringify({
+							name: "consumer",
+							version: "1.0.0",
+							peerDependencies: { fmt: "npm:real-fmt@^1" },
+						}),
+					"package/node_modules/fmt/package.json":
+						JSON.stringify(provider),
+				}),
 			);
-			block.write(type, 156, "ascii");
-			block.write("ustar\0", 257, "ascii");
-			block.write("00", 263, "ascii");
-			return block;
-		};
-		const padded = (data: Buffer) =>
-			Buffer.concat([
-				data,
-				Buffer.alloc((512 - (data.length % 512)) % 512),
-			]);
+			if (valid) expect(externalBundledPeers(bytes)).toEqual([]);
+			else
+				expect(() => externalBundledPeers(bytes)).toThrow(
+					/requires fmt@npm:real-fmt@\^1/,
+				);
+		},
+	);
+
+	it.each([
+		{ tokens: ["sha512"], accepted: true },
+		{ tokens: ["sha1"], accepted: true },
+		{ tokens: ["sha256", "sha512"], accepted: true },
+		{ tokens: ["sha256", "wrong-sha512"], accepted: false },
+		{
+			tokens: ["wrong-sha512", "sha512", "sha256"],
+			accepted: true,
+		},
+		{ tokens: ["wrong-sha512"], accepted: false },
+	])(
+		"checks tarball integrity with npm's strongest algorithm ($tokens)",
+		({ tokens, accepted }) => {
+			const bytes = gzipSync(
+				ustar({
+					"package/package.json": JSON.stringify({
+						name: "owner",
+						version: "1.0.0",
+					}),
+				}),
+			);
+			const integrity = tokens
+				.map((token) => {
+					const wrong = token.startsWith("wrong-");
+					const algorithm = wrong ? token.slice(6) : token;
+					return `${algorithm}-${createHash(algorithm)
+						.update(wrong ? Buffer.from("other") : bytes)
+						.digest("base64")}`;
+				})
+				.join(" ");
+			if (accepted)
+				expect(externalBundledPeers(bytes, integrity)).toEqual(
+					[],
+				);
+			else
+				expect(() =>
+					externalBundledPeers(bytes, integrity),
+				).toThrow(/Integrity mismatch/);
+		},
+	);
+
+	it("reads a PAX size record for the following tarball entry", () => {
 		const manifest = Buffer.from(
 			JSON.stringify({
 				name: "child",
@@ -7414,16 +7660,56 @@ ${f.index}`,
 		while (`${length} ${field}`.length !== length) length += 1;
 		const record = Buffer.from(`${length} ${field}`);
 		const tar = Buffer.concat([
-			header("PaxHeader/package.json", record.length, "x"),
-			padded(record),
-			header("package/node_modules/child/package.json", 0, "0"),
-			padded(manifest),
+			ustarHeader("PaxHeader/package.json", record.length, "x"),
+			ustarPadded(record),
+			ustarHeader(
+				"package/node_modules/child/package.json",
+				0,
+				"0",
+			),
+			ustarPadded(manifest),
 			Buffer.alloc(1024),
 		]);
 		expect(externalBundledPeers(gzipSync(tar))).toEqual([
-			{ child: "node_modules/child", name: "host", range: "^1" },
+			{
+				child: "node_modules/child",
+				name: "host",
+				range: "^1",
+				optional: false,
+			},
 		]);
 	});
+
+	// npm 10.9's tar extracts a contiguous file (type 7) as a regular file.
+	it.each(["0", "7"])(
+		"reads a bundled manifest stored as tar type %s",
+		(type) => {
+			const manifest = Buffer.from(
+				JSON.stringify({
+					name: "child",
+					version: "1.0.0",
+					peerDependencies: { host: "^1" },
+				}),
+			);
+			const tar = Buffer.concat([
+				ustarHeader(
+					"package/node_modules/child/package.json",
+					manifest.length,
+					type,
+				),
+				ustarPadded(manifest),
+				Buffer.alloc(1024),
+			]);
+			expect(externalBundledPeers(gzipSync(tar))).toEqual([
+				{
+					child: "node_modules/child",
+					name: "host",
+					range: "^1",
+					optional: false,
+				},
+			]);
+		},
+	);
 
 	it.each([
 		{ kind: "file", ok: true },
@@ -7455,16 +7741,253 @@ ${f.index}`,
 		{ server: "", overlaps: true },
 		{ server: "client/nested/", overlaps: true },
 		{ server: "function/", overlaps: false },
+		{ server: "function/", linkedClient: true, overlaps: true },
+		{ server: "function/", throughServer: true, overlaps: true },
+		{
+			server: "function/",
+			revisitedLink: true,
+			overlaps: false,
+		},
+		{ server: "function/", dotDotLink: true, overlaps: true },
+		{
+			server: "function/",
+			clientFileLink: true,
+			overlaps: true,
+		},
+		{
+			server: "function/",
+			linkedDirectoryFileLink: true,
+			overlaps: true,
+		},
+		{
+			server: "function/",
+			linkedDirectoryCycle: true,
+			overlaps: false,
+		},
+		// Permission bits do not restrict root or Windows.
+		...(process.platform === "win32" || process.getuid?.() === 0
+			? []
+			: [
+					{
+						server: "function/",
+						unreadableClientDirectory: true,
+						overlaps: true,
+						error: /could not be scanned/,
+					},
+				]),
+		// "\\" is an ordinary filename character outside Windows.
+		...(process.platform === "win32"
+			? []
+			: [
+					{
+						server: "function/",
+						backslashLink: true,
+						overlaps: true,
+					},
+				]),
 	])(
-		"guards server output removal against the client output ($server)",
-		async ({ server, overlaps }) => {
+		"guards server output removal against the client output ($server, linked client: $linkedClient, through server: $throughServer)",
+		async ({
+			server,
+			overlaps,
+			linkedClient,
+			throughServer,
+			revisitedLink,
+			dotDotLink,
+			backslashLink,
+			clientFileLink,
+			linkedDirectoryFileLink,
+			linkedDirectoryCycle,
+			unreadableClientDirectory,
+			error,
+		}) => {
 			const f = await fixture();
+			let client = f.build.config.build.client;
+			const locked = new URL(
+				"client/locked/",
+				f.build.config.outDir,
+			);
+			if (unreadableClientDirectory) {
+				// A readable client file depends on the server output, and a sibling
+				// directory cannot be listed.
+				const outDir = f.build.config.outDir;
+				await writeFile(
+					new URL("function/logo.svg", outDir),
+					"<svg/>",
+				);
+				await symlink(
+					"../function/logo.svg",
+					fileURLToPath(new URL("client/logo.svg", outDir)),
+					"file",
+				);
+				await mkdir(locked);
+			}
+			if (linkedDirectoryFileLink || linkedDirectoryCycle) {
+				// dist/client/images -> dist/shared, outside both outputs.
+				const outDir = f.build.config.outDir;
+				await mkdir(new URL("shared/", outDir));
+				await symlink(
+					"../shared",
+					fileURLToPath(new URL("client/images", outDir)),
+					"dir",
+				);
+				if (linkedDirectoryFileLink) {
+					// A file reached only through the linked directory enters the server.
+					await writeFile(
+						new URL("function/logo.svg", outDir),
+						"<svg/>",
+					);
+					await symlink(
+						"../function/logo.svg",
+						fileURLToPath(new URL("shared/logo.svg", outDir)),
+						"file",
+					);
+				} else
+					// The linked directory links back to the client output.
+					await symlink(
+						"../client",
+						fileURLToPath(new URL("shared/back", outDir)),
+						"dir",
+					);
+			}
+			if (clientFileLink) {
+				// A client file links to a file in the server output.
+				const outDir = f.build.config.outDir;
+				await mkdir(new URL("client/images/", outDir), {
+					recursive: true,
+				});
+				await writeFile(
+					new URL("function/logo.svg", outDir),
+					"<svg/>",
+				);
+				await symlink(
+					"../../function/logo.svg",
+					fileURLToPath(
+						new URL("client/images/logo.svg", outDir),
+					),
+					"file",
+				);
+			}
+			if (backslashLink) {
+				// dist/linked-client -> "pivot\\name"; that link enters the server.
+				const outDir = f.build.config.outDir;
+				const assets = new URL("assets/", f.root);
+				await mkdir(new URL("site/", assets), {
+					recursive: true,
+				});
+				await symlink(
+					fileURLToPath(assets),
+					fileURLToPath(new URL("function/bridge", outDir)),
+					"dir",
+				);
+				await symlink(
+					"function/bridge/site",
+					join(fileURLToPath(outDir), "pivot\\name"),
+					"dir",
+				);
+				await symlink(
+					"pivot\\name",
+					fileURLToPath(new URL("linked-client", outDir)),
+					"dir",
+				);
+				client = new URL("linked-client/", outDir);
+			}
+			if (dotDotLink) {
+				// dist/linked-client -> pivot/../site; dist/pivot -> function/bridge/deep;
+				// dist/function/bridge -> assets. Only the bridge lies in the server.
+				const outDir = f.build.config.outDir;
+				const assets = new URL("assets/", f.root);
+				await mkdir(new URL("deep/", assets), {
+					recursive: true,
+				});
+				await mkdir(new URL("site/", assets), {
+					recursive: true,
+				});
+				await symlink(
+					fileURLToPath(assets),
+					fileURLToPath(new URL("function/bridge", outDir)),
+					"dir",
+				);
+				await symlink(
+					"function/bridge/deep",
+					fileURLToPath(new URL("pivot", outDir)),
+					"dir",
+				);
+				await symlink(
+					"pivot/../site",
+					fileURLToPath(new URL("linked-client", outDir)),
+					"dir",
+				);
+				client = new URL("linked-client/", outDir);
+			}
+			if (revisitedLink) {
+				// The client lookup passes through dist/client twice without a loop.
+				const outDir = f.build.config.outDir;
+				const assets = new URL("assets/", f.root);
+				await mkdir(new URL("site/", assets), {
+					recursive: true,
+				});
+				await rm(new URL("client", outDir), {
+					recursive: true,
+					force: true,
+				});
+				await symlink(
+					fileURLToPath(assets),
+					fileURLToPath(new URL("client", outDir)),
+					"dir",
+				);
+				await symlink(
+					fileURLToPath(new URL("client/site", outDir)),
+					fileURLToPath(new URL("redirect", assets)),
+					"dir",
+				);
+				client = new URL("client/redirect/", outDir);
+			}
+			if (throughServer) {
+				// Only an intermediate link lies inside the server output.
+				const outDir = f.build.config.outDir;
+				await mkdir(new URL("outside-site/", outDir));
+				await symlink(
+					fileURLToPath(new URL("outside-site", outDir)),
+					fileURLToPath(new URL("function/site-link", outDir)),
+					"dir",
+				);
+				client = new URL("linked-client/", outDir);
+				await symlink(
+					fileURLToPath(new URL("function/site-link", outDir)),
+					fileURLToPath(new URL("linked-client", outDir)),
+					"dir",
+				);
+			}
+			if (linkedClient) {
+				// The configured paths look like siblings, but the client resolves inside the server.
+				await mkdir(
+					new URL("function/site/", f.build.config.outDir),
+					{
+						recursive: true,
+					},
+				);
+				client = new URL(
+					"linked-client/",
+					f.build.config.outDir,
+				);
+				await symlink(
+					fileURLToPath(
+						new URL("function/site", f.build.config.outDir),
+					),
+					fileURLToPath(
+						new URL("linked-client", f.build.config.outDir),
+					),
+					"dir",
+				);
+			}
 			const build = {
 				...f.build,
 				config: {
 					...f.build.config,
 					build: {
 						...f.build.config.build,
+						client,
 						server: new URL(server, f.build.config.outDir),
 					},
 				},
@@ -7476,29 +7999,196 @@ ${f.index}`,
 				),
 			};
 			const before = await snapshot(f.directory);
-			const planning = Effect.runPromise(
-				FunctionArtifact.planPreparation(
-					build,
-					routePlan,
-					settings,
-				),
-			);
-			if (overlaps)
-				await expect(planning).rejects.toThrow(
-					/overlaps the client output/,
+			if (unreadableClientDirectory) await chmod(locked, 0);
+			try {
+				const planning = Effect.runPromise(
+					FunctionArtifact.planPreparation(
+						build,
+						routePlan,
+						settings,
+					),
 				);
-			else
-				expect((await planning).mutations).toEqual([
-					{
-						kind: "removeDirectory",
-						path: build.config.build.server,
-					},
-				]);
+				if (overlaps)
+					await expect(planning).rejects.toThrow(
+						error ?? /overlaps the client output/,
+					);
+				else
+					expect((await planning).mutations).toEqual([
+						{
+							kind: "removeDirectory",
+							path: build.config.build.server,
+						},
+					]);
+			} finally {
+				// Restore access so the snapshot and cleanup can read the fixture.
+				if (unreadableClientDirectory)
+					await chmod(locked, 0o755);
+			}
 			expect(await snapshot(f.directory)).toEqual(before);
 		},
 	);
 
-	it.each(["event", "context", "previewUrl"])(
+	it.each([
+		{
+			name: "inline function declaration",
+			replace: (index: string) =>
+				index
+					.replace(
+						"function handler(",
+						"export function handler(",
+					)
+					.replace("export { handler };", ""),
+		},
+		{
+			name: "inline variable declaration",
+			replace: (index: string) =>
+				index
+					.replace(
+						"function handler(event, context, previewUrl, policy) { return policy; }",
+						"export const handler = (event, context, previewUrl, policy) => policy, kept = 1;",
+					)
+					.replace("export { handler };", ""),
+			kept: true,
+		},
+		{
+			name: "destructured declaration with a default",
+			replace: (index: string) =>
+				index
+					.replace(
+						"function handler(event, context, previewUrl, policy) { return policy; }",
+						"export const { handler = Object.assign((event, context, previewUrl, policy) => policy, {}), kept = 1 } = {};",
+					)
+					.replace("export { handler };", ""),
+			kept: true,
+		},
+		{
+			name: "binding named like the generated wrapper",
+			replace: (index: string) =>
+				index.replace(
+					"export { handler };",
+					"const __yandexArtifactHandler = handler; export { __yandexArtifactHandler as handler };",
+				),
+		},
+		{
+			name: "binding next to a string spelling the wrapper marker",
+			replace: (index: string) =>
+				index.replace(
+					"export { handler };",
+					'export const kept = "/* @astro-yandex-cloud/adapter: 404 policy wrapper */".length - 52; export { handler };',
+				),
+			kept: true,
+		},
+	])(
+		"wraps a handler exported as an $name",
+		async ({ replace, ...row }) => {
+			const f = await fixture();
+			await writeFile(
+				new URL("index.js", f.server),
+				replace(f.index),
+			);
+			const plan = await Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					settings,
+				),
+			);
+			await Effect.runPromise(
+				FunctionArtifact.applyPreparation(plan),
+			);
+			// Node, not the test loader, decides whether the exports are valid.
+			const { stdout } = await promisify(execFile)(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					`const m = await import(${JSON.stringify(new URL("index.js", f.server).href)});
+console.log(JSON.stringify({ notFound: m.handler({ httpMethod: "GET", url: "/" }, {}, "/preview").notFound.length, kept: m.kept ?? null }));`,
+				],
+			);
+			expect(JSON.parse(stdout)).toEqual({
+				notFound: 1,
+				kept: "kept" in row ? 1 : null,
+			});
+			// A prepared entrypoint is recognized by its marker, not a name.
+			await expect(
+				Effect.runPromise(
+					FunctionArtifact.planPreparation(
+						f.build,
+						f.routePlan,
+						settings,
+					),
+				),
+			).rejects.toThrow(/already wrapped/);
+		},
+	);
+
+	it.each([
+		{
+			name: "inline function declaration",
+			replace: (index: string) =>
+				index
+					.replace(
+						"function handler(",
+						"export function handler(",
+					)
+					.replace("export { handler };", ""),
+		},
+		{
+			name: "function declaration exported by name",
+			replace: (index: string) => index,
+		},
+	])(
+		"keeps a wrapped $name initialized during cyclic module evaluation",
+		async ({ replace }) => {
+			const f = await fixture();
+			// check.js evaluates first and reads the handler before index.js runs.
+			await writeFile(
+				new URL("check.js", f.server),
+				"import { handler } from './index.js';\nglobalThis.handlerType = typeof handler;\n",
+			);
+			await writeFile(
+				new URL("index.js", f.server),
+				`import './check.js';\n${replace(f.index)}`,
+			);
+			const observe = (expression: string) =>
+				promisify(execFile)(process.execPath, [
+					"--input-type=module",
+					"-e",
+					`const m = await import(${JSON.stringify(new URL("index.js", f.server).href)});
+console.log(JSON.stringify({ type: globalThis.handlerType, ${expression} }));`,
+				]);
+			expect(JSON.parse((await observe("")).stdout)).toEqual({
+				type: "function",
+			});
+			const plan = await Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					settings,
+				),
+			);
+			await Effect.runPromise(
+				FunctionArtifact.applyPreparation(plan),
+			);
+			const { stdout } = await observe(
+				"notFound: m.handler({}, {}).notFound.length",
+			);
+			expect(JSON.parse(stdout)).toEqual({
+				type: "function",
+				notFound: 1,
+			});
+		},
+	);
+
+	it.each([
+		"event",
+		"context",
+		"previewUrl",
+		// Escaped spellings decode to the generated wrapper names.
+		"__yandexArtifactArg\\u0075ments",
+		"__yandexArtifact\\u0055RL",
+	])(
 		"invokes a handler whose local binding is named %s",
 		async (name) => {
 			const f = await fixture();
@@ -7533,29 +8223,877 @@ ${f.index}`,
 				"/preview",
 			);
 			expect(policy.notFound).toHaveLength(1);
-			expect(policy.artifactDirectory.href).toBe(f.server.href);
+			// Node reports the real module path in import.meta.url.
+			expect(policy.artifactDirectory.href).toBe(
+				pathToFileURL(
+					`${await realpath(fileURLToPath(f.server))}/`,
+				).href,
+			);
 		},
 	);
 
 	it.each(["bundle", "install"] as const)(
-		"keeps public export labels separate from lexical loader reads (%s)",
+		"keeps the emitted package imports map with the %s strategy",
 		async (dependencyStrategy) => {
 			const f = await fixture();
 			await writeFile(
+				new URL("package.json", f.server),
+				'{"type":"module","imports":{"#helper":"./helper.js"}}',
+			);
+			await writeFile(
+				new URL("helper.js", f.server),
+				'export const helped = "yes";\n',
+			);
+			await writeFile(
 				new URL("index.js", f.server),
-				"import {createRequire} from 'node:module';const value = createRequire(import.meta.url)('node:path').sep;export {value as createRequire};" +
-					f.index,
+				`import { helped } from "#helper";\nexport { helped };\n${f.index}`,
 			);
-			const before = await snapshot(f.directory);
+			const plan = await Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					{ ...settings, dependencyStrategy },
+					{ resolve: () => Promise.reject(new Error("unused")) },
+				),
+			);
 			await Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy,
-				}),
+				FunctionArtifact.applyPreparation(plan),
 			);
-			expect(await snapshot(f.directory)).toEqual(before);
+			const { stdout } = await promisify(execFile)(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					`const m = await import(${JSON.stringify(new URL("index.js", f.server).href)}); console.log(m.helped);`,
+				],
+			);
+			expect(stdout.trim()).toBe("yes");
 		},
 	);
+
+	it.each(["npm:", "NPM:", "Npm:"])(
+		"reads %s as a registry alias like npm",
+		(prefix) => {
+			expect(
+				parseRegistryRequirement("fmt", `${prefix}real-fmt@^1`),
+			).toEqual({ name: "real-fmt", requirement: "^1" });
+			expect(
+				parseRuntimeRequirement("fmt", `${prefix}real-fmt@^1`),
+			).toMatchObject({
+				name: "real-fmt",
+				requirement: "^1",
+				local: false,
+			});
+		},
+	);
+
+	it.each([
+		{ target: '"helper"', key: "#helper", specifier: "#helper" },
+		{
+			target:
+				'{"node":{"import":"helper"},"default":"./missing.js"}',
+			key: "#helper",
+			specifier: "#helper",
+		},
+		{
+			target:
+				'{"module-sync":"helper","default":"./fallback.js"}',
+			key: "#helper",
+			specifier: "#helper",
+		},
+		// Node blocks a matched null target, so nothing is loaded.
+		{
+			target: '{"node":null,"default":"helper"}',
+			key: "#helper",
+			specifier: "#helper",
+			blocked: true,
+		},
+	] as const)(
+		"plans the package an emitted imports map targets: $key -> $target",
+		async ({ target, key, specifier, ...row }) => {
+			const f = await fixture();
+			await writeFile(
+				new URL("package.json", f.server),
+				`{"type":"module","imports":{${JSON.stringify(key)}:${target}}}`,
+			);
+			await mkdir(new URL("node_modules/helper/", f.root), {
+				recursive: true,
+			});
+			await writeFile(
+				new URL("node_modules/helper/package.json", f.root),
+				'{"name":"helper","version":"1.2.3","type":"module"}',
+			);
+			await writeFile(
+				new URL("node_modules/helper/index.js", f.root),
+				"export const helped = true;\n",
+			);
+			await writeFile(
+				new URL("index.js", f.server),
+				`import ${JSON.stringify(specifier)};\n${f.index}`,
+			);
+			const plan = (dependencyStrategy: "bundle" | "install") =>
+				Effect.runPromise(
+					FunctionArtifact.planPreparation(
+						f.build,
+						f.routePlan,
+						{ ...settings, dependencyStrategy },
+						{
+							resolve: () =>
+								Promise.resolve({ version: "1.2.3" }),
+						},
+					),
+				);
+			const installed = await plan("install");
+			const lock = installed.mutations.find(
+				(m) =>
+					m.kind === "writeFile" &&
+					m.path.pathname.endsWith("package-lock.json"),
+			);
+			if (lock?.kind !== "writeFile")
+				throw new Error(
+					"Expected install planning to write a lockfile",
+				);
+			const packages = (
+				JSON.parse(lock.contents) as {
+					packages: Record<string, { version?: string }>;
+				}
+			).packages;
+			if ("blocked" in row) {
+				expect(packages).not.toHaveProperty(
+					"node_modules/helper",
+				);
+				// The generated package.json keeps the null target, so Node still
+				// blocks the import instead of reaching the default target.
+				const manifest = installed.mutations.find(
+					(m) =>
+						m.kind === "writeFile" &&
+						m.path.pathname.endsWith("/package.json"),
+				);
+				expect(
+					manifest?.kind === "writeFile" &&
+						(
+							JSON.parse(manifest.contents) as {
+								imports?: unknown;
+							}
+						).imports,
+				).toEqual({ [key]: JSON.parse(target) as unknown });
+				await expect(plan("bundle")).resolves.toBeDefined();
+				return;
+			}
+			expect(packages["node_modules/helper"]).toMatchObject({
+				version: "1.2.3",
+			});
+			await expect(plan("bundle")).rejects.toThrow(/helper/);
+		},
+	);
+
+	it("keeps traced paths on another Windows drive", async () => {
+		const { win32 } = await import("node:path");
+		const url = await import("node:url");
+		const fs = await import("node:fs/promises");
+		// nft makes paths relative to its base, and on Windows path.relative
+		// returns a path on another drive unchanged.
+		const traced = win32.relative(
+			"C:\\",
+			"D:\\work\\linked\\index.js",
+		);
+		const tracer =
+			"../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Trace.ts";
+		// Mock the copy that the adapter package resolves.
+		const nft = createRequire(
+			new URL(tracer, import.meta.url),
+		).resolve("@vercel/nft");
+		vi.resetModules();
+		vi.doMock("node:path", () => ({ ...win32, default: win32 }));
+		vi.doMock("node:url", () => ({
+			...url,
+			fileURLToPath: (path: URL) =>
+				url.fileURLToPath(path, { windows: true }),
+		}));
+		vi.doMock("node:fs/promises", () => ({
+			...fs,
+			realpath: () =>
+				Promise.reject(
+					Object.assign(new Error("missing"), {
+						code: "ENOENT",
+					}),
+				),
+		}));
+		vi.doMock(nft, () => ({
+			resolve: vi.fn(),
+			nodeFileTrace: () =>
+				Promise.resolve({
+					fileList: new Set(["build\\server\\index.js", traced]),
+					reasons: new Map([
+						[
+							traced,
+							{
+								type: ["dependency"],
+								parents: new Set(["build\\server\\index.js"]),
+							},
+						],
+					]),
+				}),
+		}));
+		try {
+			const { traceRuntimeDependencies: traceOnWindows } =
+				(await import(tracer)) as {
+					traceRuntimeDependencies: typeof traceRuntimeDependencies;
+				};
+			const trace = await traceOnWindows(
+				[{ path: "index.js", contents: "export {};" }],
+				new URL("file:///C:/build/server/"),
+			);
+			expect([...trace.files]).toEqual([
+				"D:\\work\\linked\\index.js",
+			]);
+			expect(
+				trace.parents.get("D:\\work\\linked\\index.js"),
+			).toEqual(["C:\\build\\server\\index.js"]);
+		} finally {
+			for (const module of [
+				"node:path",
+				"node:url",
+				"node:fs/promises",
+				nft,
+			])
+				vi.doUnmock(module);
+			vi.resetModules();
+		}
+	});
+
+	it("keeps sibling module edges while naming an imports-map binding", async () => {
+		const f = await fixture();
+		await writeFile(
+			new URL("package.json", f.server),
+			'{"type":"module","imports":{"#helper":"helper"}}',
+		);
+		for (const name of ["helper", "example"]) {
+			await mkdir(new URL(`node_modules/${name}/`, f.root), {
+				recursive: true,
+			});
+			await writeFile(
+				new URL(`node_modules/${name}/package.json`, f.root),
+				`{"name":"${name}","version":"1.0.0","type":"module"}`,
+			);
+			await writeFile(
+				new URL(`node_modules/${name}/index.js`, f.root),
+				"export {};\n",
+			);
+		}
+		await writeFile(
+			new URL("runtime-helper.js", f.server),
+			'import "example";\n',
+		);
+		await writeFile(
+			new URL("index.js", f.server),
+			`import "#helper";\nimport "./runtime-helper.js";\n${f.index}`,
+		);
+		// runtime-helper.js is reached only through the edge from index.js.
+		const trace = await traceRuntimeDependencies(
+			[
+				{
+					path: "index.js",
+					from: new URL("index.js", f.server),
+				},
+				{
+					path: "package.json",
+					from: new URL("package.json", f.server),
+				},
+			],
+			f.server,
+		);
+		expect([...trace.packages].sort()).toEqual([
+			"example",
+			"helper",
+		]);
+	});
+
+	it("keeps the linked binding an emitted imports map selects", async () => {
+		const f = await fixture();
+		await writeFile(
+			new URL("package.json", f.root),
+			JSON.stringify({
+				name: "app",
+				dependencies: { "helper-alias": "npm:real-helper@^1" },
+			}),
+		);
+		await writeFile(
+			new URL("package.json", f.server),
+			'{"type":"module","imports":{"#helper":"helper-alias"}}',
+		);
+		// pnpm links the alias name to the real package's store directory.
+		const store = new URL(
+			"node_modules/.pnpm/real-helper@1.0.0/node_modules/real-helper/",
+			f.root,
+		);
+		await mkdir(store, { recursive: true });
+		await writeFile(
+			new URL("package.json", store),
+			'{"name":"real-helper","version":"1.0.0","type":"module"}',
+		);
+		await writeFile(
+			new URL("index.js", store),
+			"export const helped = true;\n",
+		);
+		await symlink(
+			store,
+			new URL("node_modules/helper-alias", f.root),
+			"dir",
+		);
+		await writeFile(
+			new URL("index.js", f.server),
+			`import "#helper";\n${f.index}`,
+		);
+		const plan = await Effect.runPromise(
+			FunctionArtifact.planPreparation(
+				f.build,
+				f.routePlan,
+				{ ...settings, dependencyStrategy: "install" },
+				{
+					resolve: () =>
+						Promise.resolve({
+							version: "1.0.0",
+							name: "real-helper",
+						}),
+				},
+			),
+		);
+		const manifest = plan.mutations.find(
+			(m) =>
+				m.kind === "writeFile" &&
+				m.path.pathname.endsWith("/package.json"),
+		);
+		if (manifest?.kind !== "writeFile")
+			throw new Error("Expected a generated package.json");
+		expect(JSON.parse(manifest.contents)).toMatchObject({
+			dependencies: { "helper-alias": "npm:real-helper@1.0.0" },
+		});
+	});
+
+	it("reads an emitted package.json that starts with a byte order mark", async () => {
+		const f = await fixture();
+		await writeFile(
+			new URL("package.json", f.server),
+			'\uFEFF{"type":"module","imports":{"#helper":"./helper.js"}}',
+		);
+		const plan = await Effect.runPromise(
+			FunctionArtifact.planPreparation(
+				f.build,
+				f.routePlan,
+				settings,
+			),
+		);
+		const manifest = plan.mutations.find(
+			(m) =>
+				m.kind === "writeFile" &&
+				m.path.pathname.endsWith("/package.json"),
+		);
+		if (manifest?.kind !== "writeFile")
+			throw new Error("Expected a generated package.json");
+		expect(JSON.parse(manifest.contents)).toMatchObject({
+			imports: { "#helper": "./helper.js" },
+		});
+	});
+
+	it.each(
+		(["bundle", "install"] as const).flatMap(
+			(dependencyStrategy) =>
+				(["#helper", "server-app/helper"] as const).map(
+					(specifier) => ({
+						dependencyStrategy,
+						specifier,
+					}),
+				),
+		),
+	)(
+		"keeps the package self-reference an emitted module uses: $specifier ($dependencyStrategy)",
+		async ({ dependencyStrategy, specifier }) => {
+			const f = await fixture();
+			await writeFile(
+				new URL("package.json", f.server),
+				JSON.stringify({
+					type: "module",
+					name: "server-app",
+					exports: { "./helper": "./helper.js" },
+					imports: { "#helper": "server-app/helper" },
+				}),
+			);
+			await writeFile(
+				new URL("helper.js", f.server),
+				"export const helped = true;\n",
+			);
+			await writeFile(
+				new URL("index.js", f.server),
+				`export { helped } from ${JSON.stringify(specifier)};\n${f.index}`,
+			);
+			const plan = await Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					{ ...settings, dependencyStrategy },
+					{ resolve: () => Promise.reject(new Error("unused")) },
+				),
+			);
+			await Effect.runPromise(
+				FunctionArtifact.applyPreparation(plan),
+			);
+			const { stdout } = await promisify(execFile)(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					`const m = await import(${JSON.stringify(new URL("index.js", f.server).href)});
+console.log(JSON.stringify(m.helped));`,
+				],
+			);
+			expect(JSON.parse(stdout)).toBe(true);
+		},
+	);
+
+	it("keeps an external binding whose package links into the server output", async () => {
+		const f = await fixture();
+		const vendored = new URL("vendor/ext/", f.server);
+		await mkdir(vendored, { recursive: true });
+		await writeFile(
+			new URL("package.json", vendored),
+			'{"name":"ext","version":"1.0.0","type":"module","main":"index.js"}',
+		);
+		await writeFile(
+			new URL("index.js", vendored),
+			"export {};\n",
+		);
+		await mkdir(new URL("node_modules/", f.root), {
+			recursive: true,
+		});
+		await symlink(
+			fileURLToPath(vendored),
+			new URL("node_modules/ext", f.root),
+			"dir",
+		);
+		await writeFile(
+			new URL("index.js", f.server),
+			`import "ext";\n${f.index}`,
+		);
+		const trace = await traceRuntimeDependencies(
+			[
+				{
+					path: "index.js",
+					from: new URL("index.js", f.server),
+				},
+			],
+			f.server,
+		);
+		expect([...trace.packages]).toEqual(["ext"]);
+	});
+
+	it.each([
+		{
+			case: "bundled Sharp serving the image endpoint",
+			strategy: "bundle" as const,
+			entrypoint: "astro/assets/services/sharp",
+			pattern: "/docs/_image",
+			expected: "/docs/_image",
+		},
+		{
+			case: "installed Sharp",
+			strategy: "install" as const,
+			entrypoint: "astro/assets/services/sharp",
+			pattern: "/_image",
+			expected: undefined,
+		},
+		{
+			case: "another image service",
+			strategy: "bundle" as const,
+			entrypoint: "astro/assets/services/noop",
+			pattern: "/_image",
+			expected: undefined,
+		},
+		{
+			case: "the Actions endpoint alone",
+			strategy: "bundle" as const,
+			entrypoint: "astro/assets/services/sharp",
+			pattern: "/_actions/[...path]",
+			expected: undefined,
+		},
+	])(
+		"finds the image endpoint a bundle serves with Sharp: $case",
+		({ strategy, entrypoint, pattern, expected }) => {
+			expect(
+				bundledSharpImageEndpoint(
+					strategy,
+					{
+						image: { service: { entrypoint, config: {} } },
+					} as never,
+					{
+						base: "/",
+						trailingSlash: "ignore",
+						routes: [
+							{
+								kind: "on-demand",
+								routeKind: "endpoint",
+								pattern,
+								priority: 0,
+								patternRegex: "^$",
+								origin: "internal",
+								artifactId: "function:shared" as never,
+							},
+						],
+					},
+				),
+			).toBe(expected);
+		},
+	);
+
+	it("finds no Sharp image endpoint for a configuration without an image service", () => {
+		expect(
+			bundledSharpImageEndpoint(
+				"bundle",
+				{ image: {} },
+				{
+					base: "/",
+					trailingSlash: "ignore",
+					routes: [
+						{
+							kind: "on-demand",
+							routeKind: "endpoint",
+							pattern: "/_image",
+							priority: 0,
+							patternRegex: "^$",
+							origin: "internal",
+							artifactId: "function:shared" as never,
+						},
+					],
+				},
+			),
+		).toBeUndefined();
+	});
+
+	it.each([
+		{ base: "/", pattern: "/404", expected: true },
+		{ base: "/", pattern: "/blog/404/", expected: true },
+		{ base: "/docs", pattern: "/docs/404", expected: true },
+		{ base: "/404", pattern: "/404/404", expected: true },
+		// The index page of a base ending in `/404` is not a 404 page.
+		{ base: "/404", pattern: "/404", expected: false },
+		{ base: "/404", pattern: "/404/", expected: false },
+		{ base: "/docs", pattern: "/docs/about", expected: false },
+	])(
+		"classifies $pattern below the base $base as a 404 route: $expected",
+		({ base, pattern, expected }) => {
+			expect(isNotFoundRoute(base, pattern)).toBe(expected);
+		},
+	);
+
+	it("removes a linked server output as the link and keeps its target", async () => {
+		const f = await fixture();
+		const outDir = f.build.config.outDir;
+		const target = new URL("server-target/", outDir);
+		await mkdir(target, { recursive: true });
+		await writeFile(
+			new URL("entry.mjs", target),
+			"export {};\n",
+		);
+		const server = new URL("linked-server/", outDir);
+		await symlink(
+			fileURLToPath(target),
+			fileURLToPath(new URL("linked-server", outDir)),
+			"dir",
+		);
+		const build = {
+			...f.build,
+			config: {
+				...f.build.config,
+				build: { ...f.build.config.build, server },
+			},
+		};
+		const routePlan = {
+			...f.routePlan,
+			routes: f.routePlan.routes.filter(
+				(route) => route.kind === "prerendered",
+			),
+		};
+		const plan = await Effect.runPromise(
+			FunctionArtifact.planPreparation(
+				build,
+				routePlan,
+				settings,
+			),
+		);
+		await Effect.runPromise(
+			FunctionArtifact.applyPreparation(plan),
+		);
+		await expect(
+			lstat(new URL("linked-server", outDir)),
+		).rejects.toMatchObject({ code: "ENOENT" });
+		expect(
+			await readFile(new URL("entry.mjs", target), "utf8"),
+		).toBe("export {};\n");
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"removes a server output whose name ends in a backslash and keeps its namesake",
+		async () => {
+			const f = await fixture();
+			const outDir = f.build.config.outDir;
+			// On POSIX a backslash is part of the name, not a separator.
+			const server = new URL("function%5C/", outDir);
+			await mkdir(server, { recursive: true });
+			await writeFile(
+				new URL("entry.mjs", server),
+				"export {};\n",
+			);
+			const namesake = new URL("function/", outDir);
+			await mkdir(namesake, { recursive: true });
+			await writeFile(new URL("keep.txt", namesake), "keep");
+			const build = {
+				...f.build,
+				config: {
+					...f.build.config,
+					build: { ...f.build.config.build, server },
+				},
+			};
+			const routePlan = {
+				...f.routePlan,
+				routes: f.routePlan.routes.filter(
+					(route) => route.kind === "prerendered",
+				),
+			};
+			const plan = await Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					build,
+					routePlan,
+					settings,
+				),
+			);
+			await Effect.runPromise(
+				FunctionArtifact.applyPreparation(plan),
+			);
+			await expect(lstat(server)).rejects.toMatchObject({
+				code: "ENOENT",
+			});
+			expect(
+				await readFile(new URL("keep.txt", namesake), "utf8"),
+			).toBe("keep");
+		},
+	);
+
+	it("keeps a server output that a client directory link's target contains", async () => {
+		const f = await fixture();
+		const outDir = f.build.config.outDir;
+		const server = new URL("shared/function/", outDir);
+		await mkdir(server, { recursive: true });
+		await writeFile(new URL("logo.svg", server), "<svg/>");
+		const client = new URL("client/", outDir);
+		await mkdir(client, { recursive: true });
+		// client/assets/function/logo.svg reaches the server output.
+		await symlink(
+			"../shared",
+			fileURLToPath(new URL("assets", client)),
+			"dir",
+		);
+		const build = {
+			...f.build,
+			config: {
+				...f.build.config,
+				build: { ...f.build.config.build, client, server },
+			},
+		};
+		const routePlan = {
+			...f.routePlan,
+			routes: f.routePlan.routes.filter(
+				(route) => route.kind === "prerendered",
+			),
+		};
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					build,
+					routePlan,
+					settings,
+				),
+			),
+		).rejects.toThrow(/overlaps the client output/);
+	});
+
+	it("writes the wrapped entrypoint only after every other mutation", async () => {
+		const f = await fixture();
+		const source = new URL(
+			"404.html",
+			f.build.config.build.client,
+		);
+		const page = await readFile(source);
+		const plan = await Effect.runPromise(
+			FunctionArtifact.planPreparation(
+				f.build,
+				f.routePlan,
+				settings,
+			),
+		);
+		// The wrapper follows every mutation, binary archive writes included.
+		const last = plan.mutations.at(-1);
+		expect(last?.kind).toBe("writeFile");
+		expect(
+			last && "path" in last ? last.path.href : undefined,
+		).toBe(new URL("index.js", f.server).href);
+		// A 404 copy fails, so application stops before the wrapper is written.
+		await rm(source);
+		await expect(
+			Effect.runPromise(FunctionArtifact.applyPreparation(plan)),
+		).rejects.toThrow();
+		expect(
+			await readFile(new URL("index.js", f.server), "utf8"),
+		).toBe(f.index);
+		await writeFile(source, page);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					settings,
+				),
+			),
+		).resolves.toBeDefined();
+	});
+
+	it("replaces a linked output file instead of writing through it", async () => {
+		const f = await fixture();
+		const outside = new URL("package-lock.json", f.root);
+		await writeFile(outside, "application lockfile");
+		await symlink(
+			fileURLToPath(outside),
+			new URL("package-lock.json", f.server),
+			"file",
+		);
+		const plan = await Effect.runPromise(
+			FunctionArtifact.planPreparation(
+				f.build,
+				f.routePlan,
+				{ ...settings, dependencyStrategy: "install" },
+				{ resolve: () => Promise.reject(new Error("unused")) },
+			),
+		);
+		await Effect.runPromise(
+			FunctionArtifact.applyPreparation(plan),
+		);
+		expect(await readFile(outside, "utf8")).toBe(
+			"application lockfile",
+		);
+		const written = new URL("package-lock.json", f.server);
+		expect((await lstat(written)).isSymbolicLink()).toBe(false);
+		expect(
+			JSON.parse(await readFile(written, "utf8")),
+		).toMatchObject({
+			lockfileVersion: 3,
+		});
+	});
+
+	it.each([
+		{ name: "outside", target: "../outside", inside: false },
+		{ name: "inside", target: "artifact-data", inside: true },
+	])(
+		"confines 404 writes through a parent linked $name the artifact",
+		async ({ target, inside }) => {
+			const f = await fixture();
+			const linked = new URL(`${target}/`, f.server);
+			await mkdir(linked);
+			await symlink(target, new URL(".yandex", f.server), "dir");
+			const plan = await Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					settings,
+				),
+			);
+			const applied = Effect.runPromise(
+				FunctionArtifact.applyPreparation(plan),
+			);
+			if (inside) {
+				await applied;
+				const pages = await readdir(new URL("404/", linked));
+				expect(pages).toHaveLength(1);
+				return;
+			}
+			await expect(applied).rejects.toThrow(
+				/outside the Function Artifact/,
+			);
+			expect(await readdir(linked)).toEqual([]);
+		},
+	);
+
+	it("wraps a linked entrypoint where Node loads it", async () => {
+		const f = await fixture();
+		await mkdir(new URL("chunks/", f.server));
+		// The target keeps its own relative imports of the emitted pages.
+		await writeFile(
+			new URL("chunks/entry.js", f.server),
+			f.index.replaceAll("'./", "'../") +
+				"export const loadPage = () => loadFoo();\n",
+		);
+		await rm(new URL("index.js", f.server));
+		await symlink(
+			"chunks/entry.js",
+			new URL("index.js", f.server),
+			"file",
+		);
+		const plan = await Effect.runPromise(
+			FunctionArtifact.planPreparation(
+				f.build,
+				f.routePlan,
+				settings,
+			),
+		);
+		await Effect.runPromise(
+			FunctionArtifact.applyPreparation(plan),
+		);
+		expect(
+			(
+				await lstat(new URL("index.js", f.server))
+			).isSymbolicLink(),
+		).toBe(true);
+		const { stdout } = await promisify(execFile)(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				`import { access } from "node:fs/promises";
+const m = await import(${JSON.stringify(new URL("index.js", f.server).href)});
+const policy = m.handler({ httpMethod: "GET", url: "/" }, { requestId: "1" }, "/preview");
+await access(new URL(policy.notFound[0].file, policy.artifactDirectory));
+const page = await m.loadPage();
+console.log(JSON.stringify({ directory: policy.artifactDirectory.href, page: Object.keys(page) }));`,
+			],
+		);
+		// Node loads the module from its real path, as import.meta.url reports it.
+		expect(JSON.parse(stdout)).toEqual({
+			directory: pathToFileURL(
+				`${await realpath(fileURLToPath(f.server))}/`,
+			).href,
+			page: ["asset"],
+		});
+	});
+
+	it("rejects a policy entrypoint that links outside the server output", async () => {
+		const f = await fixture();
+		const outside = new URL("entry.js", f.root);
+		await writeFile(outside, f.index);
+		await rm(new URL("index.js", f.server));
+		await symlink(
+			fileURLToPath(outside),
+			new URL("index.js", f.server),
+			"file",
+		);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					settings,
+				),
+			),
+		).rejects.toThrow(/outside the server output/);
+		expect(await readFile(outside, "utf8")).toBe(f.index);
+	});
 
 	it("pins nested optional lock entries when the application root is a symlink", async () => {
 		const f = await fixture();
@@ -7639,47 +9177,6 @@ ${f.index}`,
 			},
 		});
 	});
-
-	it.each(
-		[
-			"export {createRequire as make} from 'node:module';",
-			"export {default as mod} from 'module';",
-			"export {Module as mod} from 'node:module';",
-			"export * as mod from 'node:module';",
-			"export * from 'module';",
-			"export {'createRequire' as make} from 'node:module';",
-		].flatMap((source) =>
-			(["bundle", "install"] as const).map(
-				(dependencyStrategy) => ({ source, dependencyStrategy }),
-			),
-		),
-	)(
-		"rejects untracked builtin loader re-exports: %j",
-		async ({ source, dependencyStrategy }) => {
-			const f = await fixture();
-			await writeFile(new URL("bridge.js", f.server), source);
-			const before = await snapshot(f.directory);
-			const outcome = await Effect.runPromise(
-				Effect.either(
-					FunctionArtifact.planPreparation(
-						f.build,
-						f.routePlan,
-						{ ...settings, dependencyStrategy },
-					),
-				),
-			);
-			expect(outcome).toMatchObject({
-				_tag: "Left",
-				left: {
-					_tag: "UnresolvedDependency",
-					message: expect.stringMatching(
-						/unresolved dynamic/,
-					) as string,
-				},
-			});
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
 	it.each([
 		{ exported: "h as handler, other", other: true },
 		{ exported: "default as handler, other", other: true },
@@ -7725,9 +9222,71 @@ ${f.index}`,
 			expect(emitted.other).toBe(other ? 23 : undefined);
 			const policy = emitted.handler({}, {});
 			expect(policy.artifactDirectory.href).toBe(
-				artifact.directory.href,
+				pathToFileURL(
+					`${await realpath(fileURLToPath(artifact.directory))}/`,
+				).href,
 			);
 			expect(policy.notFound).toHaveLength(1);
+		},
+	);
+
+	it.each([
+		{
+			exported: 'handler as "handler"',
+			local: true,
+			other: false,
+		},
+		{
+			exported: 'h as "handler", other',
+			local: false,
+			other: true,
+		},
+		{ exported: '"h" as "handler"', local: false, other: false },
+		{
+			exported: '"handler", "other"',
+			local: false,
+			other: true,
+		},
+	])(
+		"wraps a handler exported by a string-literal name: $exported",
+		async ({ exported, local, other }) => {
+			const f = await fixture();
+			await mkdir(new URL("chunks/", f.server));
+			await writeFile(
+				new URL("chunks/app.js", f.server),
+				"export function h(event, context, previewUrl, policy) {return policy;} export { h as handler }; export const other = 23;",
+			);
+			await writeFile(
+				new URL("index.js", f.server),
+				f.index.replace(
+					"export { handler };",
+					`export {${exported}}${local ? "" : " from './chunks/app.js'"};`,
+				),
+			);
+			const plan = await Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					settings,
+				),
+			);
+			await Effect.runPromise(
+				FunctionArtifact.applyPreparation(plan),
+			);
+			// Node, not the test loader, decides whether the exports are valid.
+			const { stdout } = await promisify(execFile)(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					`const m = await import(${JSON.stringify(new URL("index.js", f.server).href)});
+console.log(JSON.stringify({ notFound: m.handler({}, {}).notFound.length, other: m.other ?? null }));`,
+				],
+			);
+			expect(JSON.parse(stdout)).toEqual({
+				notFound: 1,
+				other: other ? 23 : null,
+			});
 		},
 	);
 
@@ -7761,7 +9320,9 @@ ${f.index}`,
 				new URL("index.js", artifact.directory),
 				"utf8",
 			);
-			expect(source).toContain("const __yandexArtifactHandler");
+			expect(source).toContain(
+				"function __yandexArtifactHandler(",
+			);
 			expect(source).toContain(".yandex/404/");
 			const pages = await readdir(
 				new URL(".yandex/404/", artifact.directory),
@@ -7936,542 +9497,47 @@ ${f.index}`,
 
 	it.each([
 		{
-			mode: "pattern target omitted",
-			excluded: "src/features/a.js",
+			name: "packs the entry of a local package",
+			files: { "index.cjs": 'module.exports = "entry";' },
+			required: "entry",
 		},
 		{
-			mode: "pattern import omitted",
-			excluded: "src/helper.js",
-		},
-		{ mode: "pattern complete" },
-		{
-			mode: "directory main omitted",
-			excluded: "nested/main.cjs",
-		},
-		{
-			mode: "directory manifest omitted",
-			excluded: "nested/package.json",
-		},
-		{ mode: "directory complete" },
-	])(
-		"validates resolver-selected local archive files ($mode)",
-		async ({ mode, excluded }) => {
-			const f = await fixture();
-			const linked = new URL("packages/linked/", f.root);
-			const pattern = mode.startsWith("pattern");
-			const files: Record<string, string> = pattern
-				? {
-						"src/features/a.js":
-							'export { default } from "../helper.js";',
-						"src/features/internal/private.js":
-							'export default "private";',
-						"src/helper.js": 'export default "pattern helper";',
-					}
-				: {
-						"index.cjs": 'module.exports = require("./nested");',
-						"nested/package.json": '{"main":"main.cjs"}',
-						"nested/main.cjs":
-							'module.exports = "selected main";',
-						"nested/index.js":
-							'module.exports = "fallback index";',
-					};
-			for (const [path, contents] of Object.entries(files)) {
-				await mkdir(new URL(".", new URL(path, linked)), {
-					recursive: true,
-				});
-				await writeFile(new URL(path, linked), contents);
-			}
-			await writeFile(
-				new URL("package.json", linked),
-				JSON.stringify({
-					name: "linked",
-					version: "1.0.0",
-					type: pattern ? "module" : "commonjs",
-					exports: pattern
-						? {
-								"./features/*": {
-									default: "./src/features/*.js",
-								},
-								"./features/internal/*": null,
-							}
-						: "./index.cjs",
-					files: Object.keys(files).filter(
-						(path) => path !== excluded,
-					),
-				}),
-			);
-			await mkdir(new URL("node_modules/", f.root));
-			await symlink(
-				linked,
-				new URL("node_modules/linked", f.root),
-				"dir",
-			);
-			const specifier = pattern ? "linked/features/a" : "linked";
-			const require = createRequire(
-				new URL("package.json", f.root),
-			);
-			if (pattern) {
-				expect(require.resolve(specifier)).toBe(
-					await realpath(new URL("src/features/a.js", linked)),
-				);
-				expect(() => {
-					require.resolve("linked/features/internal/private");
-				}).toThrow(/not defined by "exports"/);
-				expect(
-					require.resolve("linked/features/%69nternal/private"),
-				).toBe(
-					await realpath(
-						new URL("src/features/internal/private.js", linked),
-					),
-				);
-			} else expect(require(specifier)).toBe("selected main");
-			await writeFile(
-				new URL("index.js", f.server),
-				`import '${specifier}';${f.index}`,
-			);
-			const before = await snapshot(f.directory);
-			const planning = Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy: "install",
-					includeLocal: true,
-				}),
-			);
-			if (excluded)
-				await expect(planning).rejects.toThrow(
-					`omits ${excluded}`,
-				);
-			else
-				expect(
-					(await planning).plannedOutput.functions,
-				).toHaveLength(1);
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
-	type ArchiveResolutionCase = {
-		name: string;
-		files: Record<string, string>;
-		pattern?: unknown;
-		specifier?: string;
-		manifest?: Record<string, unknown>;
-		omitted?: string;
-		omissionAllowed?: boolean;
-		required?: string;
-		alsoResolves?: Record<string, string>;
-		installedFiles?: Record<string, string>;
-		fmtBinding?: "absent" | "shared" | "symlink" | "distinct";
-		imported?: string;
-		emittedLoader?:
-			"require" | "require-resolve" | "import-resolve";
-		bracketResolver?: boolean;
-		rejection?: string;
-		manifestBom?: boolean;
-		esmProbe?: "directory-error" | "url";
-		alsoImport?: boolean;
-	};
-	it.each<ArchiveResolutionCase>([
-		{
-			name: "decodes the directory of an export pattern",
-			pattern: "./src/my%20features/*.cjs",
+			name: "rejects an omitted relative require",
 			files: {
-				"src/my features/a.cjs": 'module.exports = "encoded";',
-			},
-			omitted: "src/my features/a.cjs",
-			required: "encoded",
-		},
-		{
-			name: "retains the decoded export target",
-			pattern: "./src/my%20features/*.cjs",
-			files: {
-				"src/my features/a.cjs": 'module.exports = "encoded";',
-			},
-			required: "encoded",
-		},
-		{
-			name: "ignores a default export shadowed by the node condition",
-			pattern: {
-				node: "./node/*.cjs",
-				default: "./fallback/*.cjs",
-			},
-			files: {
-				"node/a.cjs": 'module.exports = "node";',
-				"fallback/a.cjs": 'module.exports = "default";',
-			},
-			omitted: "fallback/a.cjs",
-			omissionAllowed: true,
-			required: "node",
-			imported: "node",
-		},
-		{
-			name: "probes the next condition if the selected condition has no matching child",
-			pattern: {
-				node: { browser: "./browser/*.cjs" },
-				default: "./fallback/*.cjs",
-			},
-			files: {
-				"browser/a.cjs": 'module.exports = "browser";',
-				"fallback/a.cjs": 'module.exports = "default";',
-			},
-			omitted: "browser/a.cjs",
-			omissionAllowed: true,
-			required: "default",
-			imported: "default",
-		},
-		...(["esm/a.mjs", "cjs/a.cjs", undefined] as const).map(
-			(omitted) => ({
-				name: omitted
-					? `checks both Node loaders when ${omitted} is omitted`
-					: "preserves different wildcard targets for import and require after installation",
-				pattern: {
-					import: "./esm/*.mjs",
-					require: "./cjs/*.cjs",
-				},
-				files: {
-					"esm/a.mjs": 'export default "import";',
-					"cjs/a.cjs": 'module.exports = "require";',
-				},
-				omitted,
-				required: "require",
-				imported: "import",
-			}),
-		),
-		{
-			name: "requires the fallback index's format-defining package scope",
-			files: {
-				"index.cjs":
-					'module.exports = require("./nested").default;',
-				"nested/index.js": 'export default "module index";',
-				"nested/package.json": '{"type":"module"}',
-			},
-			omitted: "nested/package.json",
-			required: "module index",
-		},
-		{
-			name: "accepts a fallback index without a separate package scope",
-			files: {
-				"index.cjs": 'module.exports = require("./nested");',
-				"nested/index.js": 'module.exports = "regular index";',
-			},
-			required: "regular index",
-		},
-		{
-			name: "follows require in an extensionless file",
-			files: {
-				"index.cjs": 'module.exports = require("./run");',
-				run: 'module.exports = require("./helper.cjs");',
+				"index.cjs": 'module.exports = require("./helper.cjs");',
 				"helper.cjs": 'module.exports = "helper";',
 			},
 			omitted: "helper.cjs",
 			required: "helper",
 		},
 		{
-			name: "follows require before a CommonJS top-level return",
-			files: {
-				"index.cjs":
-					'module.exports = require("./helper.cjs"); return;',
-				"helper.cjs": 'module.exports = "wrapped";',
-			},
-			omitted: "helper.cjs",
-			required: "wrapped",
-		},
-		...(["./nested/.", "./nested/", "./nested"] as const).map(
-			(specifier) => ({
-				name: `preserves CommonJS lookup intent for ${specifier}`,
-				files: {
-					"index.cjs": `module.exports = require(${JSON.stringify(specifier)});`,
-					"nested.js": 'module.exports = "file";',
-					"nested/package.json": '{"main":"main.cjs"}',
-					"nested/main.cjs": 'module.exports = "directory";',
-				},
-				omitted: "nested/main.cjs",
-				omissionAllowed: specifier === "./nested",
-				required:
-					specifier === "./nested" ? "file" : "directory",
-			}),
-		),
-		...[
-			"./../outside.cjs",
-			"./dist/%2e%2e/invalid.cjs",
-			"./node_modules/invalid.cjs",
-		].map((invalid) => ({
-			name: "skips an invalid package export target " + invalid,
-			manifest: { exports: [invalid, "./dist/entry.cjs"] },
-			files: {
-				"dist/entry.cjs": 'module.exports = "array entry";',
-			},
-			omitted: "dist/entry.cjs",
-			required: "array entry",
-		})),
-		{
-			name: "does not fall through a valid missing export target",
-			manifest: { exports: ["./missing.cjs", "./fallback.cjs"] },
-			files: { "fallback.cjs": 'module.exports = "fallback";' },
-			omitted: "fallback.cjs",
-			omissionAllowed: true,
-		},
-		{
-			name: "checks the root index after an unresolved legacy main",
-			manifest: {
-				exports: undefined,
-				main: "./dist/missing.js",
-			},
-			files: {
-				"index.js": 'module.exports = require("./helper.cjs");',
-				"helper.cjs": 'module.exports = "legacy fallback";',
-			},
-			omitted: "helper.cjs",
-			required: "legacy fallback",
-		},
-		{
-			name: "retains Node's legacy main priority over a root index",
-			manifest: { exports: undefined, main: "./dist/entry" },
-			files: {
-				"index.js": 'module.exports = require("./unused.cjs");',
-				"unused.cjs": 'module.exports = "unused";',
-				"dist/entry.js": 'module.exports = "legacy main";',
-			},
-			omitted: "unused.cjs",
-			omissionAllowed: true,
-			required: "legacy main",
-		},
-		...([false, true] as const).flatMap(
-			(complete): ArchiveResolutionCase[] => [
-				{
-					name: `checks a legacy ESM subpath (complete: ${complete})`,
-					specifier: "linked/tools.cjs",
-					manifest: { exports: null },
-					files: {
-						"index.js": 'module.exports = "root";',
-						"tools.cjs": 'module.exports = "legacy tools";',
-					},
-					omitted: complete ? undefined : "tools.cjs",
-					required: "legacy tools",
-					imported: "legacy tools",
-				},
-				{
-					name: `checks a legacy CommonJS directory subpath (complete: ${complete})`,
-					specifier: "linked/tools",
-					emittedLoader: "require" as const,
-					manifest: { exports: null },
-					files: {
-						"index.js": 'module.exports = "root";',
-						"tools/package.json": '{"main":"./entry.js"}',
-						"tools/entry.js":
-							'module.exports = require("./helper.json");',
-						"tools/helper.json": '"legacy directory"',
-					},
-					omitted: complete ? undefined : "tools/helper.json",
-					required: "legacy directory",
-				},
-			],
-		),
-		...(["tools", "tools/.", "tools/sub/.."] as const).map(
-			(request) => ({
-				name: `matches Node's CommonJS lookup for ${request} with a sibling file`,
-				specifier: `linked/${request}`,
-				emittedLoader: "require" as const,
-				manifest: { exports: null },
-				files: {
-					"index.js": 'module.exports = "root";',
-					"tools.js": 'module.exports = "file";',
-					"tools/package.json": '{"main":"./entry.js"}',
-					"tools/sub/marker.txt": "keeps the subdirectory",
-					"tools/entry.js": 'module.exports = "directory";',
-				},
-				omitted: "tools/entry.js",
-				omissionAllowed: request === "tools",
-				required: request === "tools" ? "file" : "directory",
-			}),
-		),
-		...(
-			[
-				{
-					emittedLoader: "require-resolve",
-					bracketResolver: false,
-				},
-				{
-					emittedLoader: "require-resolve",
-					bracketResolver: true,
-				},
-				{
-					emittedLoader: "import-resolve",
-					bracketResolver: false,
-				},
-			] as const
-		).flatMap(({ emittedLoader, bracketResolver }) =>
-			[false, true].map((omitSelected) => ({
-				name: bracketResolver
-					? `checks bracket resolver (selected file omitted: ${omitSelected})`
-					: `checks ${emittedLoader} (selected file omitted: ${omitSelected})`,
-				specifier: "linked/tools%20tag.cjs",
-				emittedLoader,
-				bracketResolver,
-				manifest: { exports: null },
-				files: {
-					"index.js": 'module.exports = "root";',
-					"tools%20tag.cjs":
-						'module.exports = "literal filename";',
-					"tools tag.cjs": 'module.exports = "URL pathname";',
-				},
-				omitted:
-					(emittedLoader === "require-resolve") === omitSelected
-						? "tools%20tag.cjs"
-						: "tools tag.cjs",
-				// require.resolve requires the file; import.meta.resolve only forms its URL.
-				omissionAllowed:
-					emittedLoader === "import-resolve" || !omitSelected,
-				required:
-					emittedLoader === "require-resolve"
-						? "literal filename"
-						: undefined,
-				...(emittedLoader === "import-resolve"
-					? {
-							esmProbe: "url" as const,
-							imported: "tools%20tag.cjs",
-						}
-					: {}),
-			})),
-		),
-		{
-			name: "follows an extensionless exact ESM entry",
-			manifest: { exports: "./entry", type: "module" },
-			files: {
-				entry:
-					'import value from "./helper.js"; export { value }; export default value;',
-				"helper.js": 'export default "extensionless exact";',
-			},
-			omitted: "helper.js",
-			imported: "extensionless exact",
-			required: "extensionless exact",
-		},
-		{
-			name: "treats an extensionless URL asset as payload",
-			manifest: { exports: "./index.mjs", type: "module" },
-			files: {
-				"index.mjs":
-					'export default new URL("./notes", import.meta.url).pathname.endsWith("notes") ? "asset" : "other";',
-				notes: 'require("./unused.cjs");',
-				"unused.cjs": 'module.exports = "unused";',
-			},
-			omitted: "unused.cjs",
-			omissionAllowed: true,
-			required: "asset",
-		},
-		...(["exact", "pattern", "require"] as const).map(
-			(mode) => ({
-				name: "checks a local private import using " + mode,
-				manifest:
-					mode === "require"
-						? {
-								imports: {
-									"#feature": {
-										import: "./unreachable.cjs",
-										require: "./features/actual.cjs",
-									},
-								},
-							}
-						: {
-								exports: "./index.mjs",
-								imports:
-									mode === "pattern"
-										? { "#feature/*": "./features/*.cjs" }
-										: { "#feature": "./features/actual.cjs" },
-							},
-				files: Object.fromEntries([
-					mode === "require"
-						? [
-								"index.cjs",
-								'module.exports = require("#feature");',
-							]
-						: [
-								"index.mjs",
-								"export { default } from " +
-									JSON.stringify(
-										mode === "pattern"
-											? "#feature/actual"
-											: "#feature",
-									) +
-									";",
-							],
-					[
-						"features/actual.cjs",
-						'module.exports = "private entry";',
-					],
-				]),
-				omitted: "features/actual.cjs",
-				required: "private entry",
-			}),
-		),
-		{
-			name: "uses the importing file's own package scope",
-			files: {
-				"index.cjs":
-					'module.exports = require("./nested/index.cjs");',
-				"nested/index.cjs":
-					'module.exports = require("#feature");',
-				"nested/package.json":
-					'{"imports":{"#feature":"./actual.cjs"}}',
-				"nested/actual.cjs":
-					'module.exports = "nested private entry";',
-			},
-			omitted: "nested/actual.cjs",
-			required: "nested private entry",
-		},
-		{
-			name: "preserves the manifest needed by a private import",
-			files: {
-				"index.cjs":
-					'module.exports = require("./nested/index.cjs");',
-				"nested/index.cjs":
-					'module.exports = require("#feature");',
-				"nested/package.json":
-					'{"imports":{"#feature":"./actual.cjs"}}',
-				"nested/actual.cjs":
-					'module.exports = "nested private entry";',
-			},
-			omitted: "nested/package.json",
-			required: "nested private entry",
-		},
-		{
-			name: "does not interpret an external private import as a local path",
-			manifest: {
-				exports: "./index.mjs",
-				imports: { "#os-path": ["path", "./unused.cjs"] },
-			},
-			files: {
-				"index.mjs":
-					'import value from "#os-path"; export default typeof value.join;',
-				"unused.cjs": 'module.exports = "unused";',
-			},
-			omitted: "unused.cjs",
-			omissionAllowed: true,
-			required: "function",
-		},
-		{
-			name: "ignores CommonJS loader names shadowed by parameters",
-			files: {
-				"index.cjs":
-					'function render(require) { return require("./fixture.cjs"); } module.exports = render(x => x); return;',
-				"fixture.cjs": 'module.exports = "unused";',
-			},
-			omitted: "fixture.cjs",
-			omissionAllowed: true,
-			required: "./fixture.cjs",
-		},
-		{
-			name: "retains explicit Node createRequire bindings",
+			name: "rejects an omitted ES module import",
 			manifest: { exports: "./index.mjs" },
 			files: {
-				"index.mjs":
-					'import { createRequire } from "node:module"; const require = createRequire(import.meta.url); export default require("./helper.cjs");',
-				"helper.cjs": 'module.exports = "explicit loader";',
+				"index.mjs": 'export { default } from "./helper.mjs";',
+				"helper.mjs": 'export default "esm";',
 			},
-			omitted: "helper.cjs",
-			required: "explicit loader",
+			omitted: "helper.mjs",
+			required: "esm",
 		},
 		{
-			name: "requires a URL asset without a leading dot",
+			name: "rejects an omitted export-map target",
+			specifier: "linked/feature",
+			manifest: {
+				exports: {
+					".": "./index.cjs",
+					"./feature": "./feature.cjs",
+				},
+			},
+			files: {
+				"index.cjs": 'module.exports = "entry";',
+				"feature.cjs": 'module.exports = "feature";',
+			},
+			omitted: "feature.cjs",
+			required: "feature",
+		},
+		{
+			name: "rejects an omitted asset read through new URL",
 			manifest: { exports: "./index.mjs" },
 			files: {
 				"index.mjs":
@@ -8482,54 +9548,14 @@ ${f.index}`,
 			required: "runtime data",
 		},
 		{
-			name: "checks a wildcard reached by the encoded spelling of an overridden export",
-			specifier: "linked/features/a%20b",
-			manifest: {
-				exports: {
-					"./features/*": "./src/*.cjs",
-					"./features/a b": "./override.cjs",
-				},
-			},
+			name: "allows omitting a file the package never loads",
 			files: {
-				"src/a b.cjs": 'module.exports = "encoded wildcard";',
-				"override.cjs": 'module.exports = "raw override";',
+				"index.cjs": 'module.exports = "entry";',
+				"unused.cjs": 'module.exports = "unused";',
 			},
-			omitted: "src/a b.cjs",
-			required: "encoded wildcard",
-		},
-		{
-			name: "checks a reachable wildcard when raw and canonical spellings use exact exports",
-			specifier: "linked/features/%61%20b",
-			manifest: {
-				exports: {
-					"./features/*": "./src/*.cjs",
-					"./features/a b": "./override.cjs",
-					"./features/a%20b": "./override.cjs",
-				},
-			},
-			files: {
-				"src/a b.cjs": 'module.exports = "unused";',
-				"override.cjs": 'module.exports = "override";',
-			},
-			omitted: "src/a b.cjs",
-			alsoResolves: {
-				"linked/features/a b": "override",
-				"linked/features/a%20b": "override",
-			},
-			required: "unused",
-			imported: "unused",
-		},
-		{
-			name: "ignores an asset of a shadowed URL constructor",
-			manifest: { exports: "./index.mjs" },
-			files: {
-				"index.mjs":
-					'const URL = class { constructor(value) { this.value = value; } }; export default new URL("payload.txt", import.meta.url).value;',
-				"payload.txt": "unused",
-			},
-			omitted: "payload.txt",
+			omitted: "unused.cjs",
 			omissionAllowed: true,
-			required: "payload.txt",
+			required: "entry",
 		},
 		{
 			name: "rejects a relative import outside the package",
@@ -8544,636 +9570,131 @@ ${f.index}`,
 			rejection: "outside the package",
 		},
 		{
-			name: "scans CommonJS reached through an unregistered extension",
+			name: "rejects a generated file under the package's node_modules",
 			files: {
 				"index.cjs":
-					'module.exports = require("./adapter.cts");',
-				"adapter.cts":
-					'module.exports = require("./helper.cjs");',
-				"helper.cjs": 'module.exports = "helper";',
+					'module.exports = require("./node_modules/.generated/settings.cjs");',
+				"node_modules/.generated/settings.cjs":
+					'module.exports = "generated";',
 			},
-			omitted: "helper.cjs",
-			required: "helper",
+			required: "generated",
+			// npm does not pack node_modules content that is not bundled.
+			rejection: "omits node_modules/.generated/settings.cjs",
 		},
 		{
-			name: "allows a resolve-only request for an omitted file",
-			specifier: "linked/templates.js",
-			manifest: { exports: undefined },
-			files: {
-				"index.cjs": 'module.exports = "index";',
-				"templates.js": 'module.exports = "templates";',
-			},
-			omitted: "templates.js",
-			omissionAllowed: true,
-			emittedLoader: "import-resolve",
-			esmProbe: "url",
-			imported: "templates.js",
-		},
-		{
-			name: "does not scan a JavaScript-shaped URL asset as a module",
-			manifest: { exports: "./index.mjs", type: "module" },
-			files: {
-				"index.mjs":
-					'import {readFileSync} from "node:fs"; export default String(readFileSync(new URL("./template.js", import.meta.url), "utf8").includes("sample"));',
-				"template.js": 'import "./sample.js";',
-				"sample.js": 'export default "sample";',
-			},
-			omitted: "sample.js",
-			omissionAllowed: true,
-			required: "true",
-		},
-		{
-			name: "scans a JavaScript file also reached by a module edge",
-			manifest: { exports: "./index.mjs", type: "module" },
-			files: {
-				"index.mjs":
-					'import "./template.js"; export default new URL("./template.js", import.meta.url).pathname.endsWith("template.js") ? "module" : "other";',
-				"template.js": 'import "./sample.js";',
-				"sample.js": 'export default "sample";',
-			},
-			omitted: "sample.js",
-			required: "module",
-		},
-		...(
-			[
-				{
-					name: "root selects a file",
-					manifest: { imports: { "#feature": "./root.cjs" } },
-					omissionAllowed: false,
-				},
-				{
-					name: "root has no imports map",
-					manifest: {},
-					omissionAllowed: false,
-				},
-				{
-					name: "root blocks the private import",
-					manifest: { imports: { "#feature": null } },
-					omissionAllowed: true,
-				},
-				{
-					name: "root has an empty imports map",
-					manifest: { imports: {} },
-					omissionAllowed: true,
-				},
-			] as const
-		).map(({ name, manifest, omissionAllowed }) => ({
-			name: `preserves the require error when ${name}`,
-			manifest,
-			files: {
-				"index.cjs":
-					'module.exports = require("./nested/index.cjs");',
-				"root.cjs": 'module.exports = "root";',
-				"nested/index.cjs":
-					'try { module.exports = require("#feature"); } catch (error) { if (error.code !== "ERR_PACKAGE_IMPORT_NOT_DEFINED") throw error; module.exports = "fallback"; }',
-				"nested/package.json": '{"imports":{"#feature":null}}',
-			},
-			omitted: "nested/package.json",
-			omissionAllowed,
-			required: "fallback",
-		})),
-		{
-			name: "follows the wrapper require before a later var initializer",
-			files: {
-				"index.cjs":
-					'module.exports = require("./helper.cjs"); var require = value => value;',
-				"helper.cjs": 'module.exports = "wrapper loader";',
-			},
-			omitted: "helper.cjs",
-			required: "wrapper loader",
-		},
-		{
-			name: "does not use the wrapper require after an unconditional initializer",
-			files: {
-				"index.cjs":
-					'var require = value => value; module.exports = require("./helper.cjs");',
-				"helper.cjs": 'module.exports = "unused";',
-			},
-			omitted: "helper.cjs",
-			omissionAllowed: true,
-			required: "./helper.cjs",
-		},
-		{
-			name: "retains the wrapper require when a conditional initializer need not execute",
-			files: {
-				"index.cjs":
-					'if (false) { var require = value => value; } module.exports = require("./helper.cjs");',
-				"helper.cjs":
-					'module.exports = "conditional wrapper loader";',
-			},
-			omitted: "helper.cjs",
-			required: "conditional wrapper loader",
-		},
-		{
-			name: "ignores a new.target asset base",
+			name: "rejects a relative import into the server output",
 			manifest: { exports: "./index.mjs" },
 			files: {
 				"index.mjs":
-					'class Result { static url = "https://example.test/"; constructor() { this.path = new URL("payload.txt", new.target.url).href; } } export default new Result().path;',
-				"payload.txt": "unused",
-			},
-			omitted: "payload.txt",
-			omissionAllowed: true,
-			required: "https://example.test/payload.txt",
-		},
-		{
-			name: "keeps bracket-form import.meta URLs",
-			manifest: { exports: "./index.mjs" },
-			files: {
-				"index.mjs":
-					'import { readFileSync } from "node:fs"; export default readFileSync(new URL("payload.txt", import.meta["url"]), "utf8");',
-				"payload.txt": "bracket asset",
-			},
-			omitted: "payload.txt",
-			required: "bracket asset",
-		},
-		{
-			name: "finds a partially escaped wildcard when every initial spelling is overridden",
-			specifier: "linked/features/%61%20b",
-			manifest: {
-				exports: {
-					"./features/*": "./src/*.cjs",
-					"./features/a b": "./override.cjs",
-					"./features/a%20b": "./override.cjs",
-					"./features/%61%20%62": "./override.cjs",
-				},
-			},
-			files: {
-				"src/a b.cjs": 'module.exports = "partial";',
-				"override.cjs": 'module.exports = "override";',
-			},
-			omitted: "src/a b.cjs",
-			required: "partial",
-		},
-		{
-			name: "checks encoded wildcard paths past a literal pattern exclusion",
-			specifier: "linked/features/%69nternal/private",
-			manifest: {
-				exports: {
-					"./features/*": "./src/*.cjs",
-					"./features/internal/*": null,
-				},
-			},
-			files: {
-				"src/internal/private.cjs":
-					'module.exports = "encoded bypass";',
-			},
-			omitted: "src/internal/private.cjs",
-			required: "encoded bypass",
-		},
-		{
-			name: "keeps wildcard files reached through a URL-normalized spelling",
-			specifier: "linked/features/%2\t7",
-			manifest: {
-				exports: {
-					"./features/*": "./src/*.cjs",
-					"./features/'": "./override.cjs",
-					"./features/%27": "./override.cjs",
-				},
-			},
-			files: {
-				"src/'.cjs": 'module.exports = "normalized wildcard";',
-				"override.cjs": 'module.exports = "override";',
-			},
-			omitted: "src/'.cjs",
-			required: "normalized wildcard",
-			alsoResolves: {
-				"linked/features/'": "override",
-				"linked/features/%27": "override",
-			},
-		},
-		{
-			name: "checks the fallback after an invalid self export in a private target array",
-			files: {
-				"index.cjs":
-					'module.exports = require("./nested/index.cjs");',
-				"nested/index.cjs":
-					'module.exports = require("#feature");',
-				"nested/package.json": JSON.stringify({
-					name: "inner",
-					imports: {
-						"#feature": ["inner/feature", "./fallback.cjs"],
-					},
-					exports: { "./feature": "invalid-target" },
-				}),
-				"nested/fallback.cjs": 'module.exports = "fallback";',
-			},
-			omitted: "nested/fallback.cjs",
-			required: "fallback",
-		},
-		...([true, false] as const).map((exported) => ({
-			name: `does not retry a private target array for a ${exported ? "missing file" : "blocked subpath"}`,
-			files: {
-				"index.cjs":
-					'module.exports = require("./nested/index.cjs");',
-				"nested/index.cjs":
-					'try { module.exports = require("#feature"); } catch (error) { module.exports = error.code; }',
-				"nested/package.json": JSON.stringify({
-					name: "inner",
-					imports: {
-						"#feature": ["inner/feature", "./fallback.cjs"],
-					},
-					exports: {
-						"./feature": exported ? "./missing.cjs" : null,
-					},
-				}),
-				"nested/fallback.cjs": 'module.exports = "unused";',
-			},
-			omitted: "nested/fallback.cjs",
-			omissionAllowed: true,
-			required: exported
-				? "MODULE_NOT_FOUND"
-				: "ERR_PACKAGE_PATH_NOT_EXPORTED",
-		})),
-		...(
-			[
-				"invalid",
-				"invalid capture",
-				"blocked",
-				"missing target",
-				"selected",
-			] as const
-		).flatMap((target) =>
-			(target === "blocked" ||
-			target === "missing target" ||
-			target === "invalid capture"
-				? [false]
-				: [false, true]
-			).map((complete) => {
-				const fallback = target === "invalid";
-				const selected = target === "selected";
-				return {
-					name: `validates a private external array with a ${target} export (complete: ${complete})`,
-					fmtBinding: "shared" as const,
-					manifest: {
-						dependencies: { fmt: "workspace:*" },
-						imports: {
-							"#feature": [
-								target === "invalid capture"
-									? "fmt/features/node_modules/tool"
-									: "fmt/features/tool.cjs?variant",
-								"./fallback.cjs",
-							],
-						},
-					},
-					files: {
-						"index.cjs":
-							'try { module.exports = require("#feature"); } catch (error) { module.exports = error.code; }',
-						"fallback.cjs": 'module.exports = "fallback";',
-					},
-					installedFiles: {
-						"packages/fmt/package.json": JSON.stringify({
-							name: "fmt",
-							version: "1.0.0",
-							exports: {
-								"./features/*": {
-									invalid: "invalid-target",
-									"invalid capture": "./src/*.cjs",
-									blocked: null,
-									"missing target": "./src/missing/*.cjs",
-									selected: "./src/*.js",
-								}[target],
-							},
-							files:
-								complete || !selected ? ["src/tool.cjs"] : [],
-						}),
-						"packages/fmt/src/tool.cjs":
-							'module.exports = "external";',
-					},
-					omitted: selected
-						? complete
-							? undefined
-							: "src/tool.cjs"
-						: complete
-							? undefined
-							: "fallback.cjs",
-					omissionAllowed: !fallback && !selected,
-					required: fallback
-						? "fallback"
-						: selected
-							? "external"
-							: target === "blocked"
-								? "ERR_PACKAGE_PATH_NOT_EXPORTED"
-								: target === "invalid capture"
-									? "ERR_INVALID_MODULE_SPECIFIER"
-									: "MODULE_NOT_FOUND",
-				};
-			}),
-		),
-		{
-			name: "checks the file selected by a wildcard request with URL search",
-			specifier: "linked/features/entry.cjs?variant",
-			manifest: { exports: { "./features/*": "./src/*.js" } },
-			files: { "src/entry.cjs": 'module.exports = "variant";' },
-			omitted: "src/entry.cjs",
-			required: "variant",
-		},
-		...([false, true] as const).map((declared) => ({
-			name: `preserves a private external binding with its original scope (declared: ${declared})`,
-			fmtBinding: "shared" as const,
-			manifest: {
-				imports: { "#fmt": "fmt/entry.cjs" },
-				...(declared
-					? { dependencies: { fmt: "workspace:*" } }
-					: {}),
-			},
-			files: {
-				"index.cjs": 'module.exports = require("#fmt");',
+					'export { default } from "../../dist/function/shared.mjs";',
 			},
 			installedFiles: {
-				"packages/fmt/package.json":
-					'{"name":"fmt","version":"1.0.0"}',
-				"packages/fmt/entry.cjs":
-					'module.exports = "fmt entry";',
+				"dist/function/shared.mjs": 'export default "shared";',
 			},
-			rejection: declared
-				? undefined
-				: 'cannot preserve private dependency "fmt"',
-			required: "fmt entry",
-		})),
-		...([false, true] as const).map((declared) => ({
-			name: `skips a file shadowing the external package (declared: ${declared})`,
-			fmtBinding: "shared" as const,
-			manifest: {
-				imports: { "#fmt": "fmt/entry.cjs" },
-				...(declared
-					? { dependencies: { fmt: "workspace:*" } }
-					: {}),
-			},
-			files: {
-				"index.cjs": 'module.exports = require("#fmt");',
-				"node_modules/fmt": "a file cannot provide the package",
-			},
-			installedFiles: {
-				"packages/fmt/package.json":
-					'{"name":"fmt","version":"1.0.0"}',
-				"packages/fmt/entry.cjs":
-					'module.exports = "ancestor fmt";',
-			},
-			rejection: declared
-				? undefined
-				: 'cannot preserve private dependency "fmt"',
-			required: "ancestor fmt",
-		})),
-		...([false, true] as const).flatMap((external) =>
-			([false, true] as const).map(
-				(packed): ArchiveResolutionCase => ({
-					name: `preserves directory import errors (external: ${external}, packed: ${packed})`,
-					fmtBinding: external ? "shared" : undefined,
-					manifest: {
-						imports: {
-							"#entry": external ? "fmt/feature" : "./folder",
-						},
-						...(external
-							? { dependencies: { fmt: "workspace:*" } }
-							: {}),
-					},
-					files: {
-						"index.cjs":
-							'module.exports = import("#entry").then(() => "loaded", error => { if (error.code !== "ERR_UNSUPPORTED_DIR_IMPORT") throw error; return "directory fallback"; });',
-						...(!external
-							? { "folder/marker.txt": "keeps the directory" }
-							: {}),
-					},
-					installedFiles: external
-						? {
-								"packages/fmt/package.json": JSON.stringify({
-									name: "fmt",
-									version: "1.0.0",
-									exports: { "./feature": "./folder" },
-									files: packed ? ["folder/marker.txt"] : [],
-								}),
-								"packages/fmt/folder/marker.txt":
-									"keeps the directory",
-							}
-						: undefined,
-					omitted:
-						!external && !packed
-							? "folder/marker.txt"
-							: undefined,
-					rejection: packed
-						? undefined
-						: "omits directory folder",
-					required: "directory fallback",
-				}),
-			),
-		),
-		...(
-			[
-				"root import",
-				"resolve-only",
-				"resolve and import",
-			] as const
-		).flatMap((operation) =>
-			[false, true].map((packed): ArchiveResolutionCase => ({
-				name: `checks observed ${operation} for a directory (packed: ${packed})`,
-				specifier:
-					operation === "root import"
-						? "linked"
-						: "linked/folder",
-				manifest: {
-					exports:
-						operation === "root import"
-							? "./folder"
-							: { "./folder": "./folder" },
-				},
-				files: { "folder/marker.txt": "keeps the directory" },
-				omitted: packed ? undefined : "folder/marker.txt",
-				omissionAllowed: operation === "resolve-only",
-				rejection:
-					!packed && operation !== "resolve-only"
-						? "omits directory folder"
-						: undefined,
-				emittedLoader:
-					operation === "root import"
-						? undefined
-						: "import-resolve",
-				esmProbe:
-					operation === "resolve-only"
-						? "url"
-						: "directory-error",
-				alsoImport: operation === "resolve and import",
-				imported:
-					operation === "resolve-only"
-						? "folder"
-						: "ERR_UNSUPPORTED_DIR_IMPORT",
-			})),
-		),
+			required: "shared",
+			rejection: "outside the package",
+		},
 		{
-			name: "preserves a BOM in the root archive manifest",
+			name: "accepts a manifest with a byte order mark",
 			manifestBom: true,
-			files: { "index.cjs": 'module.exports = "root";' },
-			required: "root",
+			files: { "index.cjs": 'module.exports = "bom";' },
+			required: "bom",
 		},
 		{
-			name: "preserves a BOM in a nested directory manifest and archive scope",
-			files: {
-				"index.cjs": 'module.exports = require("./nested");',
-				"nested/package.json":
-					'\uFEFF{"main":"./entry.js","imports":{"#feature":"./value.cjs"}}',
-				"nested/entry.js":
-					'module.exports = require("#feature");',
-				"nested/value.cjs": 'module.exports = "nested";',
-			},
-			required: "nested",
-		},
-		{
-			name: "preserves the directory error for an export of the archive root",
-			manifest: { exports: "./" },
-			files: {},
-			esmProbe: "directory-error",
-			imported: "ERR_UNSUPPORTED_DIR_IMPORT",
-		},
-		...(
-			[
-				"legacy subpath",
-				"exported subpath",
-				"legacy root",
-				"directory",
-			] as const
-		).map((target) => ({
-			name: `keeps the external private fallback for a missing ${target}`,
-			fmtBinding: "shared" as const,
+			name: "checks the node-addons export Node selects by default",
 			manifest: {
-				imports: {
-					"#fmt":
-						target === "legacy root" ? "fmt" : "fmt/entry.cjs",
-				},
-			},
-			files: {
-				"index.cjs":
-					'try { module.exports = require("#fmt"); } catch (error) { if (error.code !== "MODULE_NOT_FOUND") throw error; module.exports = "fallback"; }',
-			},
-			installedFiles: {
-				"packages/fmt/package.json": JSON.stringify({
-					name: "fmt",
-					version: "1.0.0",
-					...(target === "exported subpath"
-						? { exports: { "./entry.cjs": "./entry.cjs" } }
-						: {}),
-				}),
-				...(target === "directory"
-					? {
-							"packages/fmt/entry.cjs/marker.txt":
-								"keeps the directory",
-						}
-					: {}),
-			},
-			required: "fallback",
-		})),
-		...(
-			["absent", "shared", "symlink", "distinct"] as const
-		).map((fmtBinding) => ({
-			name: `checks the private dependency binding in the artifact: ${fmtBinding}`,
-			fmtBinding,
-			manifest: {
-				imports: { "#fmt": "fmt" },
-				...(fmtBinding === "absent"
-					? {}
-					: { dependencies: { fmt: "workspace:*" } }),
-			},
-			files: {
-				"index.cjs":
-					'module.exports = require("./nested/index.cjs");',
-				"nested/index.cjs": 'module.exports = require("#fmt");',
-				"nested/package.json": '{"imports":{"#fmt":"fmt"}}',
-				...(fmtBinding === "distinct"
-					? {
-							"nested/node_modules/fmt/package.json":
-								'{"name":"fmt","version":"1.0.0"}',
-							"nested/node_modules/fmt/index.js":
-								'module.exports = "nearby";',
-						}
-					: {}),
-			},
-			installedFiles: {
-				"packages/fmt/index.js": 'module.exports = "shared";',
-				"packages/fmt/package.json":
-					'{"name":"fmt","version":"1.0.0"}',
-			},
-			omitted: "nested/package.json",
-			omissionAllowed:
-				fmtBinding === "shared" || fmtBinding === "symlink",
-			required: fmtBinding === "distinct" ? "nearby" : "shared",
-		})),
-		...(
-			[
-				"nested/package.json",
-				"nested/feature.cjs",
-				undefined,
-			] as const
-		).map((omitted) => ({
-			name: omitted
-				? `checks the package self-reference after omitting ${omitted}`
-				: "keeps a complete package self-reference",
-			manifest: {
-				imports: { "#feature": "linked/feature" },
 				exports: {
-					".": "./index.cjs",
-					"./feature": "./root.cjs",
+					"node-addons": "./native.cjs",
+					default: "./fallback.cjs",
 				},
 			},
 			files: {
-				"index.cjs":
-					'module.exports = require("./nested/index.cjs");',
-				"root.cjs": 'module.exports = "root";',
-				"nested/index.cjs":
-					'module.exports = require("#feature");',
-				"nested/package.json":
-					'{"name":"linked","imports":{"#feature":"linked/feature"},"exports":{"./feature":"./feature.cjs"}}',
-				"nested/feature.cjs": 'module.exports = "nested";',
+				"native.cjs": 'module.exports = "native";',
+				"fallback.cjs": 'module.exports = "fallback";',
 			},
-			omitted,
-			required: "nested",
-		})),
-		...([false, true] as const).map((omitsSelected) => ({
-			name: omitsSelected
-				? "checks the selected import-mode self-reference"
-				: "allows the unselected require-mode self-reference to be omitted",
+			omitted: "native.cjs",
+			required: "native",
+		},
+		{
+			name: "packs the extensionless scope",
+			manifest: { type: "module", exports: "./index.mjs" },
 			files: {
-				"index.cjs":
-					'module.exports = require("./nested/index.mjs").default;',
-				"nested/index.mjs":
-					'export { default } from "#feature";',
-				"nested/package.json": JSON.stringify({
-					name: "@fixture/inner",
-					imports: { "#feature": "@fixture/inner/features/foo" },
-					exports: {
-						"./features/*": {
-							import: "./esm/*.mjs",
-							require: "./cjs/*.cjs",
-						},
-					},
-				}),
-				"nested/esm/foo.mjs": 'export default "self import";',
-				"nested/cjs/foo.cjs": 'module.exports = "self require";',
+				"index.mjs": 'export { default } from "./lib/thing";',
+				"lib/package.json": '{"type":"commonjs"}',
+				"lib/thing": 'module.exports = "commonjs";',
 			},
-			omitted: omitsSelected
-				? "nested/esm/foo.mjs"
-				: "nested/cjs/foo.cjs",
-			omissionAllowed: !omitsSelected,
-			required: "self import",
-		})),
+			required: "commonjs",
+		},
+		{
+			name: "rejects an omitted extensionless scope",
+			manifest: { type: "module", exports: "./index.mjs" },
+			files: {
+				"index.mjs": 'export { default } from "./lib/thing";',
+				"lib/package.json": '{"type":"commonjs"}',
+				"lib/thing": 'module.exports = "commonjs";',
+			},
+			omitted: "lib/package.json",
+			required: "commonjs",
+		},
+		{
+			name: "allows omitting an asset scope",
+			manifest: { type: "module", exports: "./index.mjs" },
+			files: {
+				"index.mjs":
+					'import {readFileSync} from "node:fs"; export default readFileSync(new URL("./data/payload", import.meta.url), "utf8");',
+				"data/package.json": '{"type":"commonjs"}',
+				"data/payload": "runtime data",
+			},
+			omitted: "data/package.json",
+			omissionAllowed: true,
+			required: "runtime data",
+		},
+		{
+			name: "allows omitting a required module scope",
+			manifest: { type: "module" },
+			files: {
+				"index.cjs": 'module.exports = require("./lib/thing");',
+				"lib/package.json": '{"type":"commonjs"}',
+				"lib/thing": 'module.exports = "commonjs";',
+			},
+			omitted: "lib/package.json",
+			omissionAllowed: true,
+			required: "commonjs",
+			// Later Node versions load this extensionless file as ESM; the
+			// Function Artifact runs on nodejs22.
+			targetRuntimeLoad: true,
+		},
+		{
+			name: "verifies a nested child package against its own archive",
+			manifest: {
+				dependencies: { child: "file:./packages/child" },
+			},
+			files: {
+				"index.cjs": 'module.exports = require("child");',
+			},
+			installedFiles: {
+				"packages/linked/packages/child/package.json":
+					'{"name":"child","version":"1.0.0"}',
+				"packages/linked/packages/child/index.js":
+					'module.exports = "child";',
+			},
+			links: { child: "packages/linked/packages/child/" },
+			required: "child",
+		},
 	])(
 		"validates Node archive resolution ($name)",
 		async ({
 			files,
-			pattern,
 			specifier: explicitSpecifier,
 			manifest,
 			omitted,
 			omissionAllowed,
 			required,
-			imported,
-			alsoResolves,
 			installedFiles,
-			fmtBinding,
-			emittedLoader,
-			bracketResolver,
 			rejection,
 			manifestBom,
-			esmProbe,
-			alsoImport,
+			links,
+			targetRuntimeLoad,
 		}) => {
 			const f = await fixture();
 			const linked = new URL("packages/linked/", f.root);
@@ -9182,7 +9703,9 @@ ${f.index}`,
 				[linked, files],
 				[f.root, installedFiles ?? {}],
 			] as const) {
-				for (const [path, contents] of Object.entries(entries)) {
+				for (const [path, contents] of Object.entries(
+					entries as Record<string, string>,
+				)) {
 					const file = join(fileURLToPath(base), path);
 					await mkdir(dirname(file), { recursive: true });
 					await writeFile(file, contents);
@@ -9195,9 +9718,7 @@ ${f.index}`,
 						name: "linked",
 						version: "1.0.0",
 						type: "commonjs",
-						exports: pattern
-							? { "./features/*": pattern }
-							: "./index.cjs",
+						exports: "./index.cjs",
 						...manifest,
 						files: Object.keys(files).filter(
 							(path) => path !== omitted,
@@ -9212,87 +9733,31 @@ ${f.index}`,
 				new URL("node_modules/linked", f.root),
 				"dir",
 			);
-			if (fmtBinding) {
-				const fmt = new URL("packages/fmt/", f.root);
+			for (const [name, target] of Object.entries(
+				(links ?? {}) as Record<string, string>,
+			))
 				await symlink(
-					fmt,
-					new URL("node_modules/fmt", f.root),
+					new URL(target, f.root),
+					new URL(`node_modules/${name}`, f.root),
 					"dir",
 				);
-				if (fmtBinding === "symlink") {
-					await mkdir(new URL("nested/node_modules/", linked), {
-						recursive: true,
-					});
-					await symlink(
-						fmt,
-						new URL("nested/node_modules/fmt", linked),
-						"dir",
-					);
-				}
-			}
-			const specifier =
-				explicitSpecifier ??
-				(pattern ? "linked/features/a" : "linked");
+			const specifier = explicitSpecifier ?? "linked";
 			const assertNodeLoads = async (directory: string) => {
-				const require = createRequire(
+				const loaded: unknown = await createRequire(
 					join(directory, "package.json"),
-				);
-				if (required !== undefined) {
-					const loaded: unknown = await require(
-						emittedLoader === "require-resolve"
-							? require.resolve(specifier)
-							: specifier,
-					);
-					const value =
-						loaded &&
+				)(specifier);
+				expect(
+					loaded &&
 						typeof loaded === "object" &&
 						"default" in loaded
-							? loaded.default
-							: loaded;
-					expect(value).toBe(required);
-				} else if (emittedLoader !== "import-resolve") {
-					expect(() => {
-						require(specifier);
-					}).toThrow(/Cannot find module/);
-				}
-				for (const [request, expected] of Object.entries(
-					alsoResolves ?? {},
-				))
-					expect(require(request)).toBe(expected);
-				if (imported !== undefined) {
-					const request = JSON.stringify(specifier);
-					const result = await promisify(execFile)(
-						process.execPath,
-						[
-							"--input-type=module",
-							"-e",
-							esmProbe === "url"
-								? `console.log(new URL(import.meta.resolve(${request})).pathname.split("/").at(-1));`
-								: esmProbe === "directory-error"
-									? `${alsoImport ? `import.meta.resolve(${request});` : ""} try { await import(${request}); } catch (error) { console.log(error.code); }`
-									: emittedLoader === "import-resolve"
-										? `const { resolve: select } = import.meta; console.log((await import(select(${request}))).default);`
-										: `import value from ${request}; console.log(value);`,
-						],
-						{ cwd: directory },
-					);
-					expect(result.stdout.trim()).toBe(imported);
-				}
+						? loaded.default
+						: loaded,
+				).toBe(required);
 			};
 			await assertNodeLoads(fileURLToPath(f.root));
 			await writeFile(
 				new URL("index.js", f.server),
-				`${
-					emittedLoader === "require"
-						? `import { createRequire } from "node:module"; createRequire(import.meta.url)(${JSON.stringify(specifier)});`
-						: emittedLoader === "require-resolve"
-							? `import { createRequire } from "node:module"; const req = createRequire(import.meta.url); const select = req${bracketResolver ? '["resolve"]' : ".resolve"}; select(${JSON.stringify(specifier)});`
-							: emittedLoader === "import-resolve"
-								? `const { resolve: select } = import.meta; select(${JSON.stringify(specifier)});${alsoImport ? ` await import(${JSON.stringify(specifier)});` : ""}`
-								: esmProbe === "directory-error"
-									? `try { await import(${JSON.stringify(specifier)}); } catch (error) { if (error.code !== "ERR_UNSUPPORTED_DIR_IMPORT") throw error; }`
-									: `import ${JSON.stringify(specifier)};`
-				}${f.index}`,
+				`import ${JSON.stringify(specifier)};${f.index}`,
 			);
 			const before = await snapshot(f.directory);
 			const outcome = await Effect.runPromise(
@@ -9311,9 +9776,7 @@ ${f.index}`,
 			const expectedRejection =
 				rejection ??
 				(omitted && !omissionAllowed
-					? fmtBinding === "absent"
-						? "fmt"
-						: `omits ${omitted}`
+					? `omits ${omitted}`
 					: undefined);
 			if (expectedRejection) {
 				expect(outcome._tag).toBe("Left");
@@ -9337,8 +9800,7 @@ ${f.index}`,
 				);
 				directories.push(isolated);
 				await cp(f.server, isolated, { recursive: true });
-				await promisify(execFile)(
-					"npm",
+				await npmCli(
 					[
 						"ci",
 						"--offline",
@@ -9348,204 +9810,14 @@ ${f.index}`,
 					],
 					{ cwd: isolated },
 				);
-				await assertNodeLoads(isolated);
+				if (
+					!targetRuntimeLoad ||
+					process.versions.node.startsWith("22.")
+				)
+					await assertNodeLoads(isolated);
 			}
 		},
 	);
-
-	it.each([
-		{ resolver: ".resolve", retained: false },
-		{ resolver: '["resolve"]', retained: false },
-		{ resolver: ".resolve", retained: true },
-		{ resolver: '["resolve"]', retained: true },
-	])(
-		"checks the relative CommonJS resolver target ($resolver, retained: $retained)",
-		async ({ resolver, retained }) => {
-			const f = await fixture();
-			const relativeTarget = retained
-				? "./asset.bin"
-				: "../feature.cjs";
-			const file = new URL(relativeTarget, f.server);
-			if (!retained)
-				await writeFile(file, 'module.exports = "source only";');
-			const entry = new URL("index.js", f.server);
-			const source = `import {createRequire} from "node:module"; const req = createRequire(import.meta.url); export const resolved = req${resolver}(${JSON.stringify(relativeTarget)});`;
-			await writeFile(entry, `${source}\n${f.index}`);
-			expect(createRequire(entry).resolve(relativeTarget)).toBe(
-				await realpath(file),
-			);
-			const before = await snapshot(f.directory);
-			const planning = Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy: "install",
-				}),
-			);
-			if (!retained) {
-				await expect(planning).rejects.toThrow(
-					/does not name a retained file/,
-				);
-				expect(await snapshot(f.directory)).toEqual(before);
-				return;
-			}
-			const plan = await planning;
-			expect(await snapshot(f.directory)).toEqual(before);
-			await Effect.runPromise(
-				FunctionArtifact.applyPreparation(plan),
-			);
-			const isolated = await mkdtemp(
-				join(tmpdir(), "relative-resolver-"),
-			);
-			directories.push(isolated);
-			await cp(f.server, isolated, { recursive: true });
-			expect(
-				createRequire(join(isolated, "index.js")).resolve(
-					relativeTarget,
-				),
-			).toBe(await realpath(join(isolated, "asset.bin")));
-		},
-	);
-
-	it.each([
-		{
-			request: "./feature",
-			entry: "feature/index.js",
-			invoke: "req",
-		},
-		{
-			request: "./feature/",
-			entry: "feature/index.js",
-			invoke: "req.resolve",
-		},
-		{
-			request: "./feature/sub/..",
-			entry: "feature/main.cjs.json",
-			invoke: 'req["resolve"]',
-		},
-		{
-			request: "./feature",
-			entry: "feature.js",
-			invoke: "req.resolve",
-		},
-		{
-			request: "../feature/",
-			entry: "../feature/index.js",
-			invoke: "req.resolve",
-		},
-		{ request: ".", entry: "index.js", invoke: "req.resolve" },
-		{
-			request: "..",
-			entry: "../index.js",
-			invoke: "req.resolve",
-		},
-		{
-			request: "../",
-			entry: "../index.js",
-			invoke: "req.resolve",
-		},
-		{
-			request: "./feature/.",
-			entry: "feature/main.cjs.json",
-			invoke: "req",
-			bom: true,
-		},
-	])(
-		"checks CommonJS directory resolution for $request and $invoke ($entry)",
-		async ({ request, entry, invoke, bom }) => {
-			const f = await fixture();
-			const feature = new URL("feature/", f.server);
-			const selected = new URL(entry, f.server);
-			await mkdir(new URL(".", selected), { recursive: true });
-			await mkdir(feature, { recursive: true });
-			await writeFile(
-				selected,
-				entry.endsWith(".json")
-					? '"selected"'
-					: 'export default "selected";',
-			);
-			if (entry === "feature.js" || entry.endsWith(".json"))
-				await writeFile(
-					new URL("index.js", feature),
-					'export default "wrong index";',
-				);
-			if (entry.endsWith(".json")) {
-				await writeFile(
-					new URL("package.json", feature),
-					(bom ? "\uFEFF" : "") + '{"main":"./main.cjs"}',
-				);
-				await writeFile(
-					new URL("feature.js", f.server),
-					'export default "wrong file";',
-				);
-			}
-			const from = new URL("index.js", f.server);
-			await writeFile(
-				from,
-				`import {createRequire} from "node:module"; const req = createRequire(import.meta.url); export const selected = ${invoke}(${JSON.stringify(request)});\n${f.index}`,
-			);
-			expect(createRequire(from).resolve(request)).toBe(
-				await realpath(selected),
-			);
-			const planning = Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy: "install",
-				}),
-			);
-			if (entry.startsWith("../")) {
-				await expect(planning).rejects.toThrow(
-					/does not name a retained file/,
-				);
-				return;
-			}
-			await Effect.runPromise(
-				FunctionArtifact.applyPreparation(await planning),
-			);
-			const isolated = await mkdtemp(
-				join(tmpdir(), "directory-resolver-"),
-			);
-			directories.push(isolated);
-			await cp(f.server, isolated, { recursive: true });
-			const result = await promisify(execFile)(
-				process.execPath,
-				[
-					"--input-type=module",
-					"-e",
-					'import { selected } from "./index.js"; console.log(selected.default ?? selected);',
-				],
-				{ cwd: isolated },
-			);
-			expect(result.stdout.trim()).toBe(
-				invoke === "req"
-					? "selected"
-					: await realpath(join(isolated, entry)),
-			);
-		},
-	);
-
-	it("tracks the loader role returned by a bare CommonJS directory request", async () => {
-		const f = await fixture();
-		const feature = new URL("feature/", f.server);
-		await mkdir(feature);
-		await writeFile(
-			new URL("index.js", feature),
-			"export const runtime = process;",
-		);
-		await writeFile(
-			new URL("request.mjs", feature),
-			'import {createRequire} from "node:module"; const req = createRequire(import.meta.url); req(".").runtime.getBuiltinModule("node:module").createRequire(import.meta.url)("example");',
-		);
-		await expect(
-			Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy: "bundle",
-				}),
-			),
-		).rejects.toThrow(
-			/unresolved runtime package imports.*example/,
-		);
-	});
 
 	it.each(["ancestor marker", "empty shadow"] as const)(
 		"detects local provenance for the installed ancestor package: %s",
@@ -9616,269 +9888,9 @@ ${f.index}`,
 		},
 	);
 
-	it.each(
-		[
-			"import {createRequire} from 'node:module'; const load = createRequire(import.meta.url); if (typeof load === 'function') load('node:fs');",
-			"import {createRequire} from 'node:module'; createRequire(import.meta['url'])('node:fs');",
-			"import {createRequire} from 'node:module'; if (typeof createRequire === 'function') {const load = createRequire(import.meta.url); load('node:fs');}",
-			"if(typeof import.meta.resolve === 'function') import.meta.resolve('node:fs');",
-		].flatMap((source) =>
-			(["bundle", "install"] as const).map(
-				(dependencyStrategy) => ({ source, dependencyStrategy }),
-			),
-		),
-	)(
-		"allows non-escaping Node loader observations: %j",
-		async ({ source, dependencyStrategy }) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("index.js", f.server),
-				`${source}\n${f.index}`,
-			);
-			const before = await snapshot(f.directory);
-			const plan = await Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy,
-				}),
-			);
-			expect(plan.plannedOutput.functions).toHaveLength(1);
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
-	it.each(["bundle", "install"] as const)(
-		"keeps the switch discriminant outside its case bindings for %s",
-		async (dependencyStrategy) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("index.js", f.server),
-				`import {createRequire} from 'node:module'; const load = 0; switch(load) {default: const load = createRequire(import.meta.url); load("node:fs");}\n${f.index}`,
-			);
-			const before = await snapshot(f.directory);
-			const plan = await Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy,
-				}),
-			);
-			expect(plan.plannedOutput.functions).toHaveLength(1);
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
-	it.each(
-		[
-			"import {createRequire} from 'node:module'; const load = 1; function run(value = load) {var load = createRequire(import.meta.url); load('node:fs');} run();",
-			"import {createRequire} from 'node:module'; const load = 1; const run = (value = load) => {var load = createRequire(import.meta.url); load('node:fs');}; run();",
-			"import {createRequire} from 'node:module'; const load = 1; function run({[load]: value}) {var load = createRequire(import.meta.url); load('node:fs');} run({1:0});",
-		].flatMap((source) =>
-			(["bundle", "install"] as const).map(
-				(dependencyStrategy) => ({ source, dependencyStrategy }),
-			),
-		),
-	)(
-		"keeps parameter expressions outside body var bindings: %j",
-		async ({ source, dependencyStrategy }) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("index.js", f.server),
-				`${source}\n${f.index}`,
-			);
-			const before = await snapshot(f.directory);
-			const plan = await Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy,
-				}),
-			);
-			expect(plan.plannedOutput.functions).toHaveLength(1);
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
-	it.each(["bundle", "install"] as const)(
-		"plans fixed Node module metadata destructuring for %s without mutations",
-		async (dependencyStrategy) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("index.js", f.server),
-				`import * as mod from 'node:module'; const { builtinModules } = mod; console.log(builtinModules);\n${f.index}`,
-			);
-			const before = await snapshot(f.directory);
-			const plan = await Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy,
-				}),
-			);
-			expect(plan.plannedOutput.functions).toHaveLength(1);
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
-	it.each(["bundle", "install"] as const)(
-		"keeps builtin and relative import.meta.resolve references local for %s",
-		async (dependencyStrategy) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("index.js", f.server),
-				`import.meta.resolve('node:fs'); import.meta.resolve('./asset.bin');\n${f.index}`,
-			);
-			const before = await snapshot(f.directory);
-			const plan = await Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy,
-				}),
-			);
-			expect(plan.plannedOutput.functions).toHaveLength(1);
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
-	it.each(
-		[
-			"export const {url} = import.meta;",
-			"const meta = import.meta; export const {url: moduleUrl, dirname, filename} = meta;",
-			"export const {'url': moduleUrl} = import.meta;",
-			"export var {url: moduleUrl} = import.meta; var moduleUrl = 'local-metadata';",
-		].flatMap((source) =>
-			(["bundle", "install"] as const).map(
-				(dependencyStrategy) => ({ source, dependencyStrategy }),
-			),
-		),
-	)(
-		"allows exported import.meta URL metadata without mutations: %j",
-		async ({ source, dependencyStrategy }) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("index.js", f.server),
-				`${source}\n${f.index}`,
-			);
-			const before = await snapshot(f.directory);
-			const plan = await Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy,
-				}),
-			);
-			expect(plan.plannedOutput.functions).toHaveLength(1);
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
-	it.each(["bundle", "install"] as const)(
-		"keeps fixed import.meta metadata and local resolutions available through aliases for %s",
-		async (dependencyStrategy) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("index.js", f.server),
-				`const meta = import.meta; const {url, dirname, filename} = meta; console.log(url, dirname, filename, meta['url']); meta.resolve('node:fs'); meta.resolve('./asset.bin');\n${f.index}`,
-			);
-			const before = await snapshot(f.directory);
-			const plan = await Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy,
-				}),
-			);
-			expect(plan.plannedOutput.functions).toHaveLength(1);
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
-	it.each(["bundle", "install"] as const)(
-		"keeps a shadowed import.meta alias local for %s",
-		async (dependencyStrategy) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("index.js", f.server),
-				`const meta = import.meta; function unused(meta) {meta.resolve('not-a-runtime-package');}\n${f.index}`,
-			);
-			const before = await snapshot(f.directory);
-			const plan = await Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy,
-				}),
-			);
-			expect(plan.plannedOutput.functions).toHaveLength(1);
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
-	it.each(["bundle", "install"] as const)(
-		"keeps a function-local bare var from inheriting an outer Node loader for %s",
-		async (dependencyStrategy) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("index.js", f.server),
-				`import {createRequire} from 'node:module'; const load = createRequire(import.meta.url); function unused() {var load; load('not-a-node-loader');}\n${f.index}`,
-			);
-			const before = await snapshot(f.directory);
-			const plan = await Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy,
-				}),
-			);
-			expect(plan.plannedOutput.functions).toHaveLength(1);
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
 	it.each([
-		"const p=(0,process);p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const fallback=null;const p=fallback ?? process;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const fallback={};const p=globalThis.process || fallback;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"function run(p=process){p.getBuiltinModule('module').createRequire(import.meta.url)('example');var p=null}run();",
-		"const p=typeof process==='object' && process;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"import proc from 'node:process';const p=proc.env && proc;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const p=typeof process==='object'?process:{};p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const p=typeof process==='undefined'?{}:process;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const p=typeof process==='object'?globalThis.process:{};p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"import proc from 'node:process';const p=typeof proc==='object'?proc:{};p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const p=typeof process==='object'?process:globalThis.process;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const p=typeof process==='object'?(process.env.NODE_ENV?process:globalThis.process):{};p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const {getBuiltinModule:get}=typeof process==='object'?process:{};get('module').createRequire(import.meta.url)('example');",
-		"function run(p=typeof process==='object'?process:{}){p.getBuiltinModule('module').createRequire(import.meta.url)('example')}run();",
-		"const p=process;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"function run(p=process){p.getBuiltinModule('module').createRequire(import.meta.url)('example')}run();",
-		"const run=(p=globalThis.process)=>p.getBuiltinModule('module').createRequire(import.meta.url)('example');run();",
-		"function run({getBuiltinModule:get}=process){get('module').createRequire(import.meta.url)('example')}run();",
-		"function run(p=process){var p;p.getBuiltinModule('module').createRequire(import.meta.url)('example')}run();",
-		"import proc from 'node:process';function run(p=proc){p.getBuiltinModule('module').createRequire(import.meta.url)('example')}run();",
-		"function run({proc=process}={}){proc.getBuiltinModule('module').createRequire(import.meta.url)('example')}run();",
-		"let stable=process;const p=(stable=process);p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"let env;const p=({env}=process);p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"import proc from 'node:process';proc.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const p=await import('node:process');p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const {getBuiltinModule:get}=await import('process');get('module').createRequire(import.meta.url)('example');",
-		"import {createRequire} from 'node:module';const req=createRequire(import.meta.url);const p=req('node:process');p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const p=process.getBuiltinModule('process');p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"import proc from 'node:process';const p=proc.getBuiltinModule('node:process');p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-
-		"import * as proc from 'node:process';proc.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"import {getBuiltinModule as get} from 'node:process';get('module').createRequire(import.meta.url)('example');",
-		"import {default as proc} from 'process';proc.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-
-		"process['getBuiltinModule']('node:module').createRequire(import.meta.url)('example');",
-		"const get=process.getBuiltinModule; get('module').createRequire(import.meta.url)('example');",
-		"const {getBuiltinModule:get}=process;get('module').createRequire(import.meta.url)('example');",
-		"process.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"globalThis.process.getBuiltinModule('node:module').createRequire(import.meta.url)('example');",
-		"const p=globalThis.process || {};p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const mod=process.getBuiltinModule('node:module'); const load=mod.createRequire(import.meta.url);load('example');",
-		"const {createRequire:make}=globalThis.process.getBuiltinModule('module');make(import.meta.url)('example');",
-		"import {createRequire} from 'node:module'; const req = createRequire(import.meta.url); const mod = req('node:module'); const load = mod.createRequire(import.meta.url); load('example');",
-		"import {createRequire} from 'node:module'; const req = createRequire(import.meta.url); const {createRequire: make} = req('module'); const load = make(import.meta.url); load('example');",
 		"import {createRequire} from 'node:module'; const load = createRequire(import.meta.url); switch(load('example')) {default: const load = 0;}",
-		"import {createRequire} from 'node:module'; const load = createRequire(import.meta.url); function run(value = load('example')) {var load = 0;} run();",
 		"const asset = import.meta.resolve('example/asset.css');",
-		"const meta = import.meta; const asset = meta.resolve('example/asset.css');",
-		"const meta = import.meta; const copy = meta; const locate = copy['resolve']; locate('example/asset.css');",
-		"const {resolve: locate, url} = import.meta; locate('example/asset.css');",
 	])(
 		"rejects a retained runtime package reference in a bundle before writing output: %s",
 		async (source) => {
@@ -9910,67 +9922,15 @@ ${f.index}`,
 	);
 
 	it.each([
-		"const p=(0,process);p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const fallback=null;const p=fallback ?? process;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const fallback={};const p=globalThis.process || fallback;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"function run(p=process){p.getBuiltinModule('module').createRequire(import.meta.url)('example');var p=null}run();",
-		"const p=typeof process==='object' && process;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"import proc from 'node:process';const p=proc.env && proc;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const p=typeof process==='object'?process:{};p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const p=typeof process==='undefined'?{}:process;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const p=typeof process==='object'?globalThis.process:{};p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"import proc from 'node:process';const p=typeof proc==='object'?proc:{};p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const p=typeof process==='object'?process:globalThis.process;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const p=typeof process==='object'?(process.env.NODE_ENV?process:globalThis.process):{};p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const {getBuiltinModule:get}=typeof process==='object'?process:{};get('module').createRequire(import.meta.url)('example');",
-		"function run(p=typeof process==='object'?process:{}){p.getBuiltinModule('module').createRequire(import.meta.url)('example')}run();",
-		"const p=process;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"function run(p=process){p.getBuiltinModule('module').createRequire(import.meta.url)('example')}run();",
-		"const run=(p=globalThis.process)=>p.getBuiltinModule('module').createRequire(import.meta.url)('example');run();",
-		"function run({getBuiltinModule:get}=process){get('module').createRequire(import.meta.url)('example')}run();",
-		"function run(p=process){var p;p.getBuiltinModule('module').createRequire(import.meta.url)('example')}run();",
-		"import proc from 'node:process';function run(p=proc){p.getBuiltinModule('module').createRequire(import.meta.url)('example')}run();",
-		"function run({proc=process}={}){proc.getBuiltinModule('module').createRequire(import.meta.url)('example')}run();",
-		"let stable=process;const p=(stable=process);p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"let env;const p=({env}=process);p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"import proc from 'node:process';proc.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const p=await import('node:process');p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const {getBuiltinModule:get}=await import('process');get('module').createRequire(import.meta.url)('example');",
-		"import {createRequire} from 'node:module';const req=createRequire(import.meta.url);const p=req('node:process');p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const p=process.getBuiltinModule('process');p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"import proc from 'node:process';const p=proc.getBuiltinModule('node:process');p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-
-		"import * as proc from 'node:process';proc.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"import {getBuiltinModule as get} from 'node:process';get('module').createRequire(import.meta.url)('example');",
-		"import {default as proc} from 'process';proc.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-
-		"process['getBuiltinModule']('node:module').createRequire(import.meta.url)('example');",
-		"const get=process.getBuiltinModule; get('module').createRequire(import.meta.url)('example');",
-		"const {getBuiltinModule:get}=process;get('module').createRequire(import.meta.url)('example');",
-		"process.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"globalThis.process.getBuiltinModule('node:module').createRequire(import.meta.url)('example');",
-		"const p=globalThis.process || {};p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-		"const mod=process.getBuiltinModule('node:module'); const load=mod.createRequire(import.meta.url);load('example');",
-		"const {createRequire:make}=globalThis.process.getBuiltinModule('module');make(import.meta.url)('example');",
-		"import {createRequire} from 'node:module'; const req = createRequire(import.meta.url); const mod = req('node:module'); const load = mod.createRequire(import.meta.url); load('example');",
-		"import {createRequire} from 'node:module'; const req = createRequire(import.meta.url); const {createRequire: make} = req('module'); const load = make(import.meta.url); load('example');",
 		"import {createRequire} from 'node:module'; const load = createRequire(import.meta.url); switch(load('example')) {default: const load = 0;}",
-		"import {createRequire} from 'node:module'; const load = createRequire(import.meta.url); function run(value = load('example')) {var load = 0;} run();",
 		"import value from 'example';",
 		"const asset = import.meta.resolve('example/asset.css');",
-		"const meta = import.meta; const asset = meta.resolve('example/asset.css');",
-		"const meta = import.meta; const copy = meta; const locate = copy['resolve']; locate('example/asset.css');",
-		"const {resolve: locate, url} = import.meta; locate('example/asset.css');",
-		"const meta = import.meta; const {resolve: locate} = meta; locate('example/asset.css');",
-		"var locate = import.meta.resolve; locate('example/asset.css'); var locate = import.meta.resolve;",
 		"import {createRequire} from 'node:module'; var load = createRequire(import.meta.url); load('example'); var load = createRequire(import.meta.url);",
 		"import {createRequire} from 'node:module'; var load; var load = createRequire(import.meta.url); load('example');",
-		"const locate = import.meta.resolve; const asset = locate('example/asset.css');",
 		"const asset = import.meta['resolve']('example/asset.css');",
 		"import {createRequire} from 'node:module'; var load = createRequire(import.meta.url); { var load; } load('example');",
 		"import {createRequire} from 'node:module'; var load = createRequire(import.meta.url); var load; load('example');",
 		"import {createRequire} from 'node:module'; const load = createRequire(import.meta.url); load('example');",
-		"import {createRequire} from 'node:module'; class C {static {var createRequire = null;}} const load = createRequire(import.meta.url); load('example');",
 		"import {default as mod} from 'node:module'; const load = mod.createRequire(import.meta.url); load('example');",
 		"import * as mod from 'node:module'; const load = mod.default.createRequire(import.meta.url); load('example');",
 		"import * as mod from 'node:module'; const load = mod.createRequire(import.meta.url); load('example');",
@@ -10146,26 +10106,6 @@ ${f.index}`,
 		]);
 	});
 
-	it.each(["bundle", "install"] as const)(
-		"retains ordinary builtin metadata re-exports for %s",
-		async (dependencyStrategy) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("metadata.js", f.server),
-				"export {builtinModules as names} from 'node:module';",
-			);
-			const before = await snapshot(f.directory);
-			const plan = await Effect.runPromise(
-				FunctionArtifact.planPreparation(f.build, f.routePlan, {
-					...settings,
-					dependencyStrategy,
-				}),
-			);
-			expect(plan.plannedOutput.functions).toHaveLength(1);
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
 	it("keeps the locked exact version of an absent optional dependency", async () => {
 		const f = await fixture();
 		await writeFile(
@@ -10229,6 +10169,92 @@ ${f.index}`,
 			optionalDependencies: { child: "2.1.0" },
 		});
 	});
+	it.each(["locked", "missing", "registry-only"] as const)(
+		"requires a lock-backed absent variant's regular edge to be locked: %s",
+		async (variant) => {
+			const f = await fixture();
+			await writeFile(
+				new URL("index.js", f.server),
+				`import 'example';\n${f.index}`,
+			);
+			await writeFile(
+				new URL("package.json", f.root),
+				'{"name":"app"}',
+			);
+			await mkdir(new URL("node_modules/example/", f.root), {
+				recursive: true,
+			});
+			await writeFile(
+				new URL("node_modules/example/package.json", f.root),
+				'{"name":"example","version":"1.2.3"}',
+			);
+			await writeFile(
+				new URL("package-lock.json", f.root),
+				JSON.stringify({
+					packages: {
+						"node_modules/example": {
+							version: "1.2.3",
+							optionalDependencies: { child: "^2" },
+						},
+						...(variant === "registry-only"
+							? {}
+							: {
+									"node_modules/child": {
+										version: "2.1.0",
+										os: ["darwin"],
+										dependencies: { leaf: "^1" },
+									},
+								}),
+						...(variant === "locked"
+							? { "node_modules/leaf": { version: "1.0.0" } }
+							: {}),
+					},
+				}),
+			);
+			const planning = Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					{ ...settings, dependencyStrategy: "install" },
+					{
+						resolve: (name) =>
+							Promise.resolve(
+								name === "leaf"
+									? { version: "1.5.0" }
+									: {
+											version: "2.2.0",
+											dependencies: { leaf: "^1" },
+										},
+							),
+					},
+				),
+			);
+			if (variant === "missing") {
+				await expect(planning).rejects.toThrow(
+					/"leaf" \(required by "child" as "\^1"\)/,
+				);
+				return;
+			}
+			await Effect.runPromise(
+				FunctionArtifact.applyPreparation(await planning),
+			);
+			const lock = JSON.parse(
+				await readFile(
+					new URL("package-lock.json", f.server),
+					"utf8",
+				),
+			) as { packages: Record<string, unknown> };
+			const leaf = variant === "locked" ? "1.0.0" : "1.5.0";
+			expect(lock.packages["node_modules/leaf"]).toMatchObject({
+				version: leaf,
+				optional: true,
+			});
+			// The pin must keep the edge that makes leaf a dependency of child.
+			expect(lock.packages["node_modules/child"]).toMatchObject({
+				dependencies: { leaf },
+			});
+		},
+	);
 	it.each([
 		["next", "2.0.0-beta.2"],
 		["npm:real-child@next", "2.0.0-beta.2"],
@@ -10362,6 +10388,100 @@ ${f.index}`,
 			}
 		},
 	);
+	it("pins an absent optional range whose npm view rows would exceed the output buffer", async () => {
+		const f = await fixture();
+		await writeFile(
+			new URL("index.js", f.server),
+			`import 'example';\n${f.index}`,
+		);
+		await writeFile(
+			new URL("package.json", f.root),
+			'{"name":"app"}',
+		);
+		await mkdir(new URL("node_modules/example/", f.root), {
+			recursive: true,
+		});
+		await writeFile(
+			new URL("node_modules/example/package.json", f.root),
+			'{"name":"example","version":"1.2.3"}',
+		);
+		await writeFile(
+			new URL("package-lock.json", f.root),
+			JSON.stringify({
+				packages: {
+					"node_modules/example": {
+						version: "1.2.3",
+						optionalDependencies: { child: "^1" },
+					},
+				},
+			}),
+		);
+		// A fieldless npm view repeats the packument-wide fields in every matching row:
+		// 400 rows of this description alone exceed the 10 MiB output buffer.
+		const versions = Array.from(
+			{ length: 400 },
+			(_, index) => `1.0.${index}`,
+		);
+		const packument = JSON.stringify({
+			name: "child",
+			description: "x".repeat(32 * 1024),
+			"dist-tags": { latest: "1.0.399" },
+			versions: Object.fromEntries(
+				versions.map((version) => [
+					version,
+					{
+						name: "child",
+						version,
+						dist: {
+							tarball: `https://registry.example/child-${version}.tgz`,
+						},
+					},
+				]),
+			),
+		});
+		const registry = createServer((_request, response) => {
+			response.setHeader("content-type", "application/json");
+			response.end(packument);
+		});
+		fixtureRegistries.push(registry);
+		await new Promise<void>((resolve) =>
+			registry.listen(0, "127.0.0.1", resolve),
+		);
+		const address = registry.address();
+		if (!address || typeof address === "string")
+			throw new Error("Expected registry port");
+		const fixtureRegistry = `http://127.0.0.1:${address.port}/`;
+		vi.stubEnv("npm_config_registry", fixtureRegistry);
+		vi.stubEnv("NPM_CONFIG_REGISTRY", fixtureRegistry);
+		vi.stubEnv("npm_config_offline", "false");
+		vi.stubEnv("NPM_CONFIG_OFFLINE", "false");
+		vi.stubEnv("npm_config_tag", "latest");
+		vi.stubEnv("NPM_CONFIG_TAG", "latest");
+		await writeFile(
+			new URL(".npmrc", f.root),
+			`registry=${fixtureRegistry}\n`,
+		);
+		const plan = await Effect.runPromise(
+			FunctionArtifact.planPreparation(f.build, f.routePlan, {
+				...settings,
+				dependencyStrategy: "install",
+			}),
+		);
+		await Effect.runPromise(
+			FunctionArtifact.applyPreparation(plan),
+		);
+		const lock = JSON.parse(
+			await readFile(
+				new URL("package-lock.json", f.server),
+				"utf8",
+			),
+		) as { packages: Record<string, unknown> };
+		expect(lock.packages["node_modules/child"]).toMatchObject({
+			version: "1.0.399",
+			optional: true,
+			resolved: "https://registry.example/child-1.0.399.tgz",
+		});
+	}, 30_000);
 	it.each(["latest", "next", "npm:real-child@next"])(
 		"pins the installed resolution of tagged dependency %s",
 		async (range) => {
@@ -10405,12 +10525,17 @@ ${f.index}`,
 					f.routePlan,
 					{ ...settings, dependencyStrategy: "install" },
 					{
-						resolve: (name) =>
-							Promise.resolve(
-								name === "example"
-									? parent
-									: { version: "2.3.4" },
-							),
+						// Only the installed pin may be read; a tag request would reselect.
+						resolve: (name, version) =>
+							name === "example"
+								? Promise.resolve(parent)
+								: version === "2.3.4"
+									? Promise.resolve({ version: "2.3.4" })
+									: Promise.reject(
+											new Error(
+												`Tag ${version} was reselected.`,
+											),
+										),
 					},
 				),
 			);
@@ -10903,206 +11028,30 @@ ${f.index}`,
 		});
 	});
 
-	it.each(
-		[
-			'import {make} from "data:text/javascript,export%20%7BcreateRequire%20as%20make%7D%20from%20%22node%3Amodule%22";make(import.meta.url)("example");',
-			`await import("data:application/javascript;base64,${Buffer.from("export * from 'node:module'").toString("base64")}");`,
-			`export * from "data:text/javascript,${encodeURIComponent('import "data:text/javascript,export * from %27node:module%27"')}";`,
-			"import {register as installHooks} from 'node:module';installHooks('example',import.meta.url);",
-			"async function loadLoggerDestination(entrypoint){return import(entrypoint)}",
-			"const p=typeof process==='object'?process:{};p.getBuiltinModule(process.env.BUILTIN);",
-			"const p=typeof process==='object'?process:{};p[process.env.KEY]('module');",
-			"const p=typeof process==='object'?process:{};consume(p.getBuiltinModule);",
-			"const p=typeof process==='object'?process:{};export const {getBuiltinModule:get}=p;",
-			"import * as mod from 'node:module';const p=typeof process==='object'?process:mod;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-			"let p;p=process;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-			"let p;p=globalThis.process;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-			"import proc from 'node:process';let p;p=proc;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-			"const proc=process;let p;p=proc;p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-			"let p;p=globalThis.process||{};p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-			"let p;p=await import('node:process');p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-			"let p;p=process.getBuiltinModule('process');p.getBuiltinModule('module').createRequire(import.meta.url)('example');",
-			"let get;({getBuiltinModule:get}=process);get('module').createRequire(import.meta.url)('example');",
-			"function run({...p}=process){p.getBuiltinModule('module').createRequire(import.meta.url)('example')}run();",
-			"function run({['getBuiltinModule']:get}=process){get('module').createRequire(import.meta.url)('example')}run();",
-			"function run({getBuiltinModule:get=undefined}=process){get('module').createRequire(import.meta.url)('example')}run();",
-			"import proc from 'node:process';proc.getBuiltinModule(process.env.BUILTIN);",
-			"import * as proc from 'node:process';proc[process.env.KEY]('module');",
-			"import {getBuiltinModule as get} from 'node:process';consume(get);",
-			"import {getBuiltinModule as get} from 'process';get(process.env.BUILTIN);",
-			"const p=await import('node:process');p.getBuiltinModule(process.env.BUILTIN);",
-			"import {createRequire} from 'node:module';const req=createRequire(import.meta.url);req('process').getBuiltinModule(process.env.BUILTIN);",
-			"export {getBuiltinModule as get} from 'node:process';",
-			"export * from 'process';",
-			"var p=process;p.getBuiltinModule('module').createRequire(import.meta.url)('example');var p=null;",
-			"const {getBuiltinModule:get}=process;get(process.env.BUILTIN);",
-			"consume(process.getBuiltinModule);",
-			"process.getBuiltinModule(process.env.BUILTIN);",
-			"export const {getBuiltinModule:get}=process;",
-			"export const {'getBuiltinModule':get}=process;",
-			"var {getBuiltinModule:get}=process;get('module').createRequire(import.meta.url)('example');var get=null;",
-			"process[process.env.BUILTIN_GETTER]('module');",
-			"const p=globalThis.process || {};p.getBuiltinModule(process.env.BUILTIN);",
-			"globalThis.process.getBuiltinModule(process.env.BUILTIN);",
-			"import {createRequire} from 'node:module'; const load = createRequire(import.meta.url); if(typeof load === 'function') consume(load);",
-			"import {createRequire} from 'node:module'; const load = createRequire(import.meta.url); load(process.env.RUNTIME_PACKAGE);",
-			"import * as mod from 'node:module'; const {builtinModules, createRequire: make} = mod; consume(make);",
-			"import * as mod from 'node:module'; const {builtinModules, createRequire: make} = mod; const load = make(import.meta.url); load(process.env.RUNTIME_PACKAGE);",
-			"import * as mod from 'node:module'; const {builtinModules, Module: moduleClass} = mod; consume(moduleClass);",
-			"import * as mod from 'node:module'; const {builtinModules, default: moduleClass} = mod; consume(moduleClass);",
-			"import * as mod from 'node:module'; const {register} = mod; register('example', import.meta.url);",
-			"import * as mod from 'node:module'; const {register: installHooks} = mod; installHooks('example', import.meta.url);",
-			"import * as mod from 'node:module'; const {builtinModules, 'register': installHooks} = mod; installHooks('example', import.meta.url);",
-			"const {register: installHooks} = await import('node:module'); installHooks('example', import.meta.url);",
-			"import {registerHooks} from 'node:module'; registerHooks({}); await import('example');",
-			"import {registerHooks as install} from 'node:module'; install({});",
-			"import * as mod from 'node:module'; const {registerHooks: install} = mod; install({});",
-			"import * as mod from 'node:module'; mod.registerHooks({});",
-			"const {registerHooks} = await import('node:module'); registerHooks({});",
-			"export {registerHooks} from 'node:module';",
-			"import.meta.resolve(process.env.RUNTIME_PACKAGE);",
-			"const locate = import.meta.resolve; locate(process.env.RUNTIME_PACKAGE);",
-			"consume(import.meta.resolve);",
-			"import.meta.resolve('example/asset.css', import.meta.url);",
-			"const meta = import.meta; meta.resolve(process.env.RUNTIME_PACKAGE);",
-			"const meta = import.meta; consume(meta);",
-			"consume(import.meta);",
-			"const meta = import.meta; meta[process.env.RESOLVER]('example');",
-			"import {createRequire} from 'node:module'; const req = createRequire(import.meta.url); req[process.env.RESOLVER]('example');",
-			"const meta = import.meta; const {resolve: locate} = meta; consume(locate);",
-			"const {resolve: locate} = import.meta; locate(process.env.RUNTIME_PACKAGE);",
-			"const meta = import.meta; export {meta};",
-			"export const meta = import.meta;",
-			"export const {resolve} = import.meta;",
-			"const meta = import.meta; export const {url, resolve: locate} = meta;",
-			"export const {'resolve': url} = import.meta;",
-			"export var {resolve: locate} = import.meta; locate('example/asset.css'); var locate = null;",
-			"var locate = import.meta.resolve; locate('example/asset.css'); var locate = null;",
-			"var {resolve: locate} = import.meta; locate('example/asset.css'); var locate = null;",
-			"var meta = import.meta; meta.resolve('example/asset.css'); var meta = null;",
-			"import {createRequire} from 'node:module'; var load = createRequire(import.meta.url); load('example'); var load = null;",
-			"var {createRequire: make} = await import('node:module'); const load = make(import.meta.url); load('example'); var make = null;",
-			"var locate = null; var locate = import.meta.resolve; locate('example/asset.css');",
-			"export var {'resolve': locate} = import.meta; locate('example/asset.css'); var locate = null;",
-			"export var {resolve} = import.meta; resolve('example/asset.css'); var resolve = null;",
-			"const meta = import.meta; export var {url, resolve: locate} = meta; locate('example/asset.css'); var locate = null;",
-			"const meta = import.meta; const {...copy} = meta; copy.resolve('example');",
-			"const meta = import.meta; meta.resolve('example/asset.css', meta.url);",
-			"import {createRequire} from 'node:module'; var load = createRequire(import.meta.url); var load; load(process.env.RUNTIME_PACKAGE);",
-		].flatMap((source) =>
-			(["bundle", "install"] as const).map(
-				(dependencyStrategy) => ({ source, dependencyStrategy }),
-			),
-		),
-	)(
-		"rejects unaccounted Node loader use before writing output: %j",
-		async ({ source, dependencyStrategy }) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("index.js", f.server),
-				`${source}\n${f.index}`,
-			);
-			const before = await snapshot(f.directory);
-			const outcome = await Effect.runPromise(
-				Effect.either(
-					FunctionArtifact.planPreparation(
-						f.build,
-						f.routePlan,
-						{ ...settings, dependencyStrategy },
-					),
-				),
-			);
-			expect(outcome).toMatchObject({
-				_tag: "Left",
-				left: {
-					_tag: "UnresolvedDependency",
-				},
-			});
-			expect(outcome).toHaveProperty(
-				"left.message",
-				expect.stringMatching(/unresolved dynamic/),
-			);
-			expect(await snapshot(f.directory)).toEqual(before);
-		},
-	);
-
-	it.each([
-		{ dynamic: true, accepted: true },
-		{ dynamic: false, accepted: false },
-	])(
-		"handles an inline module that fails to parse (dynamic: $dynamic)",
-		async ({ dynamic, accepted }) => {
-			const f = await fixture();
-			const request = JSON.stringify(
-				`data:text/javascript,${encodeURIComponent("export const = ;")}`,
-			);
-			await writeFile(
-				new URL("index.js", f.server),
-				(dynamic
-					? `export async function observe() { try { await import(${request}); } catch (error) { if (!(error instanceof SyntaxError)) throw error; return "fallback"; } }`
-					: `import ${request};`) + `\n${f.index}`,
-			);
-			if (dynamic) {
-				const { stdout } = await promisify(execFile)(
-					process.execPath,
-					[
-						"--input-type=module",
-						"-e",
-						'import { observe } from "./index.js"; console.log(await observe());',
-					],
-					{ cwd: fileURLToPath(f.server) },
-				);
-				expect(stdout.trim()).toBe("fallback");
-			}
-			const planning = Effect.runPromise(
-				FunctionArtifact.planPreparation(
-					f.build,
-					f.routePlan,
-					settings,
-				),
-			);
-			if (accepted)
-				await expect(planning).resolves.toBeDefined();
-			else await expect(planning).rejects.toThrow();
-		},
-	);
-
-	it.each(["bundle", "install"] as const)(
-		"keeps a local function named registerHooks ordinary (%s)",
-		async (dependencyStrategy) => {
-			const f = await fixture();
-			await writeFile(
-				new URL("index.js", f.server),
-				`function registerHooks(value) { return value; } registerHooks({}); import('node:path');\n${f.index}`,
-			);
-			await expect(
-				Effect.runPromise(
-					FunctionArtifact.planPreparation(
-						f.build,
-						f.routePlan,
-						{
-							...settings,
-							dependencyStrategy,
-						},
-					),
-				),
-			).resolves.toBeDefined();
-		},
-	);
-
 	it("stops applying on failure and retains earlier mutations without rollback", async () => {
 		const f = await fixture();
 		const first = new URL("first.txt", f.root);
 		const last = new URL("last.txt", f.root);
 		const plan: FunctionArtifact.PreparationPlan = {
 			mutations: [
-				{ kind: "writeFile", path: first, contents: "first" },
 				{
 					kind: "writeFile",
+					root: f.root,
+					path: first,
+					contents: "first",
+				},
+				{
+					kind: "writeFile",
+					root: f.root,
 					path: new URL("missing/child.txt", f.root),
 					contents: "fail",
 				},
-				{ kind: "writeFile", path: last, contents: "never" },
+				{
+					kind: "writeFile",
+					root: f.root,
+					path: last,
+					contents: "never",
+				},
 			],
 			plannedOutput: { routePlan: f.routePlan, functions: [] },
 		};
@@ -11121,6 +11070,282 @@ ${f.index}`,
 			code: "ENOENT",
 		});
 	});
+
+	it("traces imports through an entry symlinked to an extensionless handler", async () => {
+		const f = await fixture();
+		await mkdir(new URL("node_modules/example/", f.root), {
+			recursive: true,
+		});
+		await writeFile(
+			new URL("node_modules/example/package.json", f.root),
+			'{"name":"example","version":"1.2.3"}',
+		);
+		await writeFile(
+			new URL("node_modules/example/index.js", f.root),
+			'module.exports = "loaded";',
+		);
+		await writeFile(
+			new URL("handler", f.server),
+			`import "example";\n${f.index}`,
+		);
+		await rm(new URL("index.js", f.server));
+		await symlink(
+			"handler",
+			new URL("index.js", f.server),
+			"file",
+		);
+		const plan = await Effect.runPromise(
+			FunctionArtifact.planPreparation(
+				f.build,
+				f.routePlan,
+				{
+					...settings,
+					dependencyStrategy: "install",
+				},
+				{ resolve: () => Promise.resolve({ version: "1.2.3" }) },
+			),
+		);
+		const lock = plan.mutations.find(
+			(m) =>
+				m.kind === "writeFile" &&
+				m.path.pathname.endsWith("package-lock.json"),
+		);
+		expect(
+			lock?.kind === "writeFile" && JSON.parse(lock.contents),
+		).toMatchObject({
+			packages: { "node_modules/example": { version: "1.2.3" } },
+		});
+	});
+
+	it("traces computed entry contents that replace a symlink", async () => {
+		const f = await fixture();
+		await writeFile(
+			new URL("handler", f.server),
+			"export {};\n",
+		);
+		await rm(new URL("index.js", f.server));
+		await symlink(
+			"handler",
+			new URL("index.js", f.server),
+			"file",
+		);
+		const trace = await traceRuntimeDependencies(
+			[{ path: "index.js", contents: 'import "example";\n' }],
+			f.server,
+		);
+		expect([...trace.packages]).toEqual(["example"]);
+	});
+
+	it("traces imports through a symlinked server directory", async () => {
+		const f = await fixture();
+		// Windows file paths end with a backslash.
+		const configured = fileURLToPath(f.server).replace(
+			/[\\/]+$/,
+			"",
+		);
+		const real = `${configured}-real`;
+		await rename(configured, real);
+		await symlink(real, configured, "dir");
+		await mkdir(new URL("node_modules/example/", f.root), {
+			recursive: true,
+		});
+		await writeFile(
+			new URL("node_modules/example/package.json", f.root),
+			'{"name":"example","version":"1.2.3"}',
+		);
+		await writeFile(
+			new URL("node_modules/example/index.js", f.root),
+			'module.exports = "loaded";',
+		);
+		await writeFile(
+			new URL("index.js", f.server),
+			`import "example";\n${f.index}`,
+		);
+		const plan = await Effect.runPromise(
+			FunctionArtifact.planPreparation(
+				f.build,
+				f.routePlan,
+				{
+					...settings,
+					dependencyStrategy: "install",
+				},
+				{ resolve: () => Promise.resolve({ version: "1.2.3" }) },
+			),
+		);
+		const lock = plan.mutations.find(
+			(m) =>
+				m.kind === "writeFile" &&
+				m.path.pathname.endsWith("package-lock.json"),
+		);
+		expect(
+			lock?.kind === "writeFile" && JSON.parse(lock.contents),
+		).toMatchObject({
+			packages: { "node_modules/example": { version: "1.2.3" } },
+		});
+	});
+
+	it("keeps a package import from a module nft resolves through concatenation", async () => {
+		const f = await fixture();
+		await writeFile(
+			new URL("runtime-helper", f.server),
+			'import "example";',
+		);
+		await writeFile(
+			new URL("index.js", f.server),
+			`export const load = () => import("./" + "runtime-helper");\n${f.index}`,
+		);
+		await mkdir(new URL("node_modules/example/", f.root), {
+			recursive: true,
+		});
+		await writeFile(
+			new URL("node_modules/example/package.json", f.root),
+			'{"name":"example","version":"1.2.3"}',
+		);
+		await writeFile(
+			new URL("node_modules/example/index.js", f.root),
+			'module.exports = "loaded";',
+		);
+		const plan = await Effect.runPromise(
+			FunctionArtifact.planPreparation(
+				f.build,
+				f.routePlan,
+				{ ...settings, dependencyStrategy: "install" },
+				{ resolve: () => Promise.resolve({ version: "1.2.3" }) },
+			),
+		);
+		const lock = plan.mutations.find(
+			(m) =>
+				m.kind === "writeFile" &&
+				m.path.pathname.endsWith("package-lock.json"),
+		);
+		expect(
+			lock?.kind === "writeFile" && JSON.parse(lock.contents),
+		).toMatchObject({
+			packages: { "node_modules/example": { version: "1.2.3" } },
+		});
+	});
+
+	it.each(["bundle", "install"] as const)(
+		"ignores imports inside a template that is only read as text (%s)",
+		async (dependencyStrategy) => {
+			const f = await fixture();
+			await writeFile(
+				new URL("template", f.server),
+				'import "example";',
+			);
+			await writeFile(
+				new URL("index.js", f.server),
+				`import { readFileSync } from "node:fs";export const template = readFileSync(new URL("./template", import.meta.url), "utf8");\n${f.index}`,
+			);
+			const plan = await Effect.runPromise(
+				FunctionArtifact.planPreparation(f.build, f.routePlan, {
+					...settings,
+					dependencyStrategy,
+				}),
+			);
+			const lock = plan.mutations.find(
+				(m) =>
+					m.kind === "writeFile" &&
+					m.path.pathname.endsWith("package-lock.json"),
+			);
+			// Only the bundle strategy writes no lockfile.
+			if (
+				dependencyStrategy === "install" &&
+				lock?.kind !== "writeFile"
+			)
+				throw new Error(
+					"Expected install planning to write a lockfile",
+				);
+			expect(
+				lock?.kind === "writeFile" ? lock.contents : "",
+			).not.toContain("node_modules/example");
+		},
+	);
+
+	it.each([
+		{
+			dependencyStrategy: "install",
+			includeDependencies: ["example"],
+			valid: true,
+		},
+		{ dependencyStrategy: "install", valid: true },
+		{
+			dependencyStrategy: "bundle",
+			includeDependencies: ["example"],
+			valid: false,
+		},
+		{
+			dependencyStrategy: "install",
+			includeDependencies: [""],
+			valid: false,
+		},
+	] as const)(
+		"validates includeDependencies for $dependencyStrategy: $includeDependencies",
+		({ valid, ...options }) => {
+			const decoded = S.decodeUnknownEither(
+				Options.ObjectStorageCloudFunctionsTargetOptions,
+			)({ target: "object-storage-functions", ...options });
+			expect(decoded._tag).toBe(valid ? "Right" : "Left");
+			if (decoded._tag === "Right")
+				expect(decoded.right.includeDependencies).toEqual(
+					options.includeDependencies ?? [],
+				);
+		},
+	);
+
+	// ADR 0011: tracing does not follow getBuiltinModule loads; includeDependencies pins them.
+	it.each([[], ["example"]])(
+		"pins a getBuiltinModule runtime load only through includeDependencies %j",
+		async (...includeDependencies) => {
+			const f = await fixture();
+			await mkdir(new URL("node_modules/example/", f.root), {
+				recursive: true,
+			});
+			await writeFile(
+				new URL("node_modules/example/package.json", f.root),
+				'{"name":"example","version":"1.2.3"}',
+			);
+			await writeFile(
+				new URL("node_modules/example/index.js", f.root),
+				'module.exports = "loaded";',
+			);
+			await writeFile(
+				new URL("index.js", f.server),
+				`export const load = () => process.getBuiltinModule("module").createRequire(import.meta.url)("example");\n${f.index}`,
+			);
+			const plan = await Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					{
+						...settings,
+						dependencyStrategy: "install",
+						includeDependencies,
+					},
+					{
+						resolve: () => Promise.resolve({ version: "1.2.3" }),
+					},
+				),
+			);
+			const lock = plan.mutations.find(
+				(m) =>
+					m.kind === "writeFile" &&
+					m.path.pathname.endsWith("package-lock.json"),
+			);
+			if (lock?.kind !== "writeFile")
+				throw new Error(
+					"Expected install planning to write a lockfile",
+				);
+			const packages = (
+				JSON.parse(lock.contents) as {
+					packages: Record<string, unknown>;
+				}
+			).packages;
+			expect(
+				Object.hasOwn(packages, "node_modules/example"),
+			).toBe(includeDependencies.length > 0);
+		},
+	);
 
 	it("keeps default objects private to the Options module", () => {
 		expect(

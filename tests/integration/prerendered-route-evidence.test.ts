@@ -324,22 +324,22 @@ describe.sequential("prerendered page emitter evidence", () => {
 		).rejects.toHaveProperty("code", "ENOENT");
 	});
 
-	it("fails completion when an ordinary page has no emitter evidence", async () => {
+	it("maps a page file without emitter evidence to the route that matches its URL", async () => {
 		const adapter = yandexCloud({ apiGateway: true });
 		const buildDone = adapter.hooks["astro:build:done"]!;
 		adapter.hooks["astro:build:done"] = (options) => {
 			options.assets.delete("/");
 			return buildDone(options);
 		};
-		await expect(
-			buildFixture({ adapter }),
-		).rejects.toHaveProperty(
-			"cause.message",
-			"Missing Astro page emitter evidence for / (Client Artifact file index.html) in completed-build assets.",
+		// A file no page reported writing is a public file at the page's output
+		// path, which the static host serves there.
+		const { manifest } = await buildFixture({ adapter });
+		expect(manifest.routes.prerendered).toContainEqual(
+			expect.objectContaining({
+				url: "/",
+				objectKey: "index.html",
+			}),
 		);
-		await expect(
-			readFile(join(root, "dist/yandex-cloud.json")),
-		).rejects.toHaveProperty("code", "ENOENT");
 	});
 
 	it("fails completion when two page routes claim the same emitted file", async () => {

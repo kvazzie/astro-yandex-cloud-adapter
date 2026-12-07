@@ -1,4 +1,4 @@
-import { parse } from "acorn";
+import { parse, type Comment } from "acorn";
 
 export interface SyntaxNode {
 	type: string;
@@ -11,11 +11,14 @@ export interface SyntaxNode {
 export function parseModule(
 	source: string,
 	sourceType: "module" | "commonjs" = "module",
+	/** Receives the comments, which the syntax tree omits. */
+	comments?: Comment[],
 ): SyntaxNode {
 	return parse(source, {
 		allowHashBang: true,
 		ecmaVersion: "latest",
 		sourceType,
+		...(comments ? { onComment: comments } : {}),
 	}) as unknown as SyntaxNode;
 }
 
@@ -39,7 +42,7 @@ export function visitSyntax(
 	}
 }
 
-export interface LexicalScope<Binding> {
+interface LexicalScope<Binding> {
 	parent?: LexicalScope<Binding>;
 	varScope: boolean;
 	bindings: Map<string, Binding>;
@@ -47,7 +50,7 @@ export interface LexicalScope<Binding> {
 }
 
 /** Builds the lexical environments before consumers inspect references. */
-export function readLexicalScopes<Binding>(
+function readLexicalScopes<Binding>(
 	program: SyntaxNode,
 	declare: (
 		node: SyntaxNode,
@@ -121,7 +124,7 @@ export function readLexicalScopes<Binding>(
 	return scopes;
 }
 
-export function lookupLexicalBinding<Binding>(
+function lookupLexicalBinding<Binding>(
 	scopes: ReadonlyMap<SyntaxNode, LexicalScope<Binding>>,
 	value: SyntaxNode,
 ): Binding | undefined {
@@ -188,9 +191,12 @@ function declareBindingPattern(
 	if (
 		pattern.type === "Identifier" &&
 		typeof pattern.name === "string"
-	)
-		scope.bindings.set(pattern.name, pattern);
-	else if (pattern.type === "RestElement")
+	) {
+		// Only var and function declarations can repeat a name in one scope,
+		// and every repeat names the first declaration's binding.
+		if (!scope.bindings.has(pattern.name))
+			scope.bindings.set(pattern.name, pattern);
+	} else if (pattern.type === "RestElement")
 		declareBindingPattern(scope, pattern.argument);
 	else if (pattern.type === "AssignmentPattern")
 		declareBindingPattern(scope, pattern.left);
@@ -262,7 +268,7 @@ export function getStaticString(
 }
 
 /** Reads the fixed specifier of a syntax-level module edge. */
-export function staticModuleReference(
+function staticModuleReference(
 	node: SyntaxNode,
 ): string | undefined {
 	if (
@@ -274,56 +280,18 @@ export function staticModuleReference(
 		return getStaticString(node.source);
 }
 
-export function staticLocalAssetReference(
-	node: SyntaxNode,
-	bindingOf?: (identifier: SyntaxNode) => unknown,
-): string | undefined {
-	if (
-		node.type !== "NewExpression" ||
-		!isSyntaxNode(node.callee) ||
-		node.callee.type !== "Identifier" ||
-		node.callee.name !== "URL" ||
-		!Array.isArray(node.arguments) ||
-		// A lexical URL binding is not the global constructor.
-		bindingOf?.(node.callee) !== undefined
-	)
-		return;
-	const [source, base] = node.arguments as unknown[];
-	const reference = getStaticString(source);
-	if (
-		reference &&
-		!/^[/\\]/.test(reference.trimStart()) &&
-		!URL.canParse(reference) &&
-		isSyntaxNode(base) &&
-		base.type === "MemberExpression" &&
-		isSyntaxNode(base.object) &&
-		base.object.type === "MetaProperty" &&
-		isSyntaxNode(base.object.meta) &&
-		base.object.meta.type === "Identifier" &&
-		base.object.meta.name === "import" &&
-		isSyntaxNode(base.object.property) &&
-		base.object.property.type === "Identifier" &&
-		base.object.property.name === "meta" &&
-		(base.computed
-			? getStaticString(base.property) === "url"
-			: isSyntaxNode(base.property) &&
-				base.property.name === "url")
-	)
-		return reference;
-}
-
-/** Collects the fixed local module and asset edges of Astro's emitted graph. */
+/** Collects the fixed local module edges of Astro's emitted graph; assets read by URL are not executed. */
 export function localModuleReferences(
 	source: string | SyntaxNode,
+	excluded: ReadonlySet<SyntaxNode> = new Set(),
 ): string[] {
 	const references = new Set<string>();
 	const syntax =
 		typeof source === "string" ? parseModule(source) : source;
 	visitSyntax(syntax, (node) => {
+		if (excluded.has(node)) return;
 		const module = staticModuleReference(node);
 		if (module?.startsWith(".")) references.add(module);
-		const asset = staticLocalAssetReference(node);
-		if (asset !== undefined) references.add(asset);
 	});
 	return [...references];
 }
