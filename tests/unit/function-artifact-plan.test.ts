@@ -58,6 +58,7 @@ import {
 import { applicationRegistry } from "../../packages/adapter/src/conditional/FunctionArtifact/.plan.ts";
 import { parseRuntimeRequirement } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Source.ts";
 import { traceRuntimeDependencies } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Trace.ts";
+import { bundledSharpImageEndpoint } from "../../packages/adapter/src/conditional/FunctionArtifact/BuildConfiguration.ts";
 
 const directories: string[] = [];
 const fixtureRegistries: ReturnType<typeof createServer>[] = [];
@@ -8685,6 +8686,64 @@ console.log(JSON.stringify(m.helped));`,
 		);
 		expect([...trace.packages]).toEqual(["ext"]);
 	});
+
+	it.each([
+		{
+			case: "bundled Sharp serving the image endpoint",
+			strategy: "bundle" as const,
+			entrypoint: "astro/assets/services/sharp",
+			pattern: "/docs/_image",
+			expected: "/docs/_image",
+		},
+		{
+			case: "installed Sharp",
+			strategy: "install" as const,
+			entrypoint: "astro/assets/services/sharp",
+			pattern: "/_image",
+			expected: undefined,
+		},
+		{
+			case: "another image service",
+			strategy: "bundle" as const,
+			entrypoint: "astro/assets/services/noop",
+			pattern: "/_image",
+			expected: undefined,
+		},
+		{
+			case: "the Actions endpoint alone",
+			strategy: "bundle" as const,
+			entrypoint: "astro/assets/services/sharp",
+			pattern: "/_actions/[...path]",
+			expected: undefined,
+		},
+	])(
+		"finds the image endpoint a bundle serves with Sharp: $case",
+		({ strategy, entrypoint, pattern, expected }) => {
+			expect(
+				bundledSharpImageEndpoint(
+					strategy,
+					{
+						image: { service: { entrypoint, config: {} } },
+					} as never,
+					{
+						base: "/",
+						trailingSlash: "ignore",
+						routes: [
+							{
+								kind: "on-demand",
+								routeKind: "endpoint",
+								pattern,
+								priority: 0,
+								patternRegex: "^$",
+								origin: "internal",
+								artifactId: "function:shared" as never,
+							},
+						],
+					},
+				),
+			).toBe(expected);
+		},
+	);
 
 	it.each([
 		{ base: "/", pattern: "/404", expected: true },
