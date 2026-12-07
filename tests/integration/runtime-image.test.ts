@@ -197,39 +197,25 @@ it.each([
 				),
 			) as EncodedDeploymentManifestV1;
 			expect(manifest.routes.prerendered).toEqual([]);
-			// Minified output puts Astro's createComponent beside its image
-			// components, so every page reaches them and the scan declares the
+			const declared = manifest.routes.onDemand.some(
+				(route) =>
+					route.pattern === `/docs${imageEndpoint}` &&
+					route.kind === "endpoint",
+			);
+			if (runtimeImages) expect(declared).toBe(true);
+			// Astro 7.1.6 minified output can put createComponent beside its image
+			// components, so every page reaches them and the scan may declare the
 			// endpoint. It errs toward an extra route, never a missing one.
-			const declared = runtimeImages || minify === true;
-			if (declared)
-				expect(manifest.routes.onDemand).toEqual(
-					expect.arrayContaining([
-						expect.objectContaining({
-							pattern: `/docs${imageEndpoint}`,
-							kind: "endpoint",
-						}),
-					]),
-				);
-			else
-				expect(
-					manifest.routes.onDemand.find(
-						(route) => route.pattern === `/docs${imageEndpoint}`,
-					),
-				).toBeUndefined();
+			else if (minify !== true) expect(declared).toBe(false);
 			const gateway = JSON.parse(
 				await readFile(
 					join(output, "yandex-api-gateway.json"),
 					"utf8",
 				),
 			) as { paths: Record<string, unknown> };
-			if (declared)
-				expect(gateway.paths).toHaveProperty(
-					`/docs${imageEndpoint}`,
-				);
-			else
-				expect(gateway.paths).not.toHaveProperty(
-					`/docs${imageEndpoint}`,
-				);
+			expect(
+				Object.hasOwn(gateway.paths, `/docs${imageEndpoint}`),
+			).toBe(declared);
 			// Full compression exercises renamed maps and template literals. Astro 7.1.6
 			// leaves its manifest marker unpatched in that mode; executable coverage
 			// below uses identifier minification with syntax preservation instead.
