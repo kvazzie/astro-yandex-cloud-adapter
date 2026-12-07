@@ -497,6 +497,7 @@ describe("adapter options and routes", () => {
 				...onDemandRoute,
 				origin: "internal" as const,
 				pattern: "/_server-islands/[name]",
+				patternRegex: /^\/_server-islands\/([^/]+?)\/?$/,
 			},
 			html: '<link rel="preload" as="fetch" href="/_server-islands/Card" crossorigin="anonymous">',
 		},
