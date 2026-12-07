@@ -1191,6 +1191,29 @@ describe("Function Artifact mutation plans", () => {
 		},
 	);
 
+	it("bundles a server output whose package scope is the application's package.json", async () => {
+		const f = await fixture();
+		// Astro emits no package.json into the server output; nft traces the
+		// application's one above it for the module type.
+		await rm(new URL("package.json", f.server));
+		await writeFile(
+			new URL("package.json", f.build.config.root),
+			'{"name":"app","type":"module"}',
+		);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					settings,
+					{
+						resolve: () => Promise.reject(new Error("unused")),
+					},
+				),
+			),
+		).resolves.toBeDefined();
+	});
+
 	it("rejects a server file that reads server output by its absolute build path", async () => {
 		const f = await fixture();
 		const data = new URL("data.json", f.server);

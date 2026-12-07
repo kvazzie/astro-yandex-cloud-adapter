@@ -1,6 +1,13 @@
 import { realpath, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { isAbsolute, join, relative, sep } from "node:path";
+import {
+	basename,
+	dirname,
+	isAbsolute,
+	join,
+	relative,
+	sep,
+} from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { PackageJson } from "pkg-types";
 import {
@@ -59,6 +66,15 @@ export async function planPackageFiles(
 	});
 	const outsideServer = (file: string) => {
 		const path = relative(server, file);
+		return (
+			path === ".." ||
+			path.startsWith(`..${sep}`) ||
+			isAbsolute(path)
+		);
+	};
+	// Whether the server output lies outside `directory`.
+	const outsideServerOf = (directory: string) => {
+		const path = relative(directory, server);
 		return (
 			path === ".." ||
 			path.startsWith(`..${sep}`) ||
@@ -127,7 +143,18 @@ export async function planPackageFiles(
 		);
 	// Nor does it carry another traced file outside the server output, such as
 	// data a handler reads at runtime.
-	const outside = [...trace.files].filter(outsideServer).sort();
+	const outside = [...trace.files]
+		.filter(
+			(file) =>
+				outsideServer(file) &&
+				// nft traces the package scope of server files for their module
+				// type; the artifact writes its own package.json in its place.
+				!(
+					basename(file) === "package.json" &&
+					!outsideServerOf(dirname(file))
+				),
+		)
+		.sort();
 	if (outside.length)
 		throw new Error(
 			`The Function Artifact loads ${outside.join(", ")} from outside the server output, which the Function Artifact does not deliver. Emit the file into the server output.`,
