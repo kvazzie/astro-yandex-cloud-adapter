@@ -342,8 +342,14 @@ export async function hasRuntimeImageCalls(
 				if (
 					child.type === "CallExpression" &&
 					isSyntaxNode(child.callee) &&
-					typeof child.callee.name === "string" &&
-					functions.has(child.callee.name)
+					((typeof child.callee.name === "string" &&
+						functions.has(child.callee.name)) ||
+						// `const image = (x) => service.getURL(x)` calls the service itself.
+						(child.callee.type === "MemberExpression" &&
+							isSyntaxNode(child.callee.property) &&
+							(child.callee.property.name ??
+								getStaticString(child.callee.property)) ===
+								"getURL"))
 				)
 					functions.add(name);
 			});
