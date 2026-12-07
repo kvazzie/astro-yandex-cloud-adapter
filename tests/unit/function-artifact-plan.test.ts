@@ -1200,7 +1200,8 @@ describe("Function Artifact mutation plans", () => {
 			source:
 				"import { readFileSync } from 'node:fs'; export const data = readFileSync(new URL('../data.json', import.meta.url), 'utf8');",
 			accepted: false,
-			message: /data\.json from outside the server output/,
+			message:
+				/data\.json from outside the server output.*Emit the file into the server output\.$/s,
 		},
 		{
 			loader: "only builtins",
@@ -8544,6 +8545,52 @@ console.log(JSON.stringify(m.helped));`,
 			f.server,
 		);
 		expect([...trace.packages]).toEqual(["ext"]);
+	});
+
+	it("removes a linked server output as the link and keeps its target", async () => {
+		const f = await fixture();
+		const outDir = f.build.config.outDir;
+		const target = new URL("server-target/", outDir);
+		await mkdir(target, { recursive: true });
+		await writeFile(
+			new URL("entry.mjs", target),
+			"export {};\n",
+		);
+		const server = new URL("linked-server/", outDir);
+		await symlink(
+			fileURLToPath(target),
+			fileURLToPath(new URL("linked-server", outDir)),
+			"dir",
+		);
+		const build = {
+			...f.build,
+			config: {
+				...f.build.config,
+				build: { ...f.build.config.build, server },
+			},
+		};
+		const routePlan = {
+			...f.routePlan,
+			routes: f.routePlan.routes.filter(
+				(route) => route.kind === "prerendered",
+			),
+		};
+		const plan = await Effect.runPromise(
+			FunctionArtifact.planPreparation(
+				build,
+				routePlan,
+				settings,
+			),
+		);
+		await Effect.runPromise(
+			FunctionArtifact.applyPreparation(plan),
+		);
+		await expect(
+			lstat(new URL("linked-server", outDir)),
+		).rejects.toMatchObject({ code: "ENOENT" });
+		expect(
+			await readFile(new URL("entry.mjs", target), "utf8"),
+		).toBe("export {};\n");
 	});
 
 	it("keeps a server output that a client directory link's target contains", async () => {
