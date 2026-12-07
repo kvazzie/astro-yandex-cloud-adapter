@@ -106,7 +106,7 @@ export async function planPackageFiles(
 		.sort();
 	if (outside.length)
 		throw new Error(
-			`The Function Artifact loads ${outside.join(", ")} from outside the server output, which the "bundle" dependency strategy does not deliver. Emit the file into the server output or select dependencyStrategy: "install".`,
+			`The Function Artifact loads ${outside.join(", ")} from outside the server output, which the Function Artifact does not deliver. Emit the file into the server output.`,
 		);
 	const packageJson: PackageJson = {
 		private: true,

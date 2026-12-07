@@ -168,21 +168,29 @@ async function inspectRoutes(
 		dot: true,
 		onlyFiles: true,
 	});
-	const clientHtml = new Map(
-		await Promise.all(
-			clientFiles
-				.filter((file) => file.endsWith(".html"))
-				.map(
-					async (file) =>
-						[
-							file,
-							await readFile(
-								join(fileURLToPath(client), file),
-								"utf8",
-							),
-						] as const,
-				),
+	// A fixed number of reads in flight keeps open file descriptors bounded
+	// on sites with many pages.
+	const htmlFiles = clientFiles.filter((file) =>
+		file.endsWith(".html"),
+	);
+	const htmlContents: string[] = [];
+	let nextHtml = 0;
+	await Promise.all(
+		Array.from(
+			{ length: Math.min(16, htmlFiles.length) },
+			async () => {
+				while (nextHtml < htmlFiles.length) {
+					const index = nextHtml++;
+					htmlContents[index] = await readFile(
+						join(fileURLToPath(client), htmlFiles[index]!),
+						"utf8",
+					);
+				}
+			},
 		),
+	);
+	const clientHtml = new Map(
+		htmlFiles.map((file, index) => [file, htmlContents[index]!]),
 	);
 	const evidence = {
 		base: normalizedBase(config.base),

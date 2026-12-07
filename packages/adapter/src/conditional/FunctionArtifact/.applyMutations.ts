@@ -33,10 +33,15 @@ export function applyPreparation(plan: PreparationPlan) {
 						await createDirectory(mutation.root, mutation.path);
 						break;
 					case "removeDirectory":
-						await rm(mutation.path, {
-							recursive: true,
-							force: true,
-						});
+						// Without its trailing separator, a linked output is removed as the
+						// link; rm through "dir/" leaves the link and its target in place.
+						await rm(
+							fileURLToPath(mutation.path).replace(
+								/[\\/]+$/,
+								"",
+							),
+							{ recursive: true, force: true },
+						);
 						break;
 					case "copyFile":
 						await replaceFile(
