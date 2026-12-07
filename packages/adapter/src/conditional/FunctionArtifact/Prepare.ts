@@ -142,10 +142,12 @@ export async function planPackageFiles(
 				outsideServer(file) &&
 				!outsideOf(application, file) &&
 				// nft traces the package scope of server files for their module
-				// type; the artifact writes its own package.json in its place.
+				// type; the artifact writes its own package.json in its place. A
+				// server file that reads the manifest itself still needs it.
 				!(
 					basename(file) === "package.json" &&
-					!outsideServerOf(dirname(file))
+					!outsideServerOf(dirname(file)) &&
+					!trace.requests.has(file)
 				),
 		)
 		.sort();

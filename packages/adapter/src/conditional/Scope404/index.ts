@@ -5,13 +5,18 @@ import type { FunctionArtifactPolicy } from "../FunctionArtifact/.types.ts";
 export function nearestNotFoundScope<
 	T extends { scope: string },
 >(pathname: string, scopes: readonly T[]): T | undefined {
+	// `%c3%a9` and `%C3%A9` spell the same path; decoding would also turn `%2F`
+	// into a segment boundary, so only the escapes' case is normalized.
+	const path = upperEscapes(pathname);
 	return scopes
-		.filter(
-			({ scope }) =>
-				scope === "/" ||
-				pathname === scope ||
-				pathname.startsWith(`${scope}/`),
-		)
+		.filter(({ scope }) => {
+			const prefix = upperEscapes(scope);
+			return (
+				prefix === "/" ||
+				path === prefix ||
+				path.startsWith(`${prefix}/`)
+			);
+		})
 		.sort((a, b) => b.scope.length - a.scope.length)[0];
 }
 
@@ -38,4 +43,10 @@ export async function staticNotFoundResponse(
 		status: 404,
 		headers: { "Content-Type": "text/html; charset=utf-8" },
 	});
+}
+
+function upperEscapes(path: string): string {
+	return path.replace(/%[0-9a-f]{2}/gi, (escape) =>
+		escape.toUpperCase(),
+	);
 }
