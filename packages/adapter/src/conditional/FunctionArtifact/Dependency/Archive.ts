@@ -1,1077 +1,369 @@
 import { createHash } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
-import { isBuiltin } from "node:module";
 import {
-	basename,
 	dirname,
-	extname,
 	isAbsolute,
 	join,
 	posix,
 	relative,
-	resolve,
 	sep,
 } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { open, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
 import { gunzipSync } from "node:zlib";
 
 import pack from "libnpmpack";
-import semver from "semver";
-import { glob } from "tinyglobby";
+import ssri from "ssri";
 
-import {
-	getStaticString,
-	isSyntaxNode,
-	parseModule,
-	staticLocalAssetReference,
-	readIdentifierBindings,
-	staticModuleReference,
-	visitSyntax,
-	type SyntaxNode,
-} from "../../../.emittedModules.ts";
 import type { PlannedFile } from "../.types.ts";
-import {
-	commonJsDirectoryRequest,
-	commonJsExtensions,
-	readRuntimeRequireBindings,
-	type PackageSubpathRequests,
-} from "./ImportSpecifier.ts";
+import { declared } from "./.overrides.ts";
 import type { ResolvedRuntimeDependency } from "./Metadata.ts";
+import type { ModuleRequest, RuntimeTrace } from "./Trace.ts";
+import { readFileText, stripJsonBom } from "./Source.ts";
 import {
-	readInstalledBindingPath,
-	stripJsonBom,
-} from "./Source.ts";
-import type { RegistryVersionMetadata } from "./Registry.ts";
+	satisfiesRequirement,
+	type RegistryVersionMetadata,
+} from "./Registry.ts";
 
-/** Reads npm's gzip-compressed tar entries in memory without extracting paths. */
-function packedFiles(bytes: Buffer): Map<string, Buffer> {
-	const tar = gunzipSync(bytes);
-	const files = new Map<string, Buffer>();
+/** node-tar 6.2.1's maxMetaEntrySize. */
+const MAX_METADATA_SIZE = 1024 * 1024;
+
+/**
+ * Reads npm's tar entries in memory without extracting paths: the regular
+ * files, in archive order, under their full names. npm accepts gzip-compressed
+ * and plain tar archives.
+ */
+function packedEntries(bytes: Buffer): [string, Buffer][] {
+	const tar =
+		bytes[0] === 0x1f && bytes[1] === 0x8b
+			? gunzipSync(bytes)
+			: bytes;
+	const files: [string, Buffer][] = [];
 	const readString = (field: Buffer) =>
 		field.toString("utf8").replace(/\0.*$/s, "");
 	let nextPath: string | undefined;
-	// npm applies a PAX size record to the following entry, as it does a path.
+	// npm applies a PAX size record to the following entry, as it does a path;
+	// node-tar keeps it, merged with later metadata, until a non-metadata entry.
 	let nextSize: number | undefined;
+	// A global PAX header's size applies to every later entry; its path does
+	// not, as node-tar 6.2.1 skips it.
+	let globalSize: number | undefined;
+	// node-tar ends the archive at two zero blocks in a row and reads on past
+	// a single one.
+	let sawZero = false;
 	for (let offset = 0; offset + 512 <= tar.length;) {
 		const header = tar.subarray(offset, offset + 512);
-		if (header.every((byte) => byte === 0)) return files;
+		if (header.every((byte) => byte === 0)) {
+			if (sawZero) return files;
+			sawZero = true;
+			offset += 512;
+			continue;
+		}
+		sawZero = false;
+		// node-tar rejects a header whose checksum does not match, counting the
+		// checksum field itself as spaces.
+		const recorded = Number.parseInt(
+			readString(header.subarray(148, 156)).trim(),
+			8,
+		);
+		let sum = 0;
+		for (let index = 0; index < 512; index++)
+			sum += index >= 148 && index < 156 ? 32 : header[index]!;
+		if (recorded !== sum)
+			throw new Error("Invalid npm tarball header checksum.");
 		const sizeField = readString(
 			header.subarray(124, 136),
 		).trim();
-		const size =
-			nextSize ??
-			(/^[0-7]+$/.test(sizeField)
-				? Number.parseInt(sizeField, 8)
-				: NaN);
-		nextSize = undefined;
+		// node-tar also reads a base-256 size, flagged by the first byte's high bit.
+		const rawSize = header.subarray(124, 136);
+		// node-tar reads a directory, including an old-style file entry whose
+		// path ends in "/", as having no body, whatever its size field says.
+		const rawType = header[156];
+		const directory =
+			rawType === 53 ||
+			((rawType === 48 || rawType === 0) &&
+				(
+					nextPath ?? readString(header.subarray(0, 100))
+				).endsWith("/"));
+		// node-tar applies a global PAX size after the entry's own, so it wins.
+		const size = directory
+			? 0
+			: (globalSize ??
+				nextSize ??
+				(rawSize[0]! & 0x80
+					? rawSize[0] === 0x80
+						? rawSize
+								.subarray(1)
+								.reduce((value, byte) => value * 256 + byte, 0)
+						: NaN
+					: /^[0-7]+$/.test(sizeField)
+						? Number.parseInt(sizeField, 8)
+						: NaN));
 		const start = offset + 512;
-		if (!Number.isSafeInteger(size) || start + size > tar.length)
+		// npm rejects an archive cut short inside a body's final block padding.
+		const end = start + Math.ceil(size / 512) * 512;
+		if (!Number.isSafeInteger(size) || end > tar.length)
 			throw new Error("Invalid npm tarball entry size.");
 		const contents = tar.subarray(start, start + size);
-		offset = start + Math.ceil(size / 512) * 512;
+		offset = end;
 		const type = header[156];
-		if (type === 120 || type === 88) {
-			// POSIX extended path metadata
-			for (let i = 0; i < contents.length;) {
-				const space = contents.indexOf(32, i);
-				const length =
-					space > i
-						? Number(contents.toString("ascii", i, space))
-						: NaN;
-				if (
-					!Number.isSafeInteger(length) ||
-					length <= space - i + 1 ||
-					i + length > contents.length
-				)
-					throw new Error("Invalid npm tarball path metadata.");
-				const field = contents.toString(
-					"utf8",
-					space + 1,
-					i + length - 1,
-				);
-				if (field.startsWith("path=")) nextPath = field.slice(5);
-				if (field.startsWith("size=")) {
-					const value = field.slice(5);
-					nextSize = /^\d+$/.test(value) ? Number(value) : NaN;
+		// node-tar skips metadata over 1 MiB; the next entry keeps its own fields.
+		if (
+			size > MAX_METADATA_SIZE &&
+			[120, 88, 103, 76, 78].includes(type!)
+		)
+			continue;
+		if (type === 120 || type === 88 || type === 103) {
+			const global = type === 103;
+			// POSIX extended metadata, for the next entry or, globally, all.
+			// node-tar 6.2.1 reads it line by line and skips any line whose
+			// length prefix does not match, such as trailing NUL padding.
+			for (const line of contents
+				.toString("utf8")
+				.replace(/\n$/, "")
+				.split("\n")) {
+				const length = Number.parseInt(line, 10);
+				if (length !== Buffer.byteLength(line) + 1) continue;
+				const [key, ...value] = line
+					.slice(`${length} `.length)
+					.split("=");
+				// node-tar 6.2.1 reads an all-digit value as a number and stores
+				// `value || null`, so an empty or zero path or size clears the
+				// record and the header's own field applies.
+				if (key === "path" && !global)
+					nextPath = /^0*$/.test(value.join("="))
+						? undefined
+						: value.join("=");
+				if (key === "size") {
+					// An empty size, like a zero one, clears the record (probe).
+					const parsed =
+						value.join("=") === ""
+							? undefined
+							: /^[0-9]+$/.test(value.join("="))
+								? Number(value.join("=")) || undefined
+								: NaN;
+					if (global) globalSize = parsed;
+					else nextSize = parsed;
 				}
-				i += length;
 			}
 			continue;
 		}
-		if (type === 76) {
-			// GNU long name
-			nextPath = readString(contents);
+		if (type === 76 || type === 78) {
+			// GNU long name, in its current (L) or old (N) form; node-tar never
+			// processes an empty one.
+			if (size > 0) nextPath = readString(contents);
 			continue;
 		}
-		const prefix = readString(header.subarray(345, 500));
+		// A GNU long link target names no file, and keeps the records before it.
+		if (type === 75) continue;
+		nextSize = undefined;
+		// Only a POSIX ustar header has a filename prefix; an old GNU header
+		// keeps timestamps there.
+		const prefix =
+			header.toString("latin1", 257, 263) === "ustar\0"
+				? readString(header.subarray(345, 500))
+				: "";
 		const name =
 			nextPath ??
 			[prefix, readString(header.subarray(0, 100))]
 				.filter(Boolean)
 				.join("/");
 		nextPath = undefined;
+		// npm extracts regular ("0", NUL) and contiguous ("7") files; links are
+		// not contents.
+		// node-tar reads a file header whose name ends in "/" as a directory.
 		if (
-			(type === 48 || type === 0) &&
-			name.startsWith("package/")
+			(type === 48 || type === 0 || type === 55) &&
+			!name.endsWith("/")
 		)
-			files.set(name.slice("package/".length), contents);
+			files.push([name, contents]);
 	}
-	throw new Error("Invalid npm tarball end marker.");
+	// node-tar 6.2.1 accepts a clean end after complete entries, with or
+	// without zero blocks; a truncated body fails the size check above.
+	return files;
 }
 
-type ArchiveLookup =
-	"exact" | "import" | "commonjs" | "directory" | "asset";
-type ArchiveRequest = { target: string; lookup: ArchiveLookup };
-type LoaderMode = keyof typeof nodeConditions;
+/** node-tar splits entry names on "/", and on "\\" too only on Windows. */
+const segmentSeparator =
+	process.platform === "win32" ? /[\\/]/ : /\//;
 
-// The Function Artifact uses Node's default runtime loader conditions.
-const nodeConditions = {
-	import: new Set([
-		"node",
-		"node-addons",
-		"module-sync",
-		"import",
-	]),
-	require: new Set([
-		"node",
-		"node-addons",
-		"module-sync",
-		"require",
-	]),
-};
+/**
+ * npm strips the first path component of each entry, whatever its name.
+ * node-tar 6.2.1 then takes an absolute name without its root instead,
+ * keeping every component (probe: //package.json extracts as package.json).
+ */
+function strippedName(name: string): string {
+	// On Windows node-tar turns backslashes into separators before stripping.
+	const normalized =
+		process.platform === "win32"
+			? name.replaceAll("\\", "/")
+			: name;
+	const rootless = normalized.replace(
+		process.platform === "win32" ? /^(?:[a-zA-Z]:)?\/*/ : /^\/+/,
+		"",
+	);
+	return rootless !== normalized
+		? rootless
+		: normalized.split("/").slice(1).join("/");
+}
 
-const unexported = Symbol("unexported package subpath");
-const invalidCapture = Symbol("invalid package subpath capture");
-type ExternalPackageTarget = {
-	specifier: string;
-	binding?: string;
-	request?: ArchiveRequest;
-	missing?: boolean;
-};
-type PackageTarget =
-	| URL
-	| string
-	| ExternalPackageTarget
-	| false
-	| typeof unexported
-	| typeof invalidCapture;
+/** The files npm extracts, by their path inside the package. */
+function packedFiles(bytes: Buffer): Map<string, Buffer> {
+	return extractedFiles(packedEntries(bytes)).files;
+}
 
-async function selectedPackageTarget(
-	target: unknown,
-	conditions: ReadonlySet<string>,
-	resolveTarget: (
-		value: string,
-	) => PackageTarget | Promise<PackageTarget>,
-): Promise<PackageTarget | null | undefined> {
-	if (target === null) return null;
-	if (typeof target === "string") return resolveTarget(target);
-	if (Array.isArray(target)) {
-		let fallback: null | false | undefined = target.length
-			? undefined
-			: null;
-		for (const item of target as unknown[]) {
-			const selected = await selectedPackageTarget(
-				item,
-				conditions,
-				resolveTarget,
-			);
-			if (
-				typeof selected === "string" ||
-				(selected && typeof selected === "object") ||
-				typeof selected === "symbol"
-			)
-				return selected;
-			if (selected !== undefined) fallback = selected;
+/**
+ * The files pacote extracts from tar entries, by their path inside the
+ * package, and whether any entry names a path outside it. pacote renames a
+ * .gitignore to .npmignore unless a .npmignore entry with the same full name
+ * came before it, then strips the first component; a later entry for the
+ * same extracted path replaces an earlier one.
+ */
+function extractedFiles(entries: [string, Buffer][]): {
+	files: Map<string, Buffer>;
+	escapes: boolean;
+} {
+	const files = new Map<string, Buffer>();
+	const ignores = new Set<string>();
+	let escapes = false;
+	for (const [raw, contents] of entries) {
+		// node-tar hands pacote Windows names with "/" separators.
+		const name =
+			process.platform === "win32"
+				? raw.replaceAll("\\", "/")
+				: raw;
+		const base = posix.basename(name);
+		let entry = name;
+		if (base === ".npmignore") ignores.add(name);
+		else if (base === ".gitignore") {
+			entry = name.replace(/\.gitignore$/, ".npmignore");
+			if (ignores.has(entry)) continue;
 		}
-		return fallback;
+		// node-tar 6.2.1 skips a path over 1,024 components before it
+		// normalizes any of them away.
+		if (entry.split("/").length - 1 > 1024) continue;
+		const stripped = strippedName(entry);
+		if (stripped.split(segmentSeparator).includes(".."))
+			escapes = true;
+		const target = extractedPath(stripped);
+		if (target !== undefined) files.set(target, contents);
 	}
-	if (!target || typeof target !== "object") return false;
-	for (const [key, value] of Object.entries(target)) {
-		if (key !== "default" && !conditions.has(key)) continue;
-		const selected = await selectedPackageTarget(
-			value,
-			conditions,
-			resolveTarget,
-		);
-		if (selected !== undefined) return selected;
-	}
-	return undefined;
+	return { files, escapes };
 }
 
-function invalidPackageSegment(path: string): boolean {
-	return path.split(/[/\\]/).some((segment) => {
-		try {
-			return /^(?:\.{1,2}|node_modules)$/i.test(
-				decodeURIComponent(segment),
-			);
-		} catch (error) {
-			if (!(error instanceof URIError)) throw error;
-			return false;
-		}
-	});
+/**
+ * The path npm writes a stripped entry to: lib/./index.js and lib/index.js
+ * name one file. Entries outside the package are not extracted.
+ */
+function extractedPath(path: string): string | undefined {
+	if (path === "" || path.split(segmentSeparator).includes(".."))
+		return undefined;
+	// node-tar 6.2.1 skips a name that still starts with "/" after it strips
+	// the first component, as escaping the extraction folder (probe).
+	if (path.startsWith("/")) return undefined;
+	const normalized = posix.normalize(path);
+	return normalized === "." || posix.isAbsolute(normalized)
+		? undefined
+		: normalized;
 }
 
-function packageTarget(
-	value: string,
-	packageURL: URL,
-	capture?: string,
-	allowExternal = false,
-): PackageTarget {
-	if (!value.startsWith("./"))
-		return allowExternal &&
-			value.length > 0 &&
-			!value.startsWith("../") &&
-			!value.startsWith("/") &&
-			!URL.canParse(value)
-			? capture === undefined
-				? value
-				: value.replaceAll("*", () => capture)
-			: false;
-	if (invalidPackageSegment(value.slice(2))) return false;
-	const target = new URL(value, packageURL);
-	if (!target.pathname.startsWith(packageURL.pathname))
-		return false;
-	// Node's target arrays only catch invalid targets, not invalid subpaths.
-	if (capture !== undefined && invalidPackageSegment(capture))
-		return invalidCapture;
-	return capture === undefined
-		? target
-		: new URL(target.href.replaceAll("*", () => capture));
-}
-
-function packageFilePath(url: URL): string | undefined {
-	if (/%2f|%5c/i.test(url.pathname)) return undefined;
-	try {
-		return fileURLToPath(url);
-	} catch (error) {
-		if (!(
-			error instanceof URIError || error instanceof TypeError
-		))
-			throw error;
-	}
-}
-
-function packagePatterns(keys: readonly string[]) {
-	return keys
-		.flatMap((key) => {
-			const match = /^([^*]*)\*([^*]*)$/.exec(key);
-			return match
-				? [{ key, prefix: match[1]!, suffix: match[2]! }]
-				: [];
-		})
-		.sort(
-			(a, b) =>
-				b.prefix.length - a.prefix.length ||
-				b.key.length - a.key.length,
-		);
-}
-
-function patternMatches(
-	subpath: string,
-	{ prefix, suffix }: { prefix: string; suffix: string },
-): boolean {
-	return (
-		subpath.startsWith(prefix) &&
-		subpath.endsWith(suffix) &&
-		subpath.length > prefix.length + suffix.length
-	);
-}
-
-async function mappedPackageTarget(
-	specifier: string,
-	map: Record<string, unknown>,
-	packageURL: URL,
-	mode: LoaderMode,
-	resolveExternal?: (target: string) => Promise<PackageTarget>,
-): Promise<PackageTarget | null | undefined> {
-	let key = specifier;
-	let capture: string | undefined;
-	if (
-		key.includes("*") ||
-		key.endsWith("/") ||
-		!Object.hasOwn(map, key)
-	) {
-		const match = packagePatterns(Object.keys(map)).find(
-			(pattern) => patternMatches(specifier, pattern),
-		);
-		if (!match) return;
-		key = match.key;
-		capture = specifier.slice(
-			match.prefix.length,
-			specifier.length - match.suffix.length,
-		);
-	}
-	return selectedPackageTarget(
-		map[key],
-		nodeConditions[mode],
-		(value) => {
-			const target = packageTarget(
-				value,
-				packageURL,
-				capture,
-				!!resolveExternal,
-			);
-			return typeof target === "string" && resolveExternal
-				? resolveExternal(target)
-				: target;
-		},
-	);
-}
-
-function packageExportMap(
-	exports: unknown,
-): Record<string, unknown> {
-	if (
-		exports &&
-		typeof exports === "object" &&
-		!Array.isArray(exports) &&
-		Object.keys(exports).some((key) => key.startsWith("."))
-	)
-		return exports as Record<string, unknown>;
-	return { ".": exports };
-}
-
-type PackageScope = {
-	path: string;
-	metadata: Record<string, unknown>;
-};
-
-function barePackageName(specifier: string): string | undefined {
-	return /^(@[^/\\%]+\/[^/\\%]+|[^@./\\%][^/\\%]*)(?=\/|$)/.exec(
-		specifier,
-	)?.[1];
-}
-
-function commonJsLookup(
-	request: string,
-): "commonjs" | "directory" {
-	return commonJsDirectoryRequest(request)
-		? "directory"
-		: "commonjs";
-}
-
-const ordinaryRequire = Symbol("ordinary CommonJS lookup");
-
-async function resolvePrivateImport(
-	specifier: string,
-	scope: PackageScope,
-	mode: LoaderMode,
-	resolveExternal: (
-		target: string,
-		scope: PackageScope,
-		mode: LoaderMode,
-	) => Promise<PackageTarget>,
-) {
-	const { imports, exports, name } = scope.metadata;
-	// Without an imports map, require("#name") falls back to ordinary module lookup.
-	if (mode === "require" && imports == null)
-		return ordinaryRequire;
-	if (
-		specifier === "#" ||
-		specifier.startsWith("#/") ||
-		specifier.endsWith("/") ||
-		!imports ||
-		typeof imports !== "object" ||
-		Array.isArray(imports)
-	)
-		return;
-	const packageURL = pathToFileURL(dirname(scope.path) + sep);
-	return mappedPackageTarget(
-		specifier,
-		imports as Record<string, unknown>,
-		packageURL,
-		mode,
-		async (target) => {
-			if (isBuiltin(target)) return target;
-			if (
-				exports == null ||
-				typeof name !== "string" ||
-				barePackageName(target) !== name
-			)
-				return resolveExternal(target, scope, mode);
-			// Only an invalid self-export lets an enclosing target array try its next item.
-			return (
-				(await mappedPackageTarget(
-					"." + target.slice(name.length),
-					packageExportMap(exports),
-					packageURL,
-					mode,
-				)) ?? unexported
-			);
-		},
-	);
-}
-
-async function manifestEntrypoints(
+/**
+ * Whether an installed folder holds every file of an npm archive, byte for
+ * byte: evidence that the archive supplied it. Files the folder adds, such as
+ * install outputs, are delivered by packing the folder itself. The caller
+ * passes the folder's real path, so a linked folder compares as its source.
+ */
+export async function installedFromArchive(
+	bytes: Buffer,
 	directory: string,
-	manifest: Record<string, unknown>,
-	requests: ReturnType<PackageSubpathRequests["get"]>,
-): Promise<ArchiveRequest[]> {
-	const entries = new Map<string, ArchiveLookup>();
-	const retained: ArchiveRequest[] = [];
-	const packageURL = pathToFileURL(directory + sep);
-	const exportMap = packageExportMap(manifest.exports);
-	const targets: { match: RegExp; url: URL }[] = [];
-	const addExport = (url: URL, key: string) => {
-		const file = packageFilePath(url);
-		if (!file) return;
-		const subpath = url.pathname.slice(
-			packageURL.pathname.length,
-		);
-		if (
-			!key.startsWith("./") ||
-			key.indexOf("*") === -1 ||
-			key.indexOf("*") !== key.lastIndexOf("*") ||
-			!subpath.includes("*")
-		) {
-			entries.set(file, "exact");
-			return;
-		}
-		const parts = subpath
-			.split("*")
-			.map((part) =>
-				decodeURIComponent(part).replace(
-					/[.*+?^{}$()|[\]\\]/g,
-					"\\$&",
-				),
-			);
-		// All target stars substitute the same (possibly nested) subpath.
-		const match = new RegExp(
-			"^" +
-				parts[0] +
-				"([\\s\\S]+?)" +
-				parts.slice(1).join("(?:\\1)") +
-				"$",
-		);
-		targets.push({ match, url });
-	};
-	// Resolve emitted requests directly even if URL normalization hides them from the filename scan.
-	for (const [request, modes] of requests ?? []) {
-		if (manifest.exports == null && request === ".") continue;
-		for (const requestMode of modes) {
-			const mode =
-				requestMode === "resolveImport" ? "import" : requestMode;
-			if (manifest.exports == null && mode === "require") {
-				retained.push({
-					target: resolve(directory, request),
-					lookup: commonJsLookup(request),
-				});
-				continue;
-			}
-			const target =
-				manifest.exports == null
-					? new URL(request, packageURL)
-					: await mappedPackageTarget(
-							request,
-							exportMap,
-							packageURL,
-							mode,
-						);
-			const path =
-				target instanceof URL && packageFilePath(target);
-			// import.meta.resolve returns a URL without loading or reading the file.
-			if (path && requestMode !== "resolveImport")
-				retained.push({
-					target: path,
-					lookup: requestMode === "import" ? "import" : "exact",
-				});
-		}
-	}
-	if (manifest.exports == null) {
-		entries.set(directory, "directory");
-	} else {
-		for (const [key, target] of Object.entries(exportMap)) {
-			const seen = new Set<string>();
-			for (const conditions of Object.values(nodeConditions)) {
-				const selected = await selectedPackageTarget(
-					target,
-					conditions,
-					(value) => packageTarget(value, packageURL),
-				);
-				if (
-					selected instanceof URL &&
-					!seen.has(selected.href)
-				) {
-					seen.add(selected.href);
-					addExport(selected, key);
-				}
-			}
-		}
-	}
-	const bins =
-		typeof manifest.bin === "object" && manifest.bin !== null
-			? (Object.values(manifest.bin) as unknown[])
-			: [manifest.bin];
-	for (const bin of bins)
-		if (typeof bin === "string")
-			entries.set(join(directory, bin), "commonjs");
-
-	if (targets.length) {
-		for (const file of await glob("**/*", {
-			cwd: directory,
-			dot: true,
-			followSymbolicLinks: false,
-			ignore: ["**/node_modules/**"],
-		})) {
-			const path = join(directory, file);
-			for (const { match, url } of targets) {
-				const capture = match.exec(file)?.[1];
-				if (!capture) continue;
-				const spelling = capture
-					.split("/")
-					.map(encodeURIComponent)
-					.join("/");
-				// Exact and narrower exports only block individual request spellings.
-				// URL parsing can normalize other spellings to the same wildcard file.
-				const target = new URL(
-					url.href.replaceAll("*", () => spelling),
-				);
-				if (packageFilePath(target) === path)
-					entries.set(path, "exact");
-			}
-		}
-	}
-	return retained.concat(
-		[...entries].map(([target, lookup]) => ({
-			target,
-			lookup,
-		})),
-	);
-}
-
-function missingPath(error: NodeJS.ErrnoException): boolean {
-	return error.code === "ENOENT" || error.code === "ENOTDIR";
-}
-
-async function statInstalledPath(path: string) {
+): Promise<boolean> {
+	let entries: [string, Buffer][];
 	try {
-		return await stat(path);
-	} catch (error) {
-		if (!missingPath(error as NodeJS.ErrnoException))
-			throw error;
+		entries = packedEntries(bytes);
+	} catch {
+		return false;
 	}
-}
-
-type ArchiveVerification = {
-	directory: string;
-	bytes: Buffer;
-	subpaths: ReturnType<PackageSubpathRequests["get"]>;
-	pending: ArchiveRequest[];
-	visited: Set<string>;
-};
-
-/** Stops before publication filtering can turn a statically linked local runtime file into a missing one. */
-async function verifyLocalRuntimeFiles(
-	{
-		directory,
-		bytes,
-		subpaths,
-		pending,
-		visited,
-	}: ArchiveVerification,
-	location: string,
-	bindings: ReadonlyMap<string, ResolvedRuntimeDependency>,
-	queueDependencyFile: (
-		location: string,
-		request: ArchiveRequest,
-	) => void,
-): Promise<void> {
-	const files = packedFiles(bytes);
-	if (!visited.size) {
-		const manifest = JSON.parse(
-			stripJsonBom(
-				files.get("package.json")?.toString("utf8") ?? "{}",
-			),
-		) as Record<string, unknown>;
-		for (const request of await manifestEntrypoints(
-			directory,
-			manifest,
-			subpaths,
-		))
-			pending.push(request);
-	}
-	const archivePath = (
-		candidate: string,
-	): string | undefined => {
-		const path = relative(directory, candidate);
+	const { files: extracted, escapes } = extractedFiles(entries);
+	// npm extracts nothing outside the package; such an archive is not this
+	// copy's.
+	if (escapes) return false;
+	if (!extracted.has("package.json")) return false;
+	const root = await realpath(directory).catch(() => undefined);
+	if (root === undefined) return false;
+	for (const [path, contents] of extracted) {
+		// npm extracts entries inside the package and never as links, so an
+		// entry that leaves the folder, or reaches outside it, is not its copy.
+		const file = join(root, path);
+		const inside = relative(root, file);
 		if (
-			!path ||
-			path === ".." ||
-			path.startsWith(".." + sep) ||
-			isAbsolute(path)
+			posix.isAbsolute(path) ||
+			path.split(segmentSeparator).includes("..") ||
+			inside === "" ||
+			inside === ".." ||
+			inside.startsWith(`..${sep}`) ||
+			isAbsolute(inside)
 		)
-			return undefined;
-		return path.split(sep).join("/");
-	};
-	const requirePacked = (candidate: string) => {
-		const path = archivePath(candidate)!;
-		const contents = files.get(path);
-		if (contents === undefined)
-			throw new Error(
-				`The npm archive of the local runtime package at ${directory} omits ${path}. Include this file in the package.`,
-			);
-		return contents;
-	};
-	const findFile = async (candidates: readonly string[]) => {
-		for (const candidate of candidates) {
-			const path = archivePath(candidate);
-			if (!path) continue;
-			if (files.has(path)) return candidate;
-			if ((await statInstalledPath(candidate))?.isFile())
-				return candidate;
-		}
-	};
-	const fileCandidates = (base: string) => [
-		base,
-		...commonJsExtensions.map((extension) => base + extension),
-	];
-	const indexCandidates = (base: string) =>
-		commonJsExtensions.map((extension) =>
-			join(base, "index" + extension),
-		);
-	const installedManifests = new Map<
-		string,
-		Promise<Record<string, unknown> | undefined>
-	>();
-	const installedManifest = (location: string) => {
-		let loaded = installedManifests.get(location);
-		if (!loaded) {
-			loaded = readFile(location, "utf8").then(
-				(source) =>
-					JSON.parse(stripJsonBom(source)) as
-						Record<string, unknown> | undefined,
-				(error: NodeJS.ErrnoException) => {
-					if (!missingPath(error)) throw error;
-					return undefined;
-				},
-			);
-			installedManifests.set(location, loaded);
-		}
-		return loaded;
-	};
-	const findDirectoryEntry = async (
-		target: string,
-		find: (
-			candidates: readonly string[],
-		) => Promise<string | undefined>,
-	) => {
-		const manifestPath = join(target, "package.json");
-		const main = (await installedManifest(manifestPath))?.main;
-		if (typeof main === "string" && main) {
-			const entry = resolve(target, main);
-			const candidate = await find([
-				...fileCandidates(entry),
-				...indexCandidates(entry),
-			]);
-			if (candidate) return { candidate, manifestPath };
-		}
-		return { candidate: await find(indexCandidates(target)) };
-	};
-	const resolveExternal = async (
-		specifier: string,
-		scope: PackageScope,
-		mode: LoaderMode,
-	): Promise<PackageTarget> => {
-		const name = barePackageName(specifier);
-		if (!name) return { specifier };
-		const binding = await readInstalledBindingPath(
-			scope.path,
-			name,
-		);
-		if (!binding) return { specifier };
-		const manifest = await installedManifest(
-			join(binding, "package.json"),
-		);
-		const subpath = "." + specifier.slice(name.length);
-		const packageURL = pathToFileURL(binding + sep);
-		if (manifest?.exports == null && subpath === ".") {
-			const { candidate } = await findDirectoryEntry(
-				binding,
-				async (candidates) => {
-					for (const path of candidates)
-						if ((await statInstalledPath(path))?.isFile())
-							return path;
-				},
-			);
-			return {
-				specifier,
-				binding,
-				missing: candidate === undefined,
-				request: candidate
-					? { target: binding, lookup: "directory" }
-					: undefined,
-			};
-		}
-		// Node resolves private targets using package resolution even in require mode.
-		const selected =
-			manifest?.exports == null
-				? new URL(subpath, packageURL)
-				: await mappedPackageTarget(
-						subpath,
-						packageExportMap(manifest.exports),
-						packageURL,
-						mode,
-					);
-		if (!(selected instanceof URL))
-			return selected === false || selected === invalidCapture
-				? selected
-				: unexported;
-		const target = packageFilePath(selected);
-		const stats =
-			target === undefined
-				? undefined
-				: await statInstalledPath(target);
-		// ESM reports a directory-specific error, whereas require reports a missing module.
-		const missing =
-			target !== undefined &&
-			!stats?.isFile() &&
-			!(mode === "import" && stats?.isDirectory());
-		return {
-			specifier,
-			binding,
-			missing,
-			request:
-				target && !missing
-					? {
-							target,
-							lookup: mode === "import" ? "import" : "exact",
-						}
-					: undefined,
-		};
-	};
-	const plannedBinding = (scope: PackageScope, name: string) => {
-		// Search the emitted placement tree from the package scope that will survive.
-		let owner = posix.join(
-			location,
-			posix.dirname(archivePath(scope.path)!),
-		);
-		while (true) {
-			const slot = posix.join(owner, "node_modules", name);
-			if (bindings.has(slot) || owner === ".")
-				return bindings.get(slot);
-			owner = posix.dirname(owner);
-		}
-	};
-	function* scopeManifests(candidate: string) {
-		for (
-			let scope = dirname(candidate);
-			scope === directory || archivePath(scope);
-			scope = dirname(scope)
-		) {
-			if (
-				scope !== directory &&
-				basename(scope) === "node_modules"
-			)
-				break;
-			yield join(scope, "package.json");
-			if (scope === directory) break;
-		}
-	}
-	const sourceScope = async (candidate: string) => {
-		for (const path of scopeManifests(candidate)) {
-			const metadata = await installedManifest(path);
-			if (metadata) return { path, metadata };
-		}
-	};
-	const archivedManifests = new Map<
-		string,
-		Record<string, unknown>
-	>();
-	const archivedScope = (candidate: string) => {
-		for (const path of scopeManifests(candidate)) {
-			const packed = files.get(archivePath(path)!);
-			if (!packed) continue;
-			let metadata = archivedManifests.get(path);
-			if (!metadata) {
-				metadata = JSON.parse(
-					stripJsonBom(packed.toString("utf8")),
-				) as Record<string, unknown>;
-				archivedManifests.set(path, metadata);
-			}
-			return { path, metadata };
-		}
-	};
-	const moduleType = (metadata?: Record<string, unknown>) =>
-		metadata?.type === "module" || metadata?.type === "commonjs"
-			? metadata.type
-			: undefined;
-	const selectedModuleType = async (candidate: string) => {
-		const installed = await sourceScope(candidate);
-		const type = moduleType(installed?.metadata);
-		if (
-			installed &&
-			type !== moduleType(archivedScope(candidate)?.metadata)
+			return false;
+		const real = await realpath(file).catch(() => undefined);
+		if (real === undefined || real !== file) return false;
+		// npm extracts regular files; one non-blocking handle checks and reads
+		// the file, so a pipe or device swapped in after a check cannot block.
+		const installed = await open(
+			real,
+			constants.O_RDONLY | (constants.O_NONBLOCK ?? 0),
 		)
-			requirePacked(installed.path);
-		return type;
-	};
-	const targetIdentity = (
-		target: Awaited<ReturnType<typeof resolvePrivateImport>>,
-	) => {
-		if (target instanceof URL) return target.href;
-		if (target && typeof target === "object")
-			return JSON.stringify(target);
-		return target ?? null;
-	};
-	while (pending.length) {
-		const { target, lookup } = pending.pop()!;
-		const key = JSON.stringify([target, lookup]);
-		if (visited.has(key)) continue;
-		visited.add(key);
-		if (
-			(lookup === "import" ||
-				lookup === "exact" ||
-				lookup === "commonjs") &&
-			target !== directory &&
-			!archivePath(target) &&
-			!target.split(sep).includes("node_modules")
-		) {
-			for (const outside of lookup === "commonjs"
-				? fileCandidates(target)
-				: [target])
-				if ((await statInstalledPath(outside))?.isFile())
-					throw new Error(
-						`The local runtime package at ${directory} loads ${outside}, which is outside the package and absent from its npm archive. Move the file into the package or depend on its own package.`,
-					);
-			continue;
-		}
-		let candidate =
-			lookup === "directory"
-				? undefined
-				: await findFile(
-						lookup === "commonjs"
-							? fileCandidates(target)
-							: [target],
-					);
-		let directoryManifest: string | undefined;
-		if (
-			!candidate &&
-			(lookup === "commonjs" || lookup === "directory") &&
-			(target === directory || archivePath(target))
-		) {
-			const entry = await findDirectoryEntry(target, findFile);
-			candidate = entry.candidate;
-			directoryManifest = entry.manifestPath;
-		}
-		if (!candidate) {
-			if (
-				lookup === "import" &&
-				(await statInstalledPath(target))?.isDirectory() &&
-				resolve(target) !== resolve(directory)
-			) {
-				const relativeTarget = archivePath(target);
-				if (
-					!relativeTarget ||
-					![...files.keys()].some((path) =>
-						path.startsWith(relativeTarget + "/"),
-					)
-				)
-					throw new Error(
-						`The npm archive of the local runtime package at ${directory} omits directory ${relativeTarget ?? target}. Include a file in this directory to preserve Node's directory import error.`,
-					);
-			}
-			continue;
-		}
-		const contents = requirePacked(candidate);
-		if (lookup === "asset") continue;
-		if (directoryManifest) requirePacked(directoryManifest);
-		const extension = extname(candidate);
-		// The CommonJS loader runs a file with an unregistered extension as JavaScript.
-		const unregistered =
-			lookup === "commonjs" &&
-			![".js", ".mjs", ".cjs", ".json", ".node", ""].includes(
-				extension,
-			);
-		if (
-			!unregistered &&
-			!["", ".js", ".mjs", ".cjs"].includes(extension)
-		)
-			continue;
-		const format =
-			extension === ".mjs"
-				? "module"
-				: extension === ".cjs"
-					? "commonjs"
-					: unregistered
-						? undefined
-						: await selectedModuleType(candidate);
-		const source = contents.toString("utf8");
-		let syntax: SyntaxNode;
-		try {
-			try {
-				syntax = parseModule(source, format ?? "commonjs");
-			} catch (error) {
-				if (format || !(error instanceof SyntaxError))
-					throw error;
-				syntax = parseModule(source);
-			}
-		} catch (error) {
-			if (!(error instanceof SyntaxError)) throw error;
-			continue;
-		}
-		const url = pathToFileURL(candidate);
-		const addLocalReference = (
-			reference: string,
-			lookup: "import" | "asset",
-		) => {
-			try {
-				const path = packageFilePath(new URL(reference, url));
-				if (path) pending.push({ target: path, lookup });
-			} catch (error) {
-				if (!(
-					error instanceof URIError || error instanceof TypeError
-				))
-					throw error;
-			}
-		};
-		const privateImports: {
-			specifier: string;
-			mode: keyof typeof nodeConditions;
-		}[] = [];
-		let isRuntimeRequire:
-			ReturnType<typeof readRuntimeRequireBindings> | undefined;
-		let bindingOf:
-			ReturnType<typeof readIdentifierBindings> | undefined;
-		visitSyntax(syntax, (node) => {
-			const module = staticModuleReference(node);
-			if (module?.startsWith("."))
-				addLocalReference(module, "import");
-			if (module?.startsWith("#"))
-				privateImports.push({
-					specifier: module,
-					mode: "import",
-				});
-			bindingOf ??= readIdentifierBindings(syntax);
-			const asset = staticLocalAssetReference(node, bindingOf);
-			if (asset !== undefined) addLocalReference(asset, "asset");
-			if (
-				node.type !== "CallExpression" ||
-				!isSyntaxNode(node.callee) ||
-				node.callee.name !== "require" ||
-				!Array.isArray(node.arguments)
-			)
-				return;
-			const reference = getStaticString(node.arguments[0]);
-			if (
-				reference === undefined ||
-				!(reference.startsWith(".") || reference.startsWith("#"))
-			)
-				return;
-			isRuntimeRequire ??= readRuntimeRequireBindings(
-				syntax,
-				syntax.sourceType === "script",
-			);
-			if (!isRuntimeRequire(node.callee)) return;
-			if (reference.startsWith("#")) {
-				privateImports.push({
-					specifier: reference,
-					mode: "require",
-				});
-			} else if (
-				reference === "." ||
-				reference === ".." ||
-				reference.startsWith("./") ||
-				reference.startsWith("../")
-			) {
-				pending.push({
-					target: resolve(dirname(candidate), reference),
-					lookup: commonJsLookup(reference),
-				});
-			}
-		});
-		if (privateImports.length) {
-			const scope = await sourceScope(candidate);
-			if (!scope) continue;
-			const archived = archivedScope(candidate);
-			for (const { specifier, mode } of privateImports) {
-				const selected = await resolvePrivateImport(
-					specifier,
-					scope,
-					mode,
-					resolveExternal,
-				);
-				const packed =
-					archived &&
-					(await resolvePrivateImport(
-						specifier,
-						archived,
-						mode,
-						resolveExternal,
-					));
-				if (targetIdentity(selected) !== targetIdentity(packed))
-					requirePacked(scope.path);
-				if (selected instanceof URL) {
-					const path = packageFilePath(selected);
-					if (path)
-						pending.push({
-							target: path,
-							lookup: mode === "import" ? "import" : "exact",
-						});
-				} else if (selected && typeof selected === "object") {
-					const {
-						specifier: target,
-						binding,
-						request,
-					} = selected;
-					const name = barePackageName(target);
-					if (!name)
-						throw new Error(
-							`Cannot verify private dependency ${target} in ${scope.path}.`,
-						);
-					const planned = plannedBinding(
-						archived ?? scope,
-						name,
-					);
-					if (selected.missing && !planned) continue;
-					const bundledManifest =
-						binding &&
-						archivePath(join(binding, "package.json"));
-					const bundled =
-						!!bundledManifest && files.has(bundledManifest);
-					if (
-						binding
-							? planned?.installedDirectory !== binding &&
-								!bundled
-							: archived?.path !== scope.path
-					)
-						throw new Error(
-							`The Function Artifact cannot preserve private dependency "${name}" from ${scope.path}. Declare it as a runtime dependency.`,
-						);
-					if (
-						request &&
-						planned?.localDirectory &&
-						planned.localDirectory === binding
-					)
-						queueDependencyFile(planned.location, request);
-					else if (request && bundled) pending.push(request);
+			.then(async (handle) => {
+				try {
+					return (await handle.stat()).isFile()
+						? await handle.readFile()
+						: undefined;
+				} finally {
+					await handle.close();
 				}
-			}
-		}
+			})
+			// A file that cannot be opened, checked or read is not this copy's.
+			.catch(() => undefined);
+		if (!installed?.equals(contents)) return false;
+	}
+	return true;
+}
+
+/** Packs a local folder as npm does when it installs a copy of it. */
+export function packLocalDirectory(
+	directory: string,
+): Promise<Buffer> {
+	return pack(directory, { ignoreScripts: true });
+}
+
+/** Reads the package.json of an npm tarball without extracting it. */
+export function readPackedManifest(
+	bytes: Buffer,
+): { name?: unknown; version?: unknown } | undefined {
+	try {
+		const manifest = packedFiles(bytes).get("package.json");
+		const parsed: unknown = manifest
+			? JSON.parse(stripJsonBom(manifest.toString("utf8")))
+			: undefined;
+		// A manifest is a JSON object; null or an array names no package.
+		return parsed !== null &&
+			typeof parsed === "object" &&
+			!Array.isArray(parsed)
+			? (parsed as { name?: unknown; version?: unknown })
+			: undefined;
+	} catch {
+		return undefined;
 	}
 }
 
-/** Lists required peers of the bundled tree that its tarball does not provide. */
+/** Lists peers of the bundled tree that its tarball does not provide. */
 export function externalBundledPeers(
 	bytes: Buffer,
 	integrity?: string,
 ) {
-	if (integrity) {
-		const expected = integrity.split(/\s+/).some((token) => {
-			const match =
-				/^(sha1|sha256|sha384|sha512)-([^?]+)(?:\?.*)?$/.exec(
-					token,
-				);
-			return (
-				match &&
-				createHash(match[1]!).update(bytes).digest("base64") ===
-					match[2]
-			);
-		});
-		if (!expected)
-			throw new Error(
-				"Integrity mismatch inspecting the bundled npm tarball.",
-			);
-	}
+	// npm checks only the strongest listed algorithm, so a weaker match is not enough.
+	if (integrity && !ssri.checkData(bytes, integrity))
+		throw new Error(
+			"Integrity mismatch inspecting the bundled npm tarball.",
+		);
 	const manifests = new Map<string, RegistryVersionMetadata>();
 	for (const [name, contents] of packedFiles(bytes))
 		if (
@@ -1085,43 +377,66 @@ export function externalBundledPeers(
 					stripJsonBom(contents.toString("utf8")),
 				) as RegistryVersionMetadata,
 			);
-	const required: {
+	const external: {
 		child: string;
 		name: string;
 		range: string;
+		optional: boolean;
 	}[] = [];
 	for (const [child, metadata] of manifests)
 		for (const [name, range] of Object.entries(
 			metadata.peerDependencies ?? {},
 		)) {
-			if (metadata.peerDependenciesMeta?.[name]?.optional)
+			// npm replaces a peer edge with an ordinary one of the same name.
+			if (
+				Object.hasOwn(metadata.dependencies ?? {}, name) ||
+				Object.hasOwn(metadata.optionalDependencies ?? {}, name)
+			)
 				continue;
-			let scope = child;
-			let version: string | undefined;
+			// npm looks for a peer beside the child, never in its own
+			// node_modules (Arborist's PEER LOCAL edge is unsatisfied).
+			let scope =
+				/^(.*?)\/?node_modules\/(?:@[^/]+\/)?[^/]+$/.exec(
+					child,
+				)?.[1] || ".";
+			let provider: RegistryVersionMetadata | undefined;
 			while (true) {
-				version = manifests.get(
+				provider = manifests.get(
 					posix.join(scope, "node_modules", name),
-				)?.version;
-				if (version || scope === ".") break;
+				);
+				if (provider?.version || scope === ".") break;
 				scope = posix.dirname(scope);
 			}
+			const version = provider?.version;
 			if (
 				version &&
-				range !== "*" &&
-				!semver.satisfies(version, range)
+				!satisfiesRequirement(name, range, {
+					name: (provider as { name?: string }).name,
+					version,
+				})
 			)
 				throw new Error(
-					`Bundled ${child} requires ${name}@${range}, but its archive supplies ${version}.`,
+					`Bundled ${child} requires ${name}@${range}, but its archive supplies ${(provider as { name?: string }).name ?? name}@${version}.`,
 				);
-			if (!version) required.push({ child, name, range });
+			// A provider outside the archive must match too; only an optional
+			// peer may have none.
+			if (!version)
+				external.push({
+					child,
+					name,
+					range,
+					optional:
+						declared(metadata.peerDependenciesMeta, name)
+							?.optional === true,
+				});
 		}
-	return required;
+	return external;
 }
 
 /** Packs exact local package files without lifecycle scripts or artifact writes. */
 export async function planLocalArchives(
 	graph: ResolvedRuntimeDependency[],
-	requests: PackageSubpathRequests,
+	trace: Pick<RuntimeTrace, "files" | "parents" | "requests">,
 ): Promise<{
 	dependencies: ResolvedRuntimeDependency[];
 	files: PlannedFile[];
@@ -1129,25 +444,46 @@ export async function planLocalArchives(
 	const files = new Map<string, PlannedFile>();
 	const packed = new Map<
 		string,
-		{
-			resolved: string;
-			integrity: string;
-			bytes: Buffer;
-		}
+		{ resolved: string; integrity: string; bytes: Buffer }
 	>();
-	const verification = new Map<string, ArchiveVerification>();
 	const dependencies: ResolvedRuntimeDependency[] = [];
-	const bindings = new Map(
-		graph.map((dependency) => [dependency.location, dependency]),
+	// Every archive checks the same traced paths; resolve each once per plan.
+	const realpaths = new Map<string, Promise<string>>();
+	const canonical = (path: string) => {
+		let real = realpaths.get(path);
+		if (!real) {
+			real = realpath(path).catch(() => path);
+			realpaths.set(path, real);
+		}
+		return real;
+	};
+	// Files of other artifact packages are delivered and verified with their own package.
+	const packages: PlannedPackage[] = graph.map(
+		({
+			name,
+			location,
+			localDirectory,
+			installedDirectory,
+			inBundle,
+		}) => ({
+			name,
+			location,
+			roots: [localDirectory, installedDirectory].filter(
+				(directory): directory is string =>
+					directory !== undefined,
+			),
+			...(inBundle ? { inBundle } : {}),
+		}),
 	);
 	for (const dependency of graph) {
-		if (!dependency.localDirectory) {
+		const directory = dependency.localDirectory;
+		if (!directory) {
 			dependencies.push(dependency);
 			continue;
 		}
-		let archive = packed.get(dependency.localDirectory);
+		let archive = packed.get(directory);
 		if (!archive) {
-			const bytes = await pack(dependency.localDirectory, {
+			const bytes = await pack(directory, {
 				ignoreScripts: true,
 			});
 			const path = `.yandex/dependencies/${createHash("sha256").update(bytes).digest("hex")}.tgz`;
@@ -1157,39 +493,455 @@ export async function planLocalArchives(
 				integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
 				bytes,
 			};
-			packed.set(dependency.localDirectory, archive);
+			packed.set(directory, archive);
+			await verifyTracedFilesArePacked(
+				directory,
+				graph
+					.filter(
+						({ localDirectory }) => localDirectory === directory,
+					)
+					.map(({ location }) => location),
+				bytes,
+				trace,
+				packages,
+				canonical,
+			);
 		}
-		const { bytes, resolved, integrity } = archive;
+		const { resolved, integrity } = archive;
 		dependencies.push({ ...dependency, resolved, integrity });
-		verification.set(dependency.location, {
-			directory: dependency.localDirectory,
-			bytes,
-			subpaths:
-				dependency.location === `node_modules/${dependency.name}`
-					? requests.get(dependency.name)
-					: undefined,
-			pending: [],
-			visited: new Set(),
-		});
-	}
-	const work = new Set(verification.keys());
-	const queueDependencyFile = (
-		location: string,
-		request: ArchiveRequest,
-	) => {
-		const archive = verification.get(location)!;
-		archive.pending.push(request);
-		work.add(location);
-	};
-	// Private targets can add requests to an archive already visited in graph order.
-	for (const location of work) {
-		work.delete(location);
-		await verifyLocalRuntimeFiles(
-			verification.get(location)!,
-			location,
-			bindings,
-			queueDependencyFile,
-		);
 	}
 	return { dependencies, files: [...files.values()] };
+}
+
+interface PlannedPackage {
+	name: string;
+	location: string;
+	roots: string[];
+	/** Delivered inside the archive of the package that bundles it. */
+	inBundle?: boolean;
+}
+
+/** Node's lookup of a bare package name from an emitted package location. */
+function emittedBinding(
+	packages: readonly PlannedPackage[],
+	from: string,
+	name: string,
+	// The copies a require passed on its way to the one that held its file.
+	passed: readonly string[] = [],
+): string | undefined {
+	const locations = new Set(
+		packages
+			.filter(
+				({ roots }) =>
+					!roots.some((root) => passed.includes(root)),
+			)
+			.map(({ location }) => location),
+	);
+	// Node probes every parent folder, skipping folders named node_modules,
+	// and takes the first slot that exists and can load the request.
+	let scope = from === "." ? "" : from;
+	while (true) {
+		if (posix.basename(scope) !== "node_modules") {
+			const candidate = posix.join(scope, "node_modules", name);
+			if (locations.has(candidate)) return candidate;
+		}
+		if (scope === "") return undefined;
+		const parent = posix.dirname(scope);
+		scope = parent === "." ? "" : parent;
+	}
+}
+
+/** Every file the trace reached inside a local package must be in its npm archive. */
+async function verifyTracedFilesArePacked(
+	directory: string,
+	emittedAt: readonly string[],
+	bytes: Buffer,
+	{
+		files,
+		parents,
+		requests,
+	}: Pick<RuntimeTrace, "files" | "parents" | "requests">,
+	packages: readonly PlannedPackage[],
+	canonical: (path: string) => Promise<string>,
+): Promise<void> {
+	const archived = packedFiles(bytes);
+	// Node resolves a package's own name through its exports, from the
+	// loader's nearest manifest, which can be a packed vendored package's.
+	const selfName = (loader: string): string | undefined => {
+		let scope = posix.dirname(
+			toPosix(relative(directory, loader)),
+		);
+		for (;;) {
+			const manifest = archived.get(
+				scope === "." ? "package.json" : `${scope}/package.json`,
+			);
+			if (manifest) {
+				try {
+					const { name, exports } = JSON.parse(
+						stripJsonBom(manifest.toString("utf8")),
+					) as { name?: unknown; exports?: unknown };
+					return typeof name === "string" &&
+						exports !== undefined &&
+						exports !== null
+						? name
+						: undefined;
+				} catch {
+					return undefined;
+				}
+			}
+			if (scope === ".") return undefined;
+			scope = posix.dirname(scope);
+		}
+	};
+	const within = (root: string, file: string) => {
+		const path = relative(root, file);
+		return (
+			path !== "" &&
+			path !== ".." &&
+			!path.startsWith(`..${sep}`) &&
+			!isAbsolute(path)
+		);
+	};
+	const inside = (file: string) => within(directory, file);
+	const toPosix = (path: string) => path.split(sep).join("/");
+	type Owner = PlannedPackage & { inner: string; root: string };
+	// The planned packages that deliver a path. Inside this package, npm pack
+	// delivers its own files and omits links; only a dependency link under
+	// node_modules is delivered with the package it points to.
+	const ownersOf = async (path: string): Promise<Owner[]> => {
+		const real = await canonical(path);
+		const linked =
+			!inside(path) ||
+			relative(directory, path)
+				.split(sep)
+				.includes("node_modules");
+		const owners = packages.flatMap((planned) =>
+			planned.roots
+				.filter(
+					(root) =>
+						root !== directory &&
+						(within(root, path) ||
+							(linked && (root === real || within(root, real)))),
+				)
+				.map((root) => ({
+					...planned,
+					root,
+					// The path inside its owner, where the owner delivers it.
+					inner: toPosix(
+						relative(root, within(root, path) ? path : real),
+					),
+				}))
+				// A package's own node_modules holds other packages, which
+				// deliver their files themselves.
+				.filter(
+					({ inner }) =>
+						!inner.split("/").includes("node_modules"),
+				),
+		);
+		if (!inside(path)) return owners;
+		// The most specific folder delivers a path nested in several packages.
+		const longest = Math.max(
+			0,
+			...owners.map(({ root }) => root.length),
+		);
+		return owners.filter(({ root }) => root.length === longest);
+	};
+	// Where a path load reaches from the package emitted at `from`: Node
+	// resolves the loader's own relative request from where the artifact places
+	// the loader, through folder names the source path may not share, such as a
+	// linked package's source folder. A request without the extension or index
+	// that Node adds still names the file.
+	const reachesFrom = async (
+		parent: string,
+		request: { path: string; relative?: string },
+		from: string,
+		expected: string,
+		manifestIn: (folder: string) => Promise<string | undefined>,
+	): Promise<boolean> => {
+		const requested =
+			request.relative === undefined
+				? posix.join(
+						from,
+						toPosix(relative(directory, request.path)),
+					)
+				: posix.normalize(
+						posix.join(
+							posix.dirname(
+								posix.join(
+									from,
+									toPosix(relative(directory, parent)),
+								),
+							),
+							request.relative,
+						),
+					);
+		// require adds only these extensions, to a request and to a main.
+		const names = (candidate: string) =>
+			candidate === expected ||
+			(expected.startsWith(candidate) &&
+				/^(?:\/index)?\.(?:js|json|node)$/.test(
+					expected.slice(candidate.length),
+				));
+		// A trailing slash names the folder alone, never a sibling file.
+		const reached = requested.replace(/\/$/, "");
+		if (
+			reached === requested
+				? names(reached)
+				: expected.startsWith(`${reached}/`) && names(reached)
+		)
+			return true;
+		// require loads a folder through its own package.json main first.
+		// It can name a file outside that folder.
+		const manifest = await manifestIn(reached);
+		if (manifest === undefined) return false;
+		try {
+			const { main } = JSON.parse(stripJsonBom(manifest)) as {
+				main?: unknown;
+			};
+			if (typeof main !== "string" || main === "") return false;
+			// Node resolves the main as a path, which drops a trailing "/", then
+			// tries it as a file, with extensions, and as a folder's index.
+			return names(
+				posix
+					.normalize(posix.join(reached, main))
+					.replace(/\/+$/, ""),
+			);
+		} catch {
+			return false;
+		}
+	};
+	// The package.json of a folder the artifact holds. This package's own
+	// folders are as its archive packs them; another package's are as it is
+	// installed, since the planner pins an installed registry copy only as the
+	// registry's own contents, and delivers a local or patched package from
+	// this folder.
+	const manifestAt =
+		(from: string) =>
+		async (folder: string): Promise<string | undefined> => {
+			const innerOf = (location: string) => {
+				const inner = posix.relative(location, folder);
+				return inner === ".." || inner.startsWith("../")
+					? undefined
+					: inner;
+			};
+			const own = innerOf(from);
+			const packed =
+				own === undefined
+					? undefined
+					: archived.get(
+							own === ""
+								? "package.json"
+								: `${own}/package.json`,
+						);
+			if (packed) return packed.toString("utf8");
+			const deliverer = packages
+				.filter(
+					({ location }) =>
+						location !== from && innerOf(location) !== undefined,
+				)
+				.sort(
+					(a, b) => b.location.length - a.location.length,
+				)[0];
+			const inner = deliverer && innerOf(deliverer.location);
+			// A folder in this package that its archive omits is not there.
+			if (
+				inner === undefined ||
+				(own !== undefined &&
+					deliverer!.location.length < from.length) ||
+				inner.split("/").includes("node_modules")
+			)
+				return undefined;
+			for (const root of deliverer!.roots) {
+				const text = await readFileText(
+					join(root, inner, "package.json"),
+				).catch(() => undefined);
+				if (text !== undefined) return text;
+			}
+			return undefined;
+		};
+	const everyLocation = async (
+		check: (from: string) => Promise<boolean>,
+	) => (await Promise.all(emittedAt.map(check))).every(Boolean);
+	const leavingPathLoad = (file: string) =>
+		new Error(
+			`The local runtime package at ${directory} loads ${file} through a relative path that leaves the package, and the installed package does not reach it that way. Load it by a path inside the package.`,
+		);
+	const fixedPathLoad = (file: string) =>
+		new Error(
+			`The local runtime package at ${directory} loads ${file} by its absolute build path, which the deployed artifact does not have. Load it relative to the module, such as with __dirname or import.meta.url.`,
+		);
+	for (const file of files) {
+		const owners = await ownersOf(file);
+		if (inside(file) && owners.length === 0) {
+			const archivedPath = toPosix(relative(directory, file));
+			if (!archived.has(archivedPath))
+				throw new Error(
+					`The npm archive of the local runtime package at ${directory} omits ${archivedPath}. Include this file in the package.`,
+				);
+			const real = await canonical(file);
+			for (const parent of parents.get(file) ?? []) {
+				if (!inside(parent)) continue;
+				for (const request of requests
+					.get(real)
+					?.get(await canonical(parent)) ?? []) {
+					// A fixed lookup base fails after deployment, by name too.
+					if (request.fixed) throw fixedPathLoad(file);
+					if (!("path" in request)) continue;
+					if (
+						!(await everyLocation((from) =>
+							reachesFrom(
+								parent,
+								request,
+								from,
+								posix.join(from, archivedPath),
+								manifestAt(from),
+							),
+						))
+					)
+						throw leavingPathLoad(file);
+				}
+			}
+			continue;
+		}
+		// Only this package's own files load through its archive, including a
+		// vendored file it packs that another planned package also holds.
+		const loaders: string[] = [];
+		for (const parent of parents.get(file) ?? [])
+			if (
+				inside(parent) &&
+				((await ownersOf(parent)).length === 0 ||
+					archived.has(toPosix(relative(directory, parent))))
+			)
+				loaders.push(parent);
+		if (loaders.length === 0) continue;
+		if (owners.length === 0)
+			throw new Error(
+				`The local runtime package at ${directory} loads ${file}, which is outside the package and absent from its npm archive. Move the file into the package or depend on its own package.`,
+			);
+		const real = await canonical(file);
+		const recordedFor = async (parent: string) =>
+			requests.get(real)?.get(await canonical(parent)) ?? [];
+		// Node reaches the file the way each loader asked for it: a package
+		// lookup must find its owner, and a path must keep its layout.
+		for (const parent of loaders) {
+			const recorded = await recordedFor(parent);
+			// nft adds an owner's manifest, and the link to its folder, for Node's
+			// package lookup with no request from the loader; the files loaded
+			// through that folder carry their own requests and are checked below.
+			if (
+				recorded.length === 0 &&
+				owners.some(
+					({ inner }) =>
+						inner === "package.json" || inner === "",
+				)
+			)
+				continue;
+			// A file nft emits without a recorded request is checked by path.
+			const checks: readonly ModuleRequest[] = recorded.length
+				? recorded
+				: [{ path: file }];
+			// A package this one bundles ships in this archive, under its own
+			// packing rules, so the archive must hold the file it loads.
+			if (
+				inside(file) &&
+				owners.some(
+					({ inBundle, root }) =>
+						inBundle && within(directory, root),
+				) &&
+				!archived.has(toPosix(relative(directory, file)))
+			)
+				throw new Error(
+					`The npm archive of the local runtime package at ${directory} omits ${toPosix(relative(directory, file))}, which a package it bundles holds. Include this file in that package.`,
+				);
+			for (const request of checks) {
+				// The artifact relocates the package, so a load that names the
+				// build machine's path cannot reach the file after deployment.
+				if (request.fixed) throw fixedPathLoad(file);
+				if ("name" in request) {
+					// A self-reference loads the file from this package's archive,
+					// which must hold it.
+					if (request.name === selfName(parent)) {
+						const target = toPosix(relative(directory, file));
+						if (inside(file) && archived.has(target)) continue;
+						throw new Error(
+							`The npm archive of the local runtime package at ${directory} omits ${target}. Include this file in the package.`,
+						);
+					}
+					// Node starts the lookup at the loader's folder, or at the
+					// declaring package's for an imports-map target, wherever the
+					// artifact places this package.
+					const lookup = toPosix(
+						relative(directory, request.from ?? dirname(parent)),
+					);
+					const found = (from: string) =>
+						owners.some(
+							(owner) =>
+								emittedBinding(
+									packages,
+									lookup === "" ||
+										lookup === ".." ||
+										lookup.startsWith("../") ||
+										posix.isAbsolute(lookup)
+										? from
+										: posix.join(from, lookup),
+									request.name,
+									request.passed,
+								) === owner.location,
+						);
+					if (!emittedAt.every(found))
+						throw new Error(
+							`The local runtime package at ${directory} imports "${request.name}", but the artifact places ${file} where that import cannot reach it.`,
+						);
+					continue;
+				}
+				const requested = request.path;
+				const deliverers = await ownersOf(requested);
+				if (inside(requested)) {
+					// This package's archive delivers the file at the requested
+					// path, whichever package also holds it. npm pack omits links,
+					// so a path through one is not delivered.
+					const archivedPath = toPosix(
+						relative(directory, requested),
+					);
+					if (archived.has(archivedPath)) {
+						if (
+							!(await everyLocation((from) =>
+								reachesFrom(
+									parent,
+									request,
+									from,
+									posix.join(from, archivedPath),
+									manifestAt(from),
+								),
+							))
+						)
+							throw leavingPathLoad(file);
+						continue;
+					}
+					if (deliverers.length === 0)
+						throw new Error(
+							`The npm archive of the local runtime package at ${directory} omits ${archivedPath}. Include this file in the package.`,
+						);
+				}
+				const kept = async (from: string) =>
+					(
+						await Promise.all(
+							deliverers.map((owner) =>
+								reachesFrom(
+									parent,
+									request,
+									from,
+									posix.join(owner.location, owner.inner),
+									manifestAt(from),
+								),
+							),
+						)
+					).some(Boolean);
+				if (!(await everyLocation(kept)))
+					throw new Error(
+						`The local runtime package at ${directory} loads ${file}, but the artifact places its package where that load cannot reach it. Depend on that package by name instead of a relative path.`,
+					);
+			}
+		}
+	}
 }

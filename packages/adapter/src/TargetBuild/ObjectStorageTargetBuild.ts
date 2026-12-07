@@ -61,7 +61,7 @@ export const make = (
 		generateArtifacts(build) {
 			return completeBuild<
 				| Errors.UnsupportedTargetRouteError
-				| Routes.Errors.UnsupportedRoute
+				| Errors.UnsupportedRoute
 			>(build, {
 				target: options.target,
 				apiGateway: options.apiGateway,
@@ -81,7 +81,7 @@ export const make = (
 						);
 					if (hasFunction)
 						return Effect.fail(
-							new Routes.Errors.UnsupportedRoute({
+							new Errors.UnsupportedRoute({
 								message:
 									'The object-storage target cannot produce a Function Artifact. Use target "object-storage-functions".',
 							}),

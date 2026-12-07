@@ -2,16 +2,16 @@ import { TargetBuild } from "./.Tag.ts";
 
 import * as Effect from "effect/Effect";
 
-import * as Routes from "../mandatory/ArtifactGeneration/RouteRequirements";
 import * as FunctionArtifact from "../conditional/FunctionArtifact";
 import * as Options from "../Options";
 import { completeBuild } from "../mandatory/ArtifactGeneration";
+import { isNotFoundRoute } from "../mandatory/ArtifactGeneration/RouteRequirements";
 import {
 	assertUserExternals,
 	configureServerBuild,
 	sharpImageService,
 } from "../conditional/FunctionArtifact/BuildConfiguration.ts";
-import { adapter, buildDirectories } from ".";
+import { Errors, adapter, buildDirectories } from ".";
 
 export const make = (
 	options: typeof Options.ObjectStorageCloudFunctionsTargetOptions.Type,
@@ -74,7 +74,7 @@ export const make = (
 									route.origin === "internal"),
 						);
 						if (!options.apiGateway && incompatible.length) {
-							return yield* new Routes.Errors.UnsupportedRoute({
+							return yield* new Errors.UnsupportedRoute({
 								message: `Direct Function URLs support only stateless user-defined endpoints. These required routes need apiGateway: true: ${incompatible.map((route) => route.pattern).join(", ")}.`,
 							});
 						}
@@ -82,10 +82,10 @@ export const make = (
 							(route) =>
 								route.kind === "on-demand" &&
 								route.routeKind === "page" &&
-								/\/404\/?$/.test(route.pattern),
+								isNotFoundRoute(routePlan.base, route.pattern),
 						);
 						if (dynamic404) {
-							return yield* new Routes.Errors.UnsupportedRoute({
+							return yield* new Errors.UnsupportedRoute({
 								message: `Custom 404 page ${dynamic404.pattern} must be prerendered. Add export const prerender = true.`,
 							});
 						}
@@ -96,6 +96,7 @@ export const make = (
 								dependencyStrategy: options.dependencyStrategy,
 								recursive404: options.recursive404,
 								includeLocal: options.includeLocal,
+								includeDependencies: options.includeDependencies,
 							},
 						);
 						return yield* FunctionArtifact.applyPreparation(
