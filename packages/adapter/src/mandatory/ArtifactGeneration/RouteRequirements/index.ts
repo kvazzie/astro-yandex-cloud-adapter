@@ -360,6 +360,19 @@ function notFoundScope(url: string): string {
 	return url.replace(/\/404\/?$/, "") || "/";
 }
 
+/**
+ * Whether a route plan pattern names a 404 page. Astro classifies the route
+ * below the base, so a base ending in `/404` is not itself a 404 page.
+ */
+export function isNotFoundRoute(
+	base: string,
+	pattern: string,
+): boolean {
+	return /\/404\/?$/.test(
+		base === "/" ? pattern : pattern.slice(base.length) || "/",
+	);
+}
+
 /** Whether the Manifest maps a page of this route at `url` as a 404 page. */
 function isNotFoundPage(
 	evidence: Pick<RouteEvidence, "base" | "recursive404">,
@@ -2345,14 +2358,9 @@ export function manifestRoutes(
 			if (route.routeKind === "page")
 				for (const path of route.paths)
 					if (
-						isNotFoundPage(
-							{ base: plan.base, recursive404 },
-							// Classify the route below the base; a base ending in `/404` is not a 404 page.
-							plan.base === "/"
-								? route.pattern
-								: route.pattern.slice(plan.base.length) || "/",
-							path.url,
-						)
+						isNotFoundRoute(plan.base, route.pattern) &&
+						(recursive404 ||
+							notFoundScope(path.url) === plan.base)
 					)
 						notFound.push({
 							scope: notFoundScope(path.url),

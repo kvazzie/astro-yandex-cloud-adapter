@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as FunctionArtifact from "../conditional/FunctionArtifact";
 import * as Options from "../Options";
 import { completeBuild } from "../mandatory/ArtifactGeneration";
+import { isNotFoundRoute } from "../mandatory/ArtifactGeneration/RouteRequirements";
 import {
 	assertUserExternals,
 	configureServerBuild,
@@ -81,7 +82,7 @@ export const make = (
 							(route) =>
 								route.kind === "on-demand" &&
 								route.routeKind === "page" &&
-								/\/404\/?$/.test(route.pattern),
+								isNotFoundRoute(routePlan.base, route.pattern),
 						);
 						if (dynamic404) {
 							return yield* new Errors.UnsupportedRoute({

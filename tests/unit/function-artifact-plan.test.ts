@@ -40,7 +40,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import * as FunctionArtifact from "../../packages/adapter/src/conditional/FunctionArtifact";
 import * as Options from "../../packages/adapter/src/Options";
-import type { RoutePlan } from "../../packages/adapter/src/mandatory/ArtifactGeneration/RouteRequirements";
+import {
+	isNotFoundRoute,
+	type RoutePlan,
+} from "../../packages/adapter/src/mandatory/ArtifactGeneration/RouteRequirements";
 import { hasRuntimeImageCalls } from "../../packages/adapter/src/mandatory/ArtifactGeneration/RuntimeImageRoutes";
 import { hasServerIslandEntries } from "../../packages/adapter/src/mandatory/ArtifactGeneration/index.ts";
 import {
@@ -8632,6 +8635,22 @@ console.log(JSON.stringify(m.helped));`,
 		);
 		expect([...trace.packages]).toEqual(["ext"]);
 	});
+
+	it.each([
+		{ base: "/", pattern: "/404", expected: true },
+		{ base: "/", pattern: "/blog/404/", expected: true },
+		{ base: "/docs", pattern: "/docs/404", expected: true },
+		{ base: "/404", pattern: "/404/404", expected: true },
+		// The index page of a base ending in `/404` is not a 404 page.
+		{ base: "/404", pattern: "/404", expected: false },
+		{ base: "/404", pattern: "/404/", expected: false },
+		{ base: "/docs", pattern: "/docs/about", expected: false },
+	])(
+		"classifies $pattern below the base $base as a 404 route: $expected",
+		({ base, pattern, expected }) => {
+			expect(isNotFoundRoute(base, pattern)).toBe(expected);
+		},
+	);
 
 	it("removes a linked server output as the link and keeps its target", async () => {
 		const f = await fixture();
