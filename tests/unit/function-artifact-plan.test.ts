@@ -1211,6 +1211,33 @@ describe("Function Artifact mutation plans", () => {
 		).resolves.toBeDefined();
 	});
 
+	it("bundles a server output that reads a runtime environment file outside the application", async () => {
+		const f = await fixture();
+		// A bundled libc probe reads system files such as /usr/bin/ldd.
+		const environment = await mkdtemp(
+			join(tmpdir(), "astro-function-env-"),
+		);
+		directories.push(environment);
+		const probe = join(environment, "ldd");
+		await writeFile(probe, "#!/bin/sh\n");
+		await writeFile(
+			new URL("index.js", f.server),
+			`import { readFileSync } from "node:fs"; export const libc = () => readFileSync(${JSON.stringify(probe)}, "utf8");${f.index}`,
+		);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					settings,
+					{
+						resolve: () => Promise.reject(new Error("unused")),
+					},
+				),
+			),
+		).resolves.toBeDefined();
+	});
+
 	it("rejects a server file that reads server output by its absolute build path", async () => {
 		const f = await fixture();
 		const data = new URL("data.json", f.server);
