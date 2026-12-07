@@ -90,8 +90,13 @@ export async function hasRuntimeImageCalls(
 						node.type === "VariableDeclarator" &&
 						isSyntaxNode(node.id) &&
 						typeof node.id.name === "string"
-					)
-						declarations.set(node.id.name, node);
+					) {
+						// `var a; var a = x` declares one binding; the initializer
+						// carries its value, and a later bare `var a` does not reset it.
+						const earlier = declarations.get(node.id.name);
+						if (!earlier || (!earlier.init && node.init))
+							declarations.set(node.id.name, node);
+					}
 				}
 			}
 		}
@@ -104,7 +109,19 @@ export async function hasRuntimeImageCalls(
 	const runtimeLoaderModules: string[] = [];
 	for (const [url, { declarations, syntax }] of modules) {
 		const dispatchNames = new Map<string, "page" | "island">();
+		const inlineIslandMaps: SyntaxNode[] = [];
 		const binding = readIdentifierBindings(syntax);
+		// Redeclarations share one binding, so both sides resolve through it.
+		const namesDeclaration = (
+			reference: SyntaxNode,
+			name: string,
+		) => {
+			const declared = declarations.get(name)?.id;
+			return (
+				isSyntaxNode(declared) &&
+				binding(reference) === binding(declared)
+			);
+		};
 		// Manifest property names survive identifier minification.
 		visitSyntax(syntax, (node, ancestors) => {
 			// Astro's separately emitted island manifest exports its map as default,
@@ -123,9 +140,15 @@ export async function hasRuntimeImageCalls(
 					isSyntaxNode(local) &&
 					local.type === "Identifier" &&
 					typeof local.name === "string" &&
-					binding(local) === declarations.get(local.name)?.id
+					namesDeclaration(local, local.name)
 				)
 					dispatchNames.set(local.name, "island");
+				// A minifier can inline the map into the default export.
+				else if (
+					isSyntaxNode(local) &&
+					node.type === "ExportDefaultDeclaration"
+				)
+					inlineIslandMaps.push(local);
 			}
 			if (node.type !== "Property" || !isSyntaxNode(node.key))
 				return;
@@ -172,14 +195,19 @@ export async function hasRuntimeImageCalls(
 			// declaration names that map.
 			if (
 				(key === "pageMap" || key === "serverIslandMap") &&
-				binding(node.value) ===
-					declarations.get(node.value.name)?.id
+				namesDeclaration(node.value, node.value.name)
 			)
 				dispatchNames.set(
 					node.value.name,
 					key === "pageMap" ? "page" : "island",
 				);
 		});
+		const maps: { kind: "page" | "island"; init: unknown }[] = [
+			...inlineIslandMaps.map((init) => ({
+				kind: "island" as const,
+				init,
+			})),
+		];
 		for (const [name, declaration] of declarations) {
 			const kind =
 				dispatchNames.get(name) ??
@@ -188,8 +216,9 @@ export async function hasRuntimeImageCalls(
 					: /^serverIslandMap(?:\$\d+)?$/.test(name)
 						? "island"
 						: undefined);
-			if (!kind) continue;
-			const init = declaration.init;
+			if (kind) maps.push({ kind, init: declaration.init });
+		}
+		for (const { kind, init } of maps) {
 			if (
 				!isSyntaxNode(init) ||
 				init.type !== "NewExpression" ||
@@ -329,30 +358,42 @@ export async function hasRuntimeImageCalls(
 			)
 				functions.add(node.id.name);
 		}
-		for (const [name, declaration] of declarations) {
-			// A function value that calls a wrapper is a wrapper; a call evaluated at
-			// module load, such as `const image = getImage({})`, is a runtime call.
+		// A function value that calls a wrapper is a wrapper; a call evaluated at
+		// module load, such as `const image = getImage({})`, is a runtime call.
+		// Wrapper status flows through calls whatever order the values come in.
+		const candidates: [string, SyntaxNode][] = [];
+		for (const [name, declaration] of declarations)
 			if (
-				!isSyntaxNode(declaration.init) ||
-				(declaration.init.type !== "ArrowFunctionExpression" &&
-					declaration.init.type !== "FunctionExpression")
+				isSyntaxNode(declaration.init) &&
+				(declaration.init.type === "ArrowFunctionExpression" ||
+					declaration.init.type === "FunctionExpression")
 			)
-				continue;
-			visitSyntax(declaration.init, (child) => {
-				if (
-					child.type === "CallExpression" &&
-					isSyntaxNode(child.callee) &&
-					((typeof child.callee.name === "string" &&
-						functions.has(child.callee.name)) ||
-						// `const image = (x) => service.getURL(x)` calls the service itself.
-						(child.callee.type === "MemberExpression" &&
-							isSyntaxNode(child.callee.property) &&
-							(child.callee.property.name ??
-								getStaticString(child.callee.property)) ===
-								"getURL"))
-				)
+				candidates.push([name, declaration.init]);
+		for (let grew = true; grew;) {
+			grew = false;
+			for (const [name, node] of candidates) {
+				if (functions.has(name)) continue;
+				let wraps = false;
+				visitSyntax(node, (child) => {
+					if (
+						child.type === "CallExpression" &&
+						isSyntaxNode(child.callee) &&
+						((typeof child.callee.name === "string" &&
+							functions.has(child.callee.name)) ||
+							// `const image = (x) => service.getURL(x)` calls the service itself.
+							(child.callee.type === "MemberExpression" &&
+								isSyntaxNode(child.callee.property) &&
+								(child.callee.property.name ??
+									getStaticString(child.callee.property)) ===
+									"getURL"))
+					)
+						wraps = true;
+				});
+				if (wraps) {
 					functions.add(name);
-			});
+					grew = true;
+				}
+			}
 		}
 		for (const node of syntax.body as unknown[]) {
 			// `export default image` exports a local wrapper by value.

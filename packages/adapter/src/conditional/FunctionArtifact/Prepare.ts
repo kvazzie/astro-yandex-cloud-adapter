@@ -140,7 +140,13 @@ export async function planPackageFiles(
 		.filter(
 			(file) =>
 				outsideServer(file) &&
-				!outsideOf(application, file) &&
+				// A module-relative read still needs the file after relocation,
+				// wherever it lies.
+				(!outsideOf(application, file) ||
+					[...(trace.requests.get(file)?.values() ?? [])].some(
+						(requests) =>
+							requests.some((request) => "relative" in request),
+					)) &&
 				// nft traces the package scope of server files for their module
 				// type; the artifact writes its own package.json in its place. A
 				// server file that reads the manifest itself still needs it.
