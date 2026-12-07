@@ -151,10 +151,19 @@ export function readIdentifierBindings(program: SyntaxNode) {
 			)
 				declareBindingPattern(outer ?? scope, node.id);
 			if (isFunction) {
-				declareBindingPattern(scope, node.id);
 				if (Array.isArray(node.params))
 					for (const param of node.params)
 						declareBindingPattern(scope, param);
+				// A named function expression sees its own name unless a parameter
+				// or var of the same name shadows it; a declaration's name lives in
+				// the enclosing scope.
+				if (
+					node.type === "FunctionExpression" &&
+					isSyntaxNode(node.id)
+				) {
+					selfNames.add(node.id);
+					declareBindingPattern(scope, node.id);
+				}
 			}
 			if (
 				node.type === "ClassDeclaration" ||
@@ -183,6 +192,9 @@ export function readIdentifierBindings(program: SyntaxNode) {
 		lookupLexicalBinding(scopes, identifier);
 }
 
+/** The names of named function expressions, which their own scope's declarations shadow. */
+const selfNames = new WeakSet<SyntaxNode>();
+
 function declareBindingPattern(
 	scope: LexicalScope<SyntaxNode>,
 	pattern: unknown,
@@ -194,7 +206,8 @@ function declareBindingPattern(
 	) {
 		// Only var and function declarations can repeat a name in one scope,
 		// and every repeat names the first declaration's binding.
-		if (!scope.bindings.has(pattern.name))
+		const existing = scope.bindings.get(pattern.name);
+		if (existing === undefined || selfNames.has(existing))
 			scope.bindings.set(pattern.name, pattern);
 	} else if (pattern.type === "RestElement")
 		declareBindingPattern(scope, pattern.argument);
