@@ -274,7 +274,9 @@ import send from 'send';
 import debug from 'debug';
 import hidden from 'hidden-import-only';
 import feature from 'hidden-subpath-only/feature';
-const {createRequire: make} = await import('node:module');
+// nft follows a static createRequire binding; a loader taken from a dynamic
+// import() is left to includeDependencies (ADR 0011).
+import {createRequire as make} from 'node:module';
 const req = make(import.meta.url);
 export const GET = () => new Response(JSON.stringify({
   peer: renderToStaticMarkup('peer-ok'), send: typeof send, debug: typeof debug,
