@@ -1249,6 +1249,34 @@ describe("Function Artifact mutation plans", () => {
 		);
 	});
 
+	it("rejects a module-relative read of a file outside the application", async () => {
+		// A workspace file beside the application, read relative to the module.
+		const workspace = await mkdtemp(
+			join(tmpdir(), "astro-function-workspace-"),
+		);
+		directories.push(workspace);
+		const f = await fixture(workspace);
+		await writeFile(join(workspace, "shared.json"), "{}");
+		await writeFile(
+			new URL("index.js", f.server),
+			`import { readFileSync } from "node:fs"; export const shared = readFileSync(new URL("../../../shared.json", import.meta.url), "utf8");${f.index}`,
+		);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					settings,
+					{
+						resolve: () => Promise.reject(new Error("unused")),
+					},
+				),
+			),
+		).rejects.toThrow(
+			/shared\.json from outside the server output/,
+		);
+	});
+
 	it("bundles a server output that reads a runtime environment file outside the application", async () => {
 		const f = await fixture();
 		// A bundled libc probe reads system files such as /usr/bin/ldd.
@@ -7132,6 +7160,57 @@ ${f.index}`,
 			expected: true,
 		},
 		{
+			name: "wrapper declared before the service wrapper it calls",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import { render } from './img.mjs'; export const x = render({});",
+			files: {
+				"img.mjs":
+					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; export const render = (x) => image(x); const image = (x) => service.getURL(x);',
+			},
+			expected: true,
+		},
+		{
+			name: "page map redeclared before its initializer",
+			index:
+				"var b;var b=new Map([['page:foo',()=>import('./foo.js')]]);export const m={pageMap:b};",
+			page: "import * as images from './assets.mjs'; export const image = images.renderImage({});",
+			expected: true,
+		},
+		{
+			name: "page map redeclared after its initializer",
+			index:
+				"var b=new Map([['page:foo',()=>import('./foo.js')]]);var b;export const m={pageMap:b};",
+			page: "import * as images from './assets.mjs'; export const image = images.renderImage({});",
+			expected: true,
+		},
+		{
+			name: "island manifest that exports an inline map",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b,serverIslandMap:()=>import('./chunks/_virtual_astro_server-island-manifest-x.js')};",
+			page: "export const page = true;",
+			files: {
+				"chunks/_virtual_astro_server-island-manifest-x.js":
+					"export default new Map([['Card',()=>import('../card.js')]]);",
+				"card.js":
+					"import * as images from './assets.mjs'; export const image = images.renderImage({});",
+			},
+			expected: true,
+		},
+		{
+			name: "island manifest map redeclared before its initializer",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b,serverIslandMap:()=>import('./chunks/_virtual_astro_server-island-manifest-x.js')};",
+			page: "export const page = true;",
+			files: {
+				"chunks/_virtual_astro_server-island-manifest-x.js":
+					"var a;var a=new Map([['Card',()=>import('../card.js')]]);export {a as default};",
+				"card.js":
+					"import * as images from './assets.mjs'; export const image = images.renderImage({});",
+			},
+			expected: true,
+		},
+		{
 			name: "default-exported image wrapper declaration",
 			index:
 				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
@@ -11397,6 +11476,30 @@ console.log(JSON.stringify({ notFound: m.handler({}, {}).notFound.length, other:
 			expect(
 				lock?.kind === "writeFile" ? lock.contents : "",
 			).not.toContain("node_modules/example");
+		},
+	);
+
+	it.each([
+		{ directOrigin: "https://static.example", valid: true },
+		{ directOrigin: "https://static.example/", valid: true },
+		{ directOrigin: "https://static.example/?", valid: false },
+		{ directOrigin: "https://static.example/#", valid: false },
+		{ directOrigin: "https://static.example/?#", valid: false },
+		{
+			directOrigin: "https://static.example/path",
+			valid: false,
+		},
+	])(
+		"validates directOrigin $directOrigin",
+		({ directOrigin, valid }) => {
+			expect(
+				S.decodeUnknownEither(
+					Options.ObjectStorageCloudFunctionsTargetOptions,
+				)({
+					target: "object-storage-functions",
+					directOrigin,
+				})._tag,
+			).toBe(valid ? "Right" : "Left");
 		},
 	);
 
