@@ -59,6 +59,13 @@ import { applicationRegistry } from "../../packages/adapter/src/conditional/Func
 import { parseRuntimeRequirement } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Source.ts";
 import { traceRuntimeDependencies } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Trace.ts";
 import { bundledSharpImageEndpoint } from "../../packages/adapter/src/conditional/FunctionArtifact/BuildConfiguration.ts";
+import { nearestNotFoundScope } from "../../packages/adapter/src/conditional/Scope404";
+import {
+	isSyntaxNode,
+	parseModule,
+	readIdentifierBindings,
+	visitSyntax,
+} from "../../packages/adapter/src/.emittedModules.ts";
 
 const directories: string[] = [];
 const fixtureRegistries: ReturnType<typeof createServer>[] = [];
@@ -1213,6 +1220,33 @@ describe("Function Artifact mutation plans", () => {
 				),
 			),
 		).resolves.toBeDefined();
+	});
+
+	it("rejects a server file that reads the application's package.json above the server output", async () => {
+		const f = await fixture();
+		await rm(new URL("package.json", f.server));
+		await writeFile(
+			new URL("package.json", f.build.config.root),
+			'{"name":"app","type":"module"}',
+		);
+		await writeFile(
+			new URL("index.js", f.server),
+			`import { readFileSync } from "node:fs"; export const app = readFileSync(new URL("../../package.json", import.meta.url), "utf8");${f.index}`,
+		);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					settings,
+					{
+						resolve: () => Promise.reject(new Error("unused")),
+					},
+				),
+			),
+		).rejects.toThrow(
+			/package\.json from outside the server output/,
+		);
 	});
 
 	it("bundles a server output that reads a runtime environment file outside the application", async () => {
@@ -6561,6 +6595,99 @@ ${f.index}`,
 
 	it.each([
 		{
+			pathname: "/caf%c3%a9/missing",
+			scope: "/caf%C3%A9",
+			expected: "/caf%C3%A9",
+		},
+		{
+			pathname: "/caf%C3%A9/missing",
+			scope: "/caf%c3%a9",
+			expected: "/caf%c3%a9",
+		},
+		// `%2F` is not a segment boundary, so it is not decoded.
+		{ pathname: "/a%2Fb/missing", scope: "/a", expected: "/" },
+	])(
+		"selects the 404 scope $expected for $pathname",
+		({ pathname, scope, expected }) => {
+			expect(
+				nearestNotFoundScope(pathname, [
+					{ scope: "/" },
+					{ scope },
+				])?.scope,
+			).toBe(expected);
+		},
+	);
+
+	it.each([
+		{
+			source: "function render(render) { return render(); }",
+			expected: "parameter",
+		},
+		{
+			source:
+				"const f = function render(render) { return render(); };",
+			expected: "parameter",
+		},
+		{
+			source:
+				"const f = function render() { return render(); };",
+			expected: "function",
+		},
+		{
+			source:
+				"const f = function render() { var render = 1; return render(); };",
+			expected: "var",
+		},
+		{
+			source:
+				"function render() { var render = 1; return render(); }",
+			expected: "var",
+		},
+		{
+			source: "function render() { return render(); }",
+			expected: "function",
+		},
+	])(
+		"binds the call in $source to the $expected",
+		({ source, expected }) => {
+			const program = parseModule(source);
+			const binding = readIdentifierBindings(program);
+			let kind: string | undefined;
+			visitSyntax(program, (node, ancestors) => {
+				if (
+					kind !== undefined ||
+					node.type !== "CallExpression" ||
+					!isSyntaxNode(node.callee)
+				)
+					return;
+				const declaration = binding(node.callee);
+				const fn = ancestors.findLast(
+					(ancestor) =>
+						ancestor.type === "FunctionDeclaration" ||
+						ancestor.type === "FunctionExpression",
+				);
+				kind =
+					Array.isArray(fn?.params) &&
+					fn.params[0] === declaration
+						? "parameter"
+						: fn?.id === declaration
+							? "function"
+							: ancestors.some(
+										(ancestor) =>
+											ancestor.type === "FunctionExpression" ||
+											ancestor.type === "FunctionDeclaration",
+								  ) &&
+								  declaration !== undefined &&
+								  declaration !== fn?.id
+								? "var"
+								: "unknown";
+			});
+			expect(kind).toBe(expected);
+		},
+	);
+
+	it.each([
+		{
 			name: "unexported wrapper called in its own module",
 			body: 'const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; function getImage(options){return service.getURL(options)} export const image = getImage({});',
 			expected: true,
@@ -6990,6 +7117,17 @@ ${f.index}`,
 			files: {
 				"barrel.mjs":
 					"import { getImage } from 'astro:assets'; export default getImage;",
+			},
+			expected: true,
+		},
+		{
+			name: "arrow wrapper that calls the image service directly",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import { renderImage } from './img.mjs'; export const x = renderImage({});",
+			files: {
+				"img.mjs":
+					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; export const renderImage = (x) => service.getURL(x);',
 			},
 			expected: true,
 		},
