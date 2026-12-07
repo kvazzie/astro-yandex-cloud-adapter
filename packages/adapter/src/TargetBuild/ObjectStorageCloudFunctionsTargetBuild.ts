@@ -8,6 +8,7 @@ import { completeBuild } from "../mandatory/ArtifactGeneration";
 import { isNotFoundRoute } from "../mandatory/ArtifactGeneration/RouteRequirements";
 import {
 	assertUserExternals,
+	bundledSharpImageEndpoint,
 	configureServerBuild,
 	sharpImageService,
 } from "../conditional/FunctionArtifact/BuildConfiguration.ts";
@@ -87,6 +88,16 @@ export const make = (
 						if (dynamic404) {
 							return yield* new Errors.UnsupportedRoute({
 								message: `Custom 404 page ${dynamic404.pattern} must be prerendered. Add export const prerender = true.`,
+							});
+						}
+						const sharpEndpoint = bundledSharpImageEndpoint(
+							options.dependencyStrategy,
+							build.config,
+							routePlan,
+						);
+						if (sharpEndpoint) {
+							return yield* new Errors.UnsupportedRoute({
+								message: `The image endpoint ${sharpEndpoint} transforms images with Sharp, a native runtime dependency that cannot use the "bundle" dependency strategy. It requires dependencyStrategy: "install".`,
 							});
 						}
 						const plan = yield* FunctionArtifact.planPreparation(

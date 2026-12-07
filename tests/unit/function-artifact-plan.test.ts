@@ -58,6 +58,7 @@ import {
 import { applicationRegistry } from "../../packages/adapter/src/conditional/FunctionArtifact/.plan.ts";
 import { parseRuntimeRequirement } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Source.ts";
 import { traceRuntimeDependencies } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Trace.ts";
+import { bundledSharpImageEndpoint } from "../../packages/adapter/src/conditional/FunctionArtifact/BuildConfiguration.ts";
 
 const directories: string[] = [];
 const fixtureRegistries: ReturnType<typeof createServer>[] = [];
@@ -1199,6 +1200,33 @@ describe("Function Artifact mutation plans", () => {
 		await writeFile(
 			new URL("package.json", f.build.config.root),
 			'{"name":"app","type":"module"}',
+		);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					settings,
+					{
+						resolve: () => Promise.reject(new Error("unused")),
+					},
+				),
+			),
+		).resolves.toBeDefined();
+	});
+
+	it("bundles a server output that reads a runtime environment file outside the application", async () => {
+		const f = await fixture();
+		// A bundled libc probe reads system files such as /usr/bin/ldd.
+		const environment = await mkdtemp(
+			join(tmpdir(), "astro-function-env-"),
+		);
+		directories.push(environment);
+		const probe = join(environment, "ldd");
+		await writeFile(probe, "#!/bin/sh\n");
+		await writeFile(
+			new URL("index.js", f.server),
+			`import { readFileSync } from "node:fs"; export const libc = () => readFileSync(${JSON.stringify(probe)}, "utf8");${f.index}`,
 		);
 		await expect(
 			Effect.runPromise(
@@ -8658,6 +8686,64 @@ console.log(JSON.stringify(m.helped));`,
 		);
 		expect([...trace.packages]).toEqual(["ext"]);
 	});
+
+	it.each([
+		{
+			case: "bundled Sharp serving the image endpoint",
+			strategy: "bundle" as const,
+			entrypoint: "astro/assets/services/sharp",
+			pattern: "/docs/_image",
+			expected: "/docs/_image",
+		},
+		{
+			case: "installed Sharp",
+			strategy: "install" as const,
+			entrypoint: "astro/assets/services/sharp",
+			pattern: "/_image",
+			expected: undefined,
+		},
+		{
+			case: "another image service",
+			strategy: "bundle" as const,
+			entrypoint: "astro/assets/services/noop",
+			pattern: "/_image",
+			expected: undefined,
+		},
+		{
+			case: "the Actions endpoint alone",
+			strategy: "bundle" as const,
+			entrypoint: "astro/assets/services/sharp",
+			pattern: "/_actions/[...path]",
+			expected: undefined,
+		},
+	])(
+		"finds the image endpoint a bundle serves with Sharp: $case",
+		({ strategy, entrypoint, pattern, expected }) => {
+			expect(
+				bundledSharpImageEndpoint(
+					strategy,
+					{
+						image: { service: { entrypoint, config: {} } },
+					} as never,
+					{
+						base: "/",
+						trailingSlash: "ignore",
+						routes: [
+							{
+								kind: "on-demand",
+								routeKind: "endpoint",
+								pattern,
+								priority: 0,
+								patternRegex: "^$",
+								origin: "internal",
+								artifactId: "function:shared" as never,
+							},
+						],
+					},
+				),
+			).toBe(expected);
+		},
+	);
 
 	it.each([
 		{ base: "/", pattern: "/404", expected: true },
