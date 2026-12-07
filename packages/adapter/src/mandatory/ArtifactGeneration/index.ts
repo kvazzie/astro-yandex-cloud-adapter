@@ -1,6 +1,12 @@
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import {
+	mkdir,
+	readFile,
+	rename,
+	writeFile,
+} from "node:fs/promises";
 
 import { readPackageInfo } from "@astro-yandex-cloud/package-info";
 import type {
@@ -280,12 +286,17 @@ export async function hasServerIslandEntries(
 					? getStaticString(node.key)
 					: (node.key.name ?? getStaticString(node.key))) ===
 					"serverIslandMap" &&
-				isSyntaxNode(node.value) &&
-				node.value.type === "Identifier" &&
-				typeof node.value.name === "string"
-			)
-				bind(node.value);
-			// Astro's separately emitted island manifest exports the map as default.
+				isSyntaxNode(node.value)
+			) {
+				if (nonEmptyMap(node.value)) found = true;
+				else if (
+					node.value.type === "Identifier" &&
+					typeof node.value.name === "string"
+				)
+					bind(node.value);
+			}
+			// Astro 7.1.6's separately emitted island manifest exports the map as
+			// `serverIslandMap`; a default export is accepted too.
 			if (!file.includes("server-island-manifest")) return;
 			if (node.type === "ExportDefaultDeclaration") {
 				if (nonEmptyMap(node.declaration)) found = true;
@@ -305,9 +316,11 @@ export async function hasServerIslandEntries(
 					if (
 						!isSyntaxNode(specifier) ||
 						!isSyntaxNode(specifier.exported) ||
-						(specifier.exported.name ??
-							getStaticString(specifier.exported)) !==
-							"default" ||
+						!["default", "serverIslandMap"].includes(
+							typeof specifier.exported.name === "string"
+								? specifier.exported.name
+								: (getStaticString(specifier.exported) ?? ""),
+						) ||
 						!isSyntaxNode(specifier.local) ||
 						typeof specifier.local.name !== "string"
 					)
@@ -315,15 +328,22 @@ export async function hasServerIslandEntries(
 					bind(specifier.local);
 				}
 		});
-		visitSyntax(syntax, (node) => {
+		visitSyntax(syntax, (node, ancestors) => {
 			if (
 				node.type === "VariableDeclarator" &&
 				isSyntaxNode(node.id) &&
 				typeof node.id.name === "string" &&
 				// `var a; var a = new Map(...)` declares one binding, so the
-				// declarator is compared through the binding it names.
+				// declarator is compared through the binding it names. The name
+				// alone counts only for a module-level declaration.
 				(bindings.has(binding(node.id) ?? node.id) ||
-					/^serverIslandMap(?:\$\d+)?$/.test(node.id.name)) &&
+					(/^serverIslandMap(?:\$\d+)?$/.test(node.id.name) &&
+						ancestors.every(
+							(ancestor) =>
+								ancestor.type === "Program" ||
+								ancestor.type === "VariableDeclaration" ||
+								ancestor.type === "ExportNamedDeclaration",
+						))) &&
 				nonEmptyMap(node.init)
 			)
 				found = true;
@@ -413,16 +433,32 @@ export async function writeDeploymentManifest(
 	const encodedManifest = encodeDeploymentManifest(manifest);
 	await mkdir(fileURLToPath(outDir), { recursive: true });
 	if (input.apiGateway) {
-		await writeFile(
-			new URL("yandex-api-gateway.json", outDir),
+		await replaceOutputFile(
+			outDir,
+			"yandex-api-gateway.json",
 			`${JSON.stringify(generateApiGatewaySpecificationTemplate(manifest, input.routePlan), null, 2)}\n`,
 		);
 	}
-	await writeFile(
-		new URL("yandex-cloud.json", outDir),
+	await replaceOutputFile(
+		outDir,
+		"yandex-cloud.json",
 		`${JSON.stringify(encodedManifest, null, 2)}\n`,
 	);
 	return manifest;
+}
+
+/** Replaces a generated document, so a linked destination is not written through. */
+async function replaceOutputFile(
+	outDir: URL,
+	name: string,
+	contents: string,
+): Promise<void> {
+	const temporary = new URL(
+		`.${name}.${randomUUID()}.tmp`,
+		outDir,
+	);
+	await writeFile(temporary, contents, { flag: "wx" });
+	await rename(temporary, new URL(name, outDir));
 }
 
 function normalizedBase(base: string): string {

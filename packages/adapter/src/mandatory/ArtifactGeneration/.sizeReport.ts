@@ -21,8 +21,11 @@ export async function reportArtifactSizes(
 		})),
 	];
 	for (const artifact of artifacts) {
-		const directory = new URL(`${artifact.path}/`, outDir);
-		const directoryPath = fileURLToPath(directory);
+		// A filesystem path keeps literal characters such as `#` in the name.
+		const directoryPath = join(
+			fileURLToPath(outDir),
+			artifact.path,
+		);
 		const files = await glob("**/*", {
 			cwd: directoryPath,
 			dot: true,
