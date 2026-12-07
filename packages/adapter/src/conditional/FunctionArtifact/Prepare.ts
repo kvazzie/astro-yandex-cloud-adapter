@@ -64,23 +64,11 @@ export async function planPackageFiles(
 			return fileURLToPath(serverDirectory);
 		throw error;
 	});
-	const outsideServer = (file: string) => {
-		const path = relative(server, file);
-		return (
-			path === ".." ||
-			path.startsWith(`..${sep}`) ||
-			isAbsolute(path)
-		);
-	};
+	const outsideServer = (file: string) =>
+		outsideOf(server, file);
 	// Whether the server output lies outside `directory`.
-	const outsideServerOf = (directory: string) => {
-		const path = relative(directory, server);
-		return (
-			path === ".." ||
-			path.startsWith(`..${sep}`) ||
-			isAbsolute(path)
-		);
-	};
+	const outsideServerOf = (directory: string) =>
+		outsideOf(directory, server);
 	// The artifact moves the server output, so a server file that reads one of
 	// its files by the absolute build path finds nothing after deployment.
 	const fixedReads = [...trace.requests]
@@ -143,10 +131,16 @@ export async function planPackageFiles(
 		);
 	// Nor does it carry another traced file outside the server output, such as
 	// data a handler reads at runtime.
+	// Files outside the application, such as /usr/bin/ldd that a bundled libc
+	// probe reads, belong to the runtime environment rather than the artifact.
+	const application = await realpath(
+		fileURLToPath(appRoot),
+	).catch(() => fileURLToPath(appRoot));
 	const outside = [...trace.files]
 		.filter(
 			(file) =>
 				outsideServer(file) &&
+				!outsideOf(application, file) &&
 				// nft traces the package scope of server files for their module
 				// type; the artifact writes its own package.json in its place.
 				!(
@@ -313,4 +307,14 @@ export function planNotFoundArtifacts(
 		policies.set(artifact.id, policy);
 	}
 	return { mutations, policies };
+}
+
+/** Whether `file` lies outside `directory`. */
+function outsideOf(directory: string, file: string): boolean {
+	const path = relative(directory, file);
+	return (
+		path === ".." ||
+		path.startsWith(`..${sep}`) ||
+		isAbsolute(path)
+	);
 }
