@@ -104,6 +104,7 @@ export async function hasRuntimeImageCalls(
 	const runtimeLoaderModules: string[] = [];
 	for (const [url, { declarations, syntax }] of modules) {
 		const dispatchNames = new Map<string, "page" | "island">();
+		const binding = readIdentifierBindings(syntax);
 		// Manifest property names survive identifier minification.
 		visitSyntax(syntax, (node, ancestors) => {
 			if (node.type !== "Property" || !isSyntaxNode(node.key))
@@ -147,7 +148,13 @@ export async function hasRuntimeImageCalls(
 				typeof node.value.name !== "string"
 			)
 				return;
-			if (key === "pageMap" || key === "serverIslandMap")
+			// A minifier reuses short names, so only a value bound to the top-level
+			// declaration names that map.
+			if (
+				(key === "pageMap" || key === "serverIslandMap") &&
+				binding(node.value) ===
+					declarations.get(node.value.name)?.id
+			)
 				dispatchNames.set(
 					node.value.name,
 					key === "pageMap" ? "page" : "island",
@@ -416,8 +423,10 @@ export async function hasRuntimeImageCalls(
 				for (const specifier of node.specifiers as unknown[])
 					if (
 						isSyntaxNode(specifier) &&
-						specifier.type === "ImportSpecifier" &&
-						source?.has(nameOf(specifier.imported) ?? "")
+						((specifier.type === "ImportSpecifier" &&
+							source?.has(nameOf(specifier.imported) ?? "")) ||
+							(specifier.type === "ImportDefaultSpecifier" &&
+								source?.has("default")))
 					)
 						imported.add(nameOf(specifier.local) ?? "");
 			}
@@ -501,6 +510,12 @@ export async function hasRuntimeImageCalls(
 					continue;
 				if (specifier.type === "ImportNamespaceSpecifier") {
 					namespaces.set(specifier.local, exported);
+					continue;
+				}
+				// A default import names the export "default".
+				if (specifier.type === "ImportDefaultSpecifier") {
+					if (exported.has("default"))
+						bindings.add(specifier.local);
 					continue;
 				}
 				if (!isSyntaxNode(specifier.imported)) continue;
@@ -597,7 +612,11 @@ export async function hasRuntimeImageCalls(
 function propertyKey(property: SyntaxNode): unknown {
 	const key = property.key;
 	if (!isSyntaxNode(key)) return undefined;
-	return property.computed ? key.value : (key.name ?? key.value);
+	// A computed key counts only when it is a string literal or a template
+	// without substitutions.
+	return property.computed
+		? getStaticString(key)
+		: (key.name ?? key.value);
 }
 
 /**

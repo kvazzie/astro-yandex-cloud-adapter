@@ -38,15 +38,23 @@ import {
 } from "./Dependency/Registry.ts";
 import { Errors } from ".";
 
+/**
+ * npm's registry as the application configures it. A fresh pick keeps npm's
+ * before cutoff for an exact version too.
+ */
+export function applicationRegistry(root: URL): Registry {
+	return {
+		resolve: (name, version, _appRoot, fresh) =>
+			npmRegistry.resolve(name, version, root, fresh),
+	};
+}
+
 /** Computes a complete, inspectable mutation plan; does not modify artifact output. */
 export function planPreparation(
 	build: FunctionArtifactBuild,
 	routePlan: RoutePlan,
 	settings: PreparationSettings,
-	registry: Registry = {
-		resolve: (name, version) =>
-			npmRegistry.resolve(name, version, build.config.root),
-	},
+	registry: Registry = applicationRegistry(build.config.root),
 ): Effect.Effect<
 	PreparationPlan,
 	Errors.InvalidArtifact | Errors.UnresolvedDependency
