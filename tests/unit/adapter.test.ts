@@ -497,12 +497,14 @@ describe("adapter options and routes", () => {
 				...onDemandRoute,
 				origin: "internal" as const,
 				pattern: "/_server-islands/[name]",
+				patternRegex: /^\/_server-islands\/([^/]+?)\/?$/,
 			},
-			html: '<div data-island="/_server-islands/card"></div>',
+			html: '<link rel="preload" as="fetch" href="/_server-islands/Card" crossorigin="anonymous">',
 		},
 		{
 			route: {
 				...onDemandRoute,
+				type: "endpoint" as const,
 				origin: "internal" as const,
 				pattern: "/_image",
 			},

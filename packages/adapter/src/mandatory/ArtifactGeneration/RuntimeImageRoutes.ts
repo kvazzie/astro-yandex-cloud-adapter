@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import type { IntegrationResolvedRoute } from "astro";
@@ -37,20 +37,39 @@ export async function hasRuntimeImageCalls(
 	const modules = new Map<
 		string,
 		{
-			source: string;
 			syntax: SyntaxNode;
 			declarations: Map<string, SyntaxNode>;
 		}
 	>();
+	// Unrelated emitted files only fail the scan when it reaches them.
+	const failures = new Map<string, Error>();
+	const packageTypes = new Map<string, Promise<unknown>>();
 	for (const file of await glob(["**/*.js", "**/*.mjs"], {
 		cwd: fileURLToPath(directory),
 		onlyFiles: true,
 	})) {
-		const source = await readFile(
-			join(fileURLToPath(directory), file),
-			"utf8",
-		);
-		const syntax = parseModule(source);
+		const path = join(fileURLToPath(directory), file);
+		const url = pathToFileURL(path).href;
+		const source = await readFile(path, "utf8");
+		let syntax: SyntaxNode;
+		try {
+			syntax = parseEmittedModule(
+				source,
+				file.endsWith(".mjs")
+					? "module"
+					: await packageType(dirname(path), packageTypes),
+			);
+		} catch (cause) {
+			const failure = new Error(
+				`Could not parse emitted module ${file} for runtime image discovery: ${cause instanceof Error ? cause.message : String(cause)}`,
+				{ cause },
+			);
+			// Dispatch maps hold the scan's roots, so they cannot be skipped.
+			if (/\b(?:pageMap|serverIslandMap)\b/.test(source))
+				throw failure;
+			failures.set(url, failure);
+			continue;
+		}
 		const declarations = new Map<string, SyntaxNode>();
 		if (Array.isArray(syntax.body)) {
 			for (const statement of syntax.body as unknown[]) {
@@ -76,25 +95,55 @@ export async function hasRuntimeImageCalls(
 				}
 			}
 		}
-		modules.set(
-			pathToFileURL(join(fileURLToPath(directory), file)).href,
-			{ source, syntax, declarations },
-		);
+		modules.set(url, { syntax, declarations });
 	}
 
-	const mapModules = new Set<string>();
+	// Dispatch edges are followed only for selected routes, not when their module is scanned.
+	const dispatchLoaders = new Set<SyntaxNode>();
 	const pending: string[] = [];
 	const runtimeLoaderModules: string[] = [];
 	for (const [url, { declarations, syntax }] of modules) {
 		const dispatchNames = new Map<string, "page" | "island">();
+		const binding = readIdentifierBindings(syntax);
 		// Manifest property names survive identifier minification.
-		visitSyntax(syntax, (node) => {
+		visitSyntax(syntax, (node, ancestors) => {
+			// Astro's separately emitted island manifest exports its map as default,
+			// as build completion reads it.
+			if (url.includes("server-island-manifest")) {
+				const local =
+					node.type === "ExportDefaultDeclaration"
+						? node.declaration
+						: node.type === "ExportSpecifier" &&
+							  isSyntaxNode(node.exported) &&
+							  (node.exported.name ??
+									getStaticString(node.exported)) === "default"
+							? node.local
+							: undefined;
+				if (
+					isSyntaxNode(local) &&
+					local.type === "Identifier" &&
+					typeof local.name === "string" &&
+					binding(local) === declarations.get(local.name)?.id
+				)
+					dispatchNames.set(local.name, "island");
+			}
 			if (node.type !== "Property" || !isSyntaxNode(node.key))
 				return;
-			const key = node.computed
-				? node.key.value
-				: (node.key.name ?? node.key.value);
-			if (key === "middleware" || key === "actions") {
+			const key = propertyKey(node);
+			// Astro assigns its runtime loaders in the object that carries `pageMap`;
+			// the same names elsewhere do not root the scan.
+			const owner = ancestors.at(-1);
+			if (
+				(key === "middleware" || key === "actions") &&
+				owner?.type === "ObjectExpression" &&
+				Array.isArray(owner.properties) &&
+				owner.properties.some(
+					(property: unknown) =>
+						isSyntaxNode(property) &&
+						property.type === "Property" &&
+						propertyKey(property) === "pageMap",
+				)
+			) {
 				const loader =
 					isSyntaxNode(node.value) &&
 					node.value.type === "Identifier" &&
@@ -109,7 +158,7 @@ export async function hasRuntimeImageCalls(
 								: undefined;
 						if (reference?.startsWith("."))
 							runtimeLoaderModules.push(
-								new URL(reference, url).href,
+								moduleFile(reference, url),
 							);
 					});
 			}
@@ -119,7 +168,13 @@ export async function hasRuntimeImageCalls(
 				typeof node.value.name !== "string"
 			)
 				return;
-			if (key === "pageMap" || key === "serverIslandMap")
+			// A minifier reuses short names, so only a value bound to the top-level
+			// declaration names that map.
+			if (
+				(key === "pageMap" || key === "serverIslandMap") &&
+				binding(node.value) ===
+					declarations.get(node.value.name)?.id
+			)
 				dispatchNames.set(
 					node.value.name,
 					key === "pageMap" ? "page" : "island",
@@ -170,14 +225,14 @@ export async function hasRuntimeImageCalls(
 						node.type === "ImportExpression" &&
 						getStaticString(node.source)?.startsWith(".")
 					) {
-						mapModules.add(url);
+						dispatchLoaders.add(node);
 						if (
 							kind === "page" &&
 							!components.has(getStaticString(component) ?? "")
 						)
 							return;
 						pending.push(
-							new URL(getStaticString(node.source)!, url).href,
+							moduleFile(getStaticString(node.source)!, url),
 						);
 					}
 				});
@@ -236,15 +291,20 @@ export async function hasRuntimeImageCalls(
 		});
 		if (!astroAssets || !Array.isArray(syntax.body)) continue;
 		const functions = new Set<string>();
-		for (const node of syntax.body as unknown[]) {
+		const exported = new Set<string>();
+		for (const statement of syntax.body as unknown[]) {
+			const node =
+				isSyntaxNode(statement) &&
+				(statement.type === "ExportNamedDeclaration" ||
+					statement.type === "ExportDefaultDeclaration")
+					? statement.declaration
+					: statement;
 			if (
 				!isSyntaxNode(node) ||
-				node.type !== "FunctionDeclaration" ||
-				!isSyntaxNode(node.id) ||
-				typeof node.id.name !== "string"
+				node.type !== "FunctionDeclaration"
 			)
 				continue;
-			const name = node.id.name;
+			let callsService = false;
 			visitSyntax(node, (child) => {
 				if (
 					child.type === "CallExpression" &&
@@ -254,11 +314,30 @@ export async function hasRuntimeImageCalls(
 					(child.callee.property.name ??
 						getStaticString(child.callee.property)) === "getURL"
 				)
-					functions.add(name);
+					callsService = true;
 			});
+			if (!callsService) continue;
+			// `export default function (x) {}` has no local name to call it by.
+			if (
+				isSyntaxNode(statement) &&
+				statement.type === "ExportDefaultDeclaration"
+			)
+				exported.add("default");
+			if (
+				isSyntaxNode(node.id) &&
+				typeof node.id.name === "string"
+			)
+				functions.add(node.id.name);
 		}
 		for (const [name, declaration] of declarations) {
-			if (!isSyntaxNode(declaration.init)) continue;
+			// A function value that calls a wrapper is a wrapper; a call evaluated at
+			// module load, such as `const image = getImage({})`, is a runtime call.
+			if (
+				!isSyntaxNode(declaration.init) ||
+				(declaration.init.type !== "ArrowFunctionExpression" &&
+					declaration.init.type !== "FunctionExpression")
+			)
+				continue;
 			visitSyntax(declaration.init, (child) => {
 				if (
 					child.type === "CallExpression" &&
@@ -269,15 +348,36 @@ export async function hasRuntimeImageCalls(
 					functions.add(name);
 			});
 		}
-		const exported = new Set<string>();
-		const local = new Set<string>();
 		for (const node of syntax.body as unknown[]) {
+			// `export default image` exports a local wrapper by value.
+			if (
+				isSyntaxNode(node) &&
+				node.type === "ExportDefaultDeclaration" &&
+				isSyntaxNode(node.declaration) &&
+				node.declaration.type === "Identifier" &&
+				typeof node.declaration.name === "string" &&
+				functions.has(node.declaration.name)
+			)
+				exported.add("default");
+			// `export { a as b } from "./x"` names x's `a`; the forwarding pass classifies it.
 			if (
 				!isSyntaxNode(node) ||
 				node.type !== "ExportNamedDeclaration" ||
-				!Array.isArray(node.specifiers)
+				node.source
 			)
 				continue;
+			const declared = new Set<string>();
+			if (isSyntaxNode(node.declaration)) {
+				declarePatternNames(node.declaration.id, declared);
+				if (Array.isArray(node.declaration.declarations))
+					for (const declarator of node.declaration
+						.declarations as unknown[])
+						if (isSyntaxNode(declarator))
+							declarePatternNames(declarator.id, declared);
+			}
+			for (const name of declared)
+				if (functions.has(name)) exported.add(name);
+			if (!Array.isArray(node.specifiers)) continue;
 			for (const specifier of node.specifiers as unknown[]) {
 				if (
 					!isSyntaxNode(specifier) ||
@@ -292,14 +392,12 @@ export async function hasRuntimeImageCalls(
 					getStaticString(specifier.exported);
 				if (typeof name === "string") {
 					exported.add(name);
-					local.add(specifier.local.name);
 				}
 			}
 		}
-		if (exported.size) {
-			imageExports.set(url, exported);
-			localImageExports.set(url, local);
-		}
+		if (exported.size) imageExports.set(url, exported);
+		// Same-module calls reach a wrapper whether or not the module exports it.
+		if (functions.size) localImageExports.set(url, functions);
 	}
 	// Forwarding modules keep the wrapper's identity under their own export names.
 	const nameOf = (node: unknown): string | undefined =>
@@ -308,6 +406,40 @@ export async function hasRuntimeImageCalls(
 				? node.name
 				: getStaticString(node)
 			: undefined;
+	// A module's explicit exports take precedence over names from `export *`.
+	const explicitExports = new Map<string, Set<string>>();
+	for (const [url, { syntax }] of modules) {
+		const names = new Set<string>();
+		for (const node of Array.isArray(syntax.body)
+			? (syntax.body as unknown[])
+			: []) {
+			if (!isSyntaxNode(node)) continue;
+			if (node.type === "ExportDefaultDeclaration")
+				names.add("default");
+			if (node.type === "ExportAllDeclaration") {
+				const exported = nameOf(node.exported);
+				if (exported) names.add(exported);
+			}
+			if (node.type !== "ExportNamedDeclaration") continue;
+			const declaration = node.declaration;
+			if (isSyntaxNode(declaration)) {
+				if (Array.isArray(declaration.declarations))
+					for (const declarator of declaration.declarations as unknown[])
+						if (isSyntaxNode(declarator))
+							declarePatternNames(declarator.id, names);
+				declarePatternNames(declaration.id, names);
+			}
+			for (const specifier of Array.isArray(node.specifiers)
+				? (node.specifiers as unknown[])
+				: []) {
+				const exported = isSyntaxNode(specifier)
+					? nameOf(specifier.exported)
+					: undefined;
+				if (exported) names.add(exported);
+			}
+		}
+		explicitExports.set(url, names);
+	}
 	for (let changed = true; changed;) {
 		changed = false;
 		for (const [url, { syntax }] of modules) {
@@ -317,7 +449,7 @@ export async function hasRuntimeImageCalls(
 				return reference === "astro:assets"
 					? new Set(["getImage"])
 					: reference?.startsWith(".")
-						? imageExports.get(new URL(reference, url).href)
+						? imageExports.get(moduleFile(reference, url))
 						: undefined;
 			};
 			const imported = new Set<string>();
@@ -332,8 +464,10 @@ export async function hasRuntimeImageCalls(
 				for (const specifier of node.specifiers as unknown[])
 					if (
 						isSyntaxNode(specifier) &&
-						specifier.type === "ImportSpecifier" &&
-						source?.has(nameOf(specifier.imported) ?? "")
+						((specifier.type === "ImportSpecifier" &&
+							source?.has(nameOf(specifier.imported) ?? "")) ||
+							(specifier.type === "ImportDefaultSpecifier" &&
+								source?.has("default")))
 					)
 						imported.add(nameOf(specifier.local) ?? "");
 			}
@@ -341,12 +475,24 @@ export async function hasRuntimeImageCalls(
 			const size = forwarded.size;
 			for (const node of syntax.body as unknown[]) {
 				if (!isSyntaxNode(node)) continue;
+				// `export default getImage` forwards an imported wrapper.
+				if (
+					node.type === "ExportDefaultDeclaration" &&
+					isSyntaxNode(node.declaration) &&
+					node.declaration.type === "Identifier" &&
+					imported.has(nameOf(node.declaration) ?? "")
+				)
+					forwarded.add("default");
 				if (
 					node.type === "ExportAllDeclaration" &&
 					!node.exported
 				)
 					for (const name of sourceExports(node) ?? [])
-						if (name !== "default") forwarded.add(name);
+						if (
+							name !== "default" &&
+							!explicitExports.get(url)?.has(name)
+						)
+							forwarded.add(name);
 				if (
 					node.type !== "ExportNamedDeclaration" ||
 					!Array.isArray(node.specifiers)
@@ -375,13 +521,17 @@ export async function hasRuntimeImageCalls(
 	const visited = new Set<string>();
 	while (pending.length) {
 		const url = pending.pop()!;
-		if (visited.has(url) || mapModules.has(url)) continue;
+		if (visited.has(url)) continue;
 		visited.add(url);
 		const module = modules.get(url);
+		const failure = failures.get(url);
+		if (failure) throw failure;
 		if (!module) continue;
 		let imageCall = false;
-		const bindings = new Set(localImageExports.get(url));
-		const imports = new Set<string>();
+		// Calls are matched by declaration, so a shadowing local does not count.
+		const localNames =
+			localImageExports.get(url) ?? new Set<string>();
+		const bindings = new Set<SyntaxNode>();
 		const namespaces = new Map<
 			SyntaxNode,
 			ReadonlySet<string>
@@ -392,20 +542,12 @@ export async function hasRuntimeImageCalls(
 				!Array.isArray(node.specifiers)
 			)
 				return;
-			for (const specifier of node.specifiers as unknown[]) {
-				if (
-					isSyntaxNode(specifier) &&
-					isSyntaxNode(specifier.local) &&
-					typeof specifier.local.name === "string"
-				)
-					imports.add(specifier.local.name);
-			}
 			const reference = getStaticString(node.source);
 			const exported =
 				reference === "astro:assets"
 					? new Set(["getImage"])
 					: reference?.startsWith(".")
-						? imageExports.get(new URL(reference, url).href)
+						? imageExports.get(moduleFile(reference, url))
 						: undefined;
 			if (!exported) return;
 			for (const specifier of node.specifiers as unknown[]) {
@@ -419,21 +561,59 @@ export async function hasRuntimeImageCalls(
 					namespaces.set(specifier.local, exported);
 					continue;
 				}
+				// A default import names the export "default".
+				if (specifier.type === "ImportDefaultSpecifier") {
+					if (exported.has("default"))
+						bindings.add(specifier.local);
+					continue;
+				}
 				if (!isSyntaxNode(specifier.imported)) continue;
 				const name =
 					specifier.imported.name ??
 					getStaticString(specifier.imported);
 				if (typeof name === "string" && exported.has(name))
-					bindings.add(specifier.local.name);
+					bindings.add(specifier.local);
 			}
 		});
-		const identifierBinding = namespaces.size
-			? readIdentifierBindings(module.syntax)
-			: undefined;
-		visitSyntax(module.syntax, (node) => {
+		const identifierBinding = readIdentifierBindings(
+			module.syntax,
+		);
+		const topLevel = topLevelBindings(module.syntax);
+		// A call inside a wrapper's own declaration runs only when that wrapper is called.
+		// Declarations are compared by node, so a nested binding that shadows a wrapper
+		// name is not mistaken for the wrapper.
+		const wrapperDeclarations = new Set<SyntaxNode>();
+		for (const statement of Array.isArray(module.syntax.body)
+			? (module.syntax.body as unknown[])
+			: []) {
+			const declaration =
+				isSyntaxNode(statement) &&
+				(statement.type === "ExportNamedDeclaration" ||
+					statement.type === "ExportDefaultDeclaration")
+					? statement.declaration
+					: statement;
+			if (
+				isSyntaxNode(declaration) &&
+				declaration.type === "FunctionDeclaration" &&
+				isSyntaxNode(declaration.id) &&
+				typeof declaration.id.name === "string" &&
+				localNames.has(declaration.id.name)
+			)
+				wrapperDeclarations.add(declaration);
+		}
+		for (const name of localNames) {
+			const declarator = module.declarations.get(name);
+			if (declarator) wrapperDeclarations.add(declarator);
+		}
+		const insideWrapper = (ancestors: SyntaxNode[]) =>
+			ancestors.some((ancestor) =>
+				wrapperDeclarations.has(ancestor),
+			);
+		visitSyntax(module.syntax, (node, ancestors) => {
 			if (
 				node.type !== "CallExpression" ||
-				!isSyntaxNode(node.callee)
+				!isSyntaxNode(node.callee) ||
+				insideWrapper(ancestors)
 			)
 				return;
 			const callee = node.callee;
@@ -441,34 +621,176 @@ export async function hasRuntimeImageCalls(
 				callee.type === "Identifier" &&
 				typeof callee.name === "string"
 			) {
+				// Only bindings linked to the recognized wrapper count; the name `getImage` is not evidence.
+				const declaration = identifierBinding(callee);
 				imageCall ||=
-					bindings.has(callee.name) ||
-					(!imageExports.has(url) &&
-						imports.has(callee.name) &&
-						/^getImage(?:\$\d+)?$/.test(callee.name));
+					declaration !== undefined &&
+					(bindings.has(declaration) ||
+						(topLevel.has(declaration) &&
+							localNames.has(callee.name)));
 			} else if (
 				callee.type === "MemberExpression" &&
-				!callee.computed &&
 				isSyntaxNode(callee.object) &&
 				callee.object.type === "Identifier" &&
 				typeof callee.object.name === "string" &&
-				isSyntaxNode(callee.property) &&
-				typeof callee.property.name === "string"
+				isSyntaxNode(callee.property)
 			) {
-				const declaration = identifierBinding?.(callee.object);
+				// Static bracket access names the same export; dynamic keys stay unclassified.
+				const property = callee.computed
+					? getStaticString(callee.property)
+					: callee.property.name;
+				const declaration = identifierBinding(callee.object);
 				imageCall ||=
+					typeof property === "string" &&
 					declaration !== undefined &&
-					namespaces
-						.get(declaration)
-						?.has(callee.property.name) === true;
+					namespaces.get(declaration)?.has(property) === true;
 			}
 		});
 		if (imageCall) return true;
 		pending.push(
-			...localModuleReferences(module.source).map(
-				(reference) => new URL(reference, url).href,
-			),
+			...localModuleReferences(
+				module.syntax,
+				dispatchLoaders,
+			).map((reference) => moduleFile(reference, url)),
 		);
 	}
 	return false;
+}
+
+/** Reads a property key as written in the source. */
+function propertyKey(property: SyntaxNode): unknown {
+	const key = property.key;
+	if (!isSyntaxNode(key)) return undefined;
+	// A computed key counts only when it is a string literal or a template
+	// without substitutions.
+	return property.computed
+		? getStaticString(key)
+		: (key.name ?? key.value);
+}
+
+/**
+ * Node.js loads `./a.mjs?x#y` from the file `a.mjs`, so the scan keys modules
+ * by file. Encoded filename characters such as `%3F` stay in the path.
+ */
+function moduleFile(reference: string, parent: string): string {
+	const url = new URL(reference, parent);
+	url.search = "";
+	url.hash = "";
+	return url.href;
+}
+
+/** Parses a file in the format Node.js would load it with. */
+function parseEmittedModule(
+	source: string,
+	format: unknown,
+): SyntaxNode {
+	if (format === "module") return parseModule(source);
+	if (format === "commonjs")
+		return parseModule(source, "commonjs");
+	// Without a package type, Node.js 22 detects ESM syntax in a `.js` file.
+	try {
+		return parseModule(source, "commonjs");
+	} catch {
+		return parseModule(source);
+	}
+}
+
+/** Reads the nearest package.json `type`, as Node.js resolves a `.js` file's format. */
+function packageType(
+	directory: string,
+	cache: Map<string, Promise<unknown>>,
+): Promise<unknown> {
+	let type = cache.get(directory);
+	if (!type) {
+		type = readFile(
+			join(directory, "package.json"),
+			"utf8",
+		).then(
+			(contents) => {
+				try {
+					return (JSON.parse(contents) as { type?: unknown })
+						.type;
+				} catch {
+					return undefined;
+				}
+			},
+			() =>
+				dirname(directory) === directory ||
+				basename(directory) === "node_modules"
+					? undefined
+					: packageType(dirname(directory), cache),
+		);
+		cache.set(directory, type);
+	}
+	return type;
+}
+
+/** Adds the names a binding pattern declares, skipping default-value references. */
+function declarePatternNames(
+	pattern: unknown,
+	names: Set<string>,
+): void {
+	if (!isSyntaxNode(pattern)) return;
+	if (
+		pattern.type === "Identifier" &&
+		typeof pattern.name === "string"
+	)
+		names.add(pattern.name);
+	else if (pattern.type === "AssignmentPattern")
+		declarePatternNames(pattern.left, names);
+	else if (pattern.type === "RestElement")
+		declarePatternNames(pattern.argument, names);
+	else if (
+		pattern.type === "ArrayPattern" &&
+		Array.isArray(pattern.elements)
+	)
+		for (const element of pattern.elements as unknown[])
+			declarePatternNames(element, names);
+	else if (
+		pattern.type === "ObjectPattern" &&
+		Array.isArray(pattern.properties)
+	)
+		for (const property of pattern.properties as unknown[])
+			if (isSyntaxNode(property))
+				declarePatternNames(
+					property.type === "RestElement"
+						? property.argument
+						: property.value,
+					names,
+				);
+}
+
+/** Reads the declaration nodes of a module's top-level bindings. */
+function topLevelBindings(program: SyntaxNode): Set<SyntaxNode> {
+	const declarations = new Set<SyntaxNode>();
+	// Identifiers in default values are references, which a lookup never returns.
+	const declare = (pattern: unknown) => {
+		if (isSyntaxNode(pattern))
+			visitSyntax(pattern, (node) => {
+				if (node.type === "Identifier") declarations.add(node);
+			});
+	};
+	for (const statement of Array.isArray(program.body)
+		? (program.body as unknown[])
+		: []) {
+		if (!isSyntaxNode(statement)) continue;
+		const declaration =
+			statement.type === "ExportNamedDeclaration" ||
+			statement.type === "ExportDefaultDeclaration"
+				? statement.declaration
+				: statement;
+		if (!isSyntaxNode(declaration)) continue;
+		if (
+			declaration.type === "FunctionDeclaration" ||
+			declaration.type === "ClassDeclaration"
+		)
+			declare(declaration.id);
+		if (
+			declaration.type === "VariableDeclaration" &&
+			Array.isArray(declaration.declarations)
+		)
+			for (const declarator of declaration.declarations as unknown[])
+				if (isSyntaxNode(declarator)) declare(declarator.id);
+	}
+	return declarations;
 }

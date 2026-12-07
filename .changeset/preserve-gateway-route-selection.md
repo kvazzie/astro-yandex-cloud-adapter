@@ -2,7 +2,8 @@
 "@astro-yandex-cloud/adapter": patch
 ---
 
-Keep generated API Gateway templates buildable for a prerendered
-homepage beside an on-demand catch-all and for a static parent
-beside a required parameter route. Select identical-path winners
-before validating priority conflicts between different paths.
+Plan routes and generate API Gateway templates from Astro's
+completed build. The template keeps Astro's route priority where
+routes overlap, serves prerendered pages at their canonical URLs,
+and finds image and server-island requests by parsing emitted
+HTML with parse5 as a browser reads it.

@@ -8,7 +8,6 @@ import type * as Effect from "effect/Effect";
 import type { InlineConfig } from "vite";
 
 import type * as ArtifactGeneration from "../mandatory/ArtifactGeneration";
-import type * as RouteRequirements from "../mandatory/ArtifactGeneration/RouteRequirements";
 import type { DeploymentManifestV1 } from "../mandatory/DeploymentManifest/Schema.ts";
 import type * as FunctionArtifact from "../conditional/FunctionArtifact";
 import type * as Options from "../Options";
@@ -44,7 +43,7 @@ export class TargetBuild extends Context.Tag(
 		): Effect.Effect<
 			DeploymentManifestV1,
 			| Errors.UnsupportedTargetRouteError
-			| RouteRequirements.Errors.UnsupportedRoute
+			| Errors.UnsupportedRoute
 			| FunctionArtifact.Errors.InvalidArtifact
 			| FunctionArtifact.Errors.UnresolvedDependency
 			| ArtifactGeneration.Errors.InvalidManifest
