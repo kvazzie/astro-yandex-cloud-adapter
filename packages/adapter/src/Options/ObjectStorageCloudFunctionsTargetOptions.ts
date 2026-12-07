@@ -16,9 +16,8 @@ const directOriginSchema = S.URL.pipe(
 				origin.protocol === "http:") &&
 				!origin.username &&
 				!origin.password &&
-				origin.pathname === "/" &&
-				!origin.search &&
-				!origin.hash) ||
+				// An empty `?` or `#` leaves search and hash empty but stays in href.
+				origin.href === `${origin.origin}/`) ||
 			"directOrigin must be an explicit HTTP or HTTPS origin without a path, credentials, query, or fragment.",
 	),
 	S.brand("HttpOrigin"),
