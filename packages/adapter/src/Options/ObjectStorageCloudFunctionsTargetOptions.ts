@@ -9,7 +9,17 @@ import {
 	optionalWithDefault,
 } from "./.schemaHelpers.ts";
 
-const directOriginSchema = S.URL.pipe(
+const directOriginMessage =
+	"directOrigin must be an explicit HTTP or HTTPS origin without a path, credentials, query, or fragment.";
+
+const directOriginSchema = S.String.pipe(
+	// URL parsing normalizes `/a/..` to `/`, so the written form is checked first.
+	S.filter(
+		(origin) =>
+			/^https?:\/\/[^/?#\\\s]+\/?$/i.test(origin) ||
+			directOriginMessage,
+	),
+	S.compose(S.URL),
 	S.filter(
 		(origin) =>
 			((origin.protocol === "https:" ||
@@ -18,7 +28,7 @@ const directOriginSchema = S.URL.pipe(
 				!origin.password &&
 				// An empty `?` or `#` leaves search and hash empty but stays in href.
 				origin.href === `${origin.origin}/`) ||
-			"directOrigin must be an explicit HTTP or HTTPS origin without a path, credentials, query, or fragment.",
+			directOriginMessage,
 	),
 	S.brand("HttpOrigin"),
 );
