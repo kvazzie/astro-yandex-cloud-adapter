@@ -1,6 +1,6 @@
-import { stat } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { PackageJson } from "pkg-types";
 import {
@@ -89,6 +89,24 @@ export async function planPackageFiles(
 	if (nativeFiles.length)
 		throw new Error(
 			`The Function Artifact loads the native runtime module ${nativeFiles.join(", ")}, which cannot use the "bundle" dependency strategy. It requires dependencyStrategy: "install" with the module delivered by a runtime package.`,
+		);
+	// Nor does it carry another traced file outside the server output, such as
+	// data a handler reads at runtime.
+	// The trace names files by their canonical paths.
+	const server = await realpath(fileURLToPath(serverDirectory));
+	const outside = [...trace.files]
+		.filter((file) => {
+			const path = relative(server, file);
+			return (
+				path === ".." ||
+				path.startsWith(`..${sep}`) ||
+				isAbsolute(path)
+			);
+		})
+		.sort();
+	if (outside.length)
+		throw new Error(
+			`The Function Artifact loads ${outside.join(", ")} from outside the server output, which the "bundle" dependency strategy does not deliver. Emit the file into the server output or select dependencyStrategy: "install".`,
 		);
 	const packageJson: PackageJson = {
 		private: true,

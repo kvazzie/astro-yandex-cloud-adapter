@@ -104,8 +104,16 @@ export function planPreparation(
 						cause,
 					});
 				}
-				for (const link of links)
+				// A client directory link whose target contains the server output
+				// reaches the files that removal would delete.
+				const linkTargets: string[] = [];
+				for (const link of links) {
 					clientLookup.push(...(await lookupPaths(link)));
+					const target = await realpath(link).catch(
+						() => undefined,
+					);
+					if (target !== undefined) linkTargets.push(target);
+				}
 				if (
 					within(server, client) ||
 					within(client, server) ||
@@ -114,6 +122,9 @@ export function planPreparation(
 					clientLookup.some(
 						(path) =>
 							within(path, server) || within(path, realServer),
+					) ||
+					linkTargets.some((target) =>
+						within(realServer, target),
 					)
 				)
 					throw new Errors.InvalidArtifact({
