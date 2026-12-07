@@ -320,7 +320,9 @@ export async function hasServerIslandEntries(
 				node.type === "VariableDeclarator" &&
 				isSyntaxNode(node.id) &&
 				typeof node.id.name === "string" &&
-				(bindings.has(node.id) ||
+				// `var a; var a = new Map(...)` declares one binding, so the
+				// declarator is compared through the binding it names.
+				(bindings.has(binding(node.id) ?? node.id) ||
 					/^serverIslandMap(?:\$\d+)?$/.test(node.id.name)) &&
 				nonEmptyMap(node.init)
 			)
