@@ -1024,7 +1024,7 @@ describe.sequential("Astro artifact builds", () => {
 		).rejects.toHaveProperty(
 			"cause.message",
 			expect.stringMatching(
-				/unresolved dynamic or native runtime dependency resolution.*Bundle a fixed package import.*dependencyStrategy: "install"/,
+				/left unresolved runtime package imports in the Function Artifact: missing-runtime-package\..*dependencyStrategy: "install"/,
 			),
 		);
 	});
@@ -1038,7 +1038,7 @@ describe.sequential("Astro artifact builds", () => {
 		).rejects.toHaveProperty(
 			"cause.message",
 			expect.stringMatching(
-				/unresolved dynamic or native runtime dependency resolution.*Bundle a fixed package import.*dependencyStrategy: "install"/,
+				/left unresolved runtime package imports in the Function Artifact: missing-runtime-package\..*dependencyStrategy: "install"/,
 			),
 		);
 	});
