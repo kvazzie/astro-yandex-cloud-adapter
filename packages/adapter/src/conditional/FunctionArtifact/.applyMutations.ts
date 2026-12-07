@@ -14,6 +14,7 @@ import {
 	isAbsolute,
 	join,
 	relative,
+	resolve,
 	sep,
 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,13 +36,10 @@ export function applyPreparation(plan: PreparationPlan) {
 					case "removeDirectory":
 						// Without its trailing separator, a linked output is removed as the
 						// link; rm through "dir/" leaves the link and its target in place.
-						await rm(
-							fileURLToPath(mutation.path).replace(
-								/[\\/]+$/,
-								"",
-							),
-							{ recursive: true, force: true },
-						);
+						await rm(resolve(fileURLToPath(mutation.path)), {
+							recursive: true,
+							force: true,
+						});
 						break;
 					case "copyFile":
 						await replaceFile(

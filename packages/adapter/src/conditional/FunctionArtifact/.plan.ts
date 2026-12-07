@@ -272,10 +272,13 @@ export function planPreparation(
 							to: destination,
 						});
 				}
-				pendingWrites.push(...writes);
+				for (const write of writes) pendingWrites.push(write);
 			}
-			mutations.push(...notFound.mutations);
-			mutations.push(...pendingWrites);
+			// One push per mutation keeps a large build within the argument limit.
+			for (const mutation of notFound.mutations)
+				mutations.push(mutation);
+			for (const mutation of pendingWrites)
+				mutations.push(mutation);
 			return {
 				mutations,
 				plannedOutput: {
