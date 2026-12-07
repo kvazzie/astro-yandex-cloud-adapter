@@ -109,7 +109,10 @@ export async function hasRuntimeImageCalls(
 	const runtimeLoaderModules: string[] = [];
 	for (const [url, { declarations, syntax }] of modules) {
 		const dispatchNames = new Map<string, "page" | "island">();
-		const inlineIslandMaps: SyntaxNode[] = [];
+		const inlineMaps: {
+			kind: "page" | "island";
+			init: SyntaxNode;
+		}[] = [];
 		const binding = readIdentifierBindings(syntax);
 		// Redeclarations share one binding, so both sides resolve through it.
 		const namesDeclaration = (
@@ -124,16 +127,19 @@ export async function hasRuntimeImageCalls(
 		};
 		// Manifest property names survive identifier minification.
 		visitSyntax(syntax, (node, ancestors) => {
-			// Astro's separately emitted island manifest exports its map as default,
-			// as build completion reads it.
+			// Astro 7.1.6's separately emitted island manifest exports its map as
+			// `serverIslandMap`; a default export is accepted too.
 			if (url.includes("server-island-manifest")) {
 				const local =
 					node.type === "ExportDefaultDeclaration"
 						? node.declaration
 						: node.type === "ExportSpecifier" &&
 							  isSyntaxNode(node.exported) &&
-							  (node.exported.name ??
-									getStaticString(node.exported)) === "default"
+							  ["default", "serverIslandMap"].includes(
+									typeof node.exported.name === "string"
+										? node.exported.name
+										: (getStaticString(node.exported) ?? ""),
+							  )
 							? node.local
 							: undefined;
 				if (
@@ -148,7 +154,7 @@ export async function hasRuntimeImageCalls(
 					isSyntaxNode(local) &&
 					node.type === "ExportDefaultDeclaration"
 				)
-					inlineIslandMaps.push(local);
+					inlineMaps.push({ kind: "island", init: local });
 			}
 			if (node.type !== "Property" || !isSyntaxNode(node.key))
 				return;
@@ -185,6 +191,18 @@ export async function hasRuntimeImageCalls(
 							);
 					});
 			}
+			// A manifest can hold its map inline: `pageMap: new Map([...])`.
+			if (
+				(key === "pageMap" || key === "serverIslandMap") &&
+				isSyntaxNode(node.value) &&
+				node.value.type === "NewExpression"
+			) {
+				inlineMaps.push({
+					kind: key === "pageMap" ? "page" : "island",
+					init: node.value,
+				});
+				return;
+			}
 			if (
 				!isSyntaxNode(node.value) ||
 				node.value.type !== "Identifier" ||
@@ -203,10 +221,7 @@ export async function hasRuntimeImageCalls(
 				);
 		});
 		const maps: { kind: "page" | "island"; init: unknown }[] = [
-			...inlineIslandMaps.map((init) => ({
-				kind: "island" as const,
-				init,
-			})),
+			...inlineMaps,
 		];
 		for (const [name, declaration] of declarations) {
 			const kind =
@@ -328,9 +343,16 @@ export async function hasRuntimeImageCalls(
 					statement.type === "ExportDefaultDeclaration")
 					? statement.declaration
 					: statement;
+			// `export default (x) => service.getURL(x)` exports a wrapper by value.
 			if (
 				!isSyntaxNode(node) ||
-				node.type !== "FunctionDeclaration"
+				!(
+					node.type === "FunctionDeclaration" ||
+					(isSyntaxNode(statement) &&
+						statement.type === "ExportDefaultDeclaration" &&
+						(node.type === "ArrowFunctionExpression" ||
+							node.type === "FunctionExpression"))
+				)
 			)
 				continue;
 			let callsService = false;
@@ -369,6 +391,19 @@ export async function hasRuntimeImageCalls(
 					declaration.init.type === "FunctionExpression")
 			)
 				candidates.push([name, declaration.init]);
+		// A call counts only when it reaches the module-level wrapper, not a
+		// parameter or local of the same name.
+		const callBinding = readIdentifierBindings(syntax);
+		const moduleLevel = topLevelBindings(syntax);
+		const callsWrapper = (callee: SyntaxNode) => {
+			const declared = callBinding(callee);
+			return (
+				typeof callee.name === "string" &&
+				functions.has(callee.name) &&
+				declared !== undefined &&
+				moduleLevel.has(declared)
+			);
+		};
 		for (let grew = true; grew;) {
 			grew = false;
 			for (const [name, node] of candidates) {
@@ -378,8 +413,7 @@ export async function hasRuntimeImageCalls(
 					if (
 						child.type === "CallExpression" &&
 						isSyntaxNode(child.callee) &&
-						((typeof child.callee.name === "string" &&
-							functions.has(child.callee.name)) ||
+						(callsWrapper(child.callee) ||
 							// `const image = (x) => service.getURL(x)` calls the service itself.
 							(child.callee.type === "MemberExpression" &&
 								isSyntaxNode(child.callee.property) &&

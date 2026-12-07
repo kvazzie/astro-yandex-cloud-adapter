@@ -45,7 +45,11 @@ import {
 	type RoutePlan,
 } from "../../packages/adapter/src/mandatory/ArtifactGeneration/RouteRequirements";
 import { hasRuntimeImageCalls } from "../../packages/adapter/src/mandatory/ArtifactGeneration/RuntimeImageRoutes.ts";
-import { hasServerIslandEntries } from "../../packages/adapter/src/mandatory/ArtifactGeneration";
+import {
+	hasServerIslandEntries,
+	writeDeploymentManifest,
+} from "../../packages/adapter/src/mandatory/ArtifactGeneration";
+import { reportArtifactSizes } from "../../packages/adapter/src/mandatory/ArtifactGeneration/.sizeReport.ts";
 import {
 	planPackageFiles,
 	validateFunctionEntrypoint,
@@ -164,7 +168,15 @@ async function seedFixtureTarballCache(
 }
 
 /** Runs the npm CLI without a shell; Windows exposes npm only as npm.cmd. */
-function npmCli(args: string[], options: ExecFileOptions = {}) {
+function npmCli(args: string[], given: ExecFileOptions = {}) {
+	// Fixture packs and installs must write files whatever the user's npmrc says.
+	const options = {
+		...given,
+		env: {
+			...(given.env ?? process.env),
+			npm_config_dry_run: "false",
+		},
+	};
 	if (process.platform !== "win32")
 		return promisify(execFile)("npm", args, options);
 	// Prefer the running npm, then one beside node.exe, then the npm on PATH.
@@ -6923,6 +6935,75 @@ ${f.index}`,
 		},
 	);
 
+	it("reports the bytes of an artifact whose path holds #", async () => {
+		const directory = await mkdtemp(
+			join(tmpdir(), "astro-size-report-"),
+		);
+		directories.push(directory);
+		await mkdir(join(directory, "static"));
+		await writeFile(join(directory, "static", "a.txt"), "x");
+		await mkdir(join(directory, "static#v2"));
+		await writeFile(
+			join(directory, "static#v2", "b.txt"),
+			"yyyy",
+		);
+		const info = vi.fn();
+		await reportArtifactSizes(
+			pathToFileURL(`${directory}/`),
+			{
+				artifacts: {
+					client: { id: "client:primary", path: "static#v2" },
+					functions: [],
+				},
+			} as never,
+			{ info, warn: () => {} } as never,
+		);
+		expect(info).toHaveBeenCalledWith(
+			expect.stringContaining(
+				"static#v2: 4 local bytes in 1 files",
+			),
+		);
+	});
+
+	it("replaces a linked deployment manifest instead of writing through it", async () => {
+		const directory = await mkdtemp(
+			join(tmpdir(), "astro-manifest-link-"),
+		);
+		directories.push(directory);
+		const outside = join(directory, "outside.json");
+		await writeFile(outside, "keep");
+		const outDir = pathToFileURL(join(directory, "dist") + "/");
+		await mkdir(new URL("client/", outDir), { recursive: true });
+		await symlink(
+			outside,
+			fileURLToPath(new URL("yandex-cloud.json", outDir)),
+		);
+		await writeDeploymentManifest(
+			outDir,
+			{
+				base: "/",
+				build: { client: new URL("client/", outDir) },
+			} as never,
+			{
+				deploymentTarget: Options.Targets.ObjectStorageTarget,
+				routePlan: {
+					routes: [],
+					base: "/",
+					trailingSlash: "ignore",
+				},
+				functions: [],
+				apiGateway: false,
+				recursive404: false,
+			},
+		);
+		expect(await readFile(outside, "utf8")).toBe("keep");
+		expect(
+			(
+				await lstat(new URL("yandex-cloud.json", outDir))
+			).isFile(),
+		).toBe(true);
+	});
+
 	it.each<{
 		name: string;
 		files: Record<string, string>;
@@ -6933,6 +7014,31 @@ ${f.index}`,
 			files: {
 				"index.js":
 					"const a=new Map([]);export const m={serverIslandMap:a};function f(){const a=new Map([['X',()=>import('./x.js')]]);return a}",
+			},
+			expected: false,
+		},
+		{
+			name: "Astro 7.1.6's named serverIslandMap export",
+			files: {
+				"index.js": "export const m={};",
+				"chunks/_virtual_astro_server-island-manifest-x.js":
+					"var e=new Map([['Card',()=>import('../card.js')]]);var t=new Map([]);export {e as serverIslandMap,t as serverIslandNameMap};",
+			},
+			expected: true,
+		},
+		{
+			name: "an inline map in the manifest",
+			files: {
+				"index.js":
+					"export const m={serverIslandMap:new Map([['Card',()=>import('./card.js')]])};",
+			},
+			expected: true,
+		},
+		{
+			name: "a nested declaration named serverIslandMap",
+			files: {
+				"index.js":
+					"const a=new Map([]);export const m={serverIslandMap:a};function f(){const serverIslandMap=new Map([['X',()=>import('./x.js')]]);return serverIslandMap}",
 			},
 			expected: false,
 		},
@@ -7209,6 +7315,48 @@ ${f.index}`,
 					"import * as images from './assets.mjs'; export const image = images.renderImage({});",
 			},
 			expected: true,
+		},
+		{
+			name: "island manifest's named serverIslandMap export",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b,serverIslandMap:()=>import('./chunks/_virtual_astro_server-island-manifest-x.js')};",
+			page: "export const page = true;",
+			files: {
+				"chunks/_virtual_astro_server-island-manifest-x.js":
+					"var e=new Map([['Card',()=>import('../card.js')]]);var t=new Map([]);export {e as serverIslandMap,t as serverIslandNameMap};",
+				"card.js":
+					"import * as images from './assets.mjs'; export const image = images.renderImage({});",
+			},
+			expected: true,
+		},
+		{
+			name: "inline pageMap in the manifest",
+			index:
+				"export const m={pageMap:new Map([['page:foo',()=>import('./foo.js')]])};",
+			page: "import * as images from './assets.mjs'; export const image = images.renderImage({});",
+			expected: true,
+		},
+		{
+			name: "default-exported arrow wrapper",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import image from './img.mjs'; export const x = image({});",
+			files: {
+				"img.mjs":
+					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; export default (x) => service.getURL(x);',
+			},
+			expected: true,
+		},
+		{
+			name: "function value whose parameter shadows a wrapper",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import { format } from './img.mjs'; export const x = format(String);",
+			files: {
+				"img.mjs":
+					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; export const format = (image) => image(1); const image = (x) => service.getURL(x);',
+			},
+			expected: false,
 		},
 		{
 			name: "default-exported image wrapper declaration",
@@ -11487,6 +11635,10 @@ console.log(JSON.stringify({ notFound: m.handler({}, {}).notFound.length, other:
 		{ directOrigin: "https://static.example/?#", valid: false },
 		{
 			directOrigin: "https://static.example/path",
+			valid: false,
+		},
+		{
+			directOrigin: "https://static.example/a/..",
 			valid: false,
 		},
 	])(
