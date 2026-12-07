@@ -4,6 +4,7 @@ import type { AstroAdapter, AstroConfig } from "astro";
 import type { InlineConfig } from "vite";
 
 import type { DependencyStrategy } from "../../Options";
+import type { RoutePlan } from "../../mandatory/ArtifactGeneration/RouteRequirements";
 
 export function assertUserExternals(
 	config: AstroConfig,
@@ -43,6 +44,33 @@ export function sharpImageService(
 				message:
 					"Sharp and runtime image transformation are experimental in Yandex Cloud Functions.",
 			};
+}
+
+/**
+ * The image endpoint a bundle would serve with Sharp. nft cannot follow the
+ * computed load of a bundled Sharp's native binary, so the endpoint fails at
+ * runtime; install mode delivers Sharp as a package.
+ */
+export function bundledSharpImageEndpoint(
+	strategy: DependencyStrategy,
+	// Hooks called with a partial configuration may omit the image service.
+	config: { image: { service?: { entrypoint: string } } },
+	routePlan: RoutePlan,
+): string | undefined {
+	if (
+		strategy !== "bundle" ||
+		config.image.service?.entrypoint !==
+			"astro/assets/services/sharp"
+	)
+		return undefined;
+	// Astro registers two internal endpoints: Actions and the image endpoint.
+	return routePlan.routes.find(
+		(route) =>
+			route.kind === "on-demand" &&
+			route.origin === "internal" &&
+			route.routeKind === "endpoint" &&
+			!route.pattern.includes("/_actions/"),
+	)?.pattern;
 }
 
 function assertBundleUserExternals(config: AstroConfig): void {

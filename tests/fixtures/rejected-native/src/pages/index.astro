@@ -1,1 +1,12 @@
+---
+import { getImage } from "astro:assets";
+
+const image = await getImage({
+	src: "https://images.example/photo.png",
+	width: 8,
+	height: 8,
+});
+---
+
 <!doctype html><title>Rejected native dependency</title>
+<img src={image.src} width="8" height="8" alt="" />

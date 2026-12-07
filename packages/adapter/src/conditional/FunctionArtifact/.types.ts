@@ -15,6 +15,8 @@ export interface PreparationSettings {
 	readonly dependencyStrategy: "bundle" | "install";
 	readonly recursive404: boolean;
 	readonly includeLocal?: boolean;
+	/** Extra runtime packages to pin that dependency tracing cannot see; see ADR 0011. */
+	readonly includeDependencies?: readonly string[];
 }
 export interface FunctionArtifactDescriptor {
 	readonly id: string;
@@ -27,23 +29,37 @@ export interface PreparationOutput {
 	readonly routePlan: RoutePlan;
 	readonly functions: readonly FunctionArtifactDescriptor[];
 }
+/**
+ * Mutations that carry `root`, the Function Artifact directory, stay within
+ * it. `removeDirectory` carries no `root`: it removes the build's server
+ * output directory, recursively, when the build has no Function Artifact, and
+ * the plan checks first that this directory does not overlap the client
+ * output.
+ */
 export type Mutation =
 	| {
 			readonly kind: "writeBinaryFile";
+			readonly root: URL;
 			readonly path: URL;
 			readonly contents: Uint8Array;
 	  }
 	| {
 			readonly kind: "writeFile";
+			readonly root: URL;
 			readonly path: URL;
 			readonly contents: string;
 	  }
 	| {
 			readonly kind: "copyFile";
+			readonly root: URL;
 			readonly from: URL;
 			readonly to: URL;
 	  }
-	| { readonly kind: "mkdir"; readonly path: URL }
+	| {
+			readonly kind: "mkdir";
+			readonly root: URL;
+			readonly path: URL;
+	  }
 	| { readonly kind: "removeDirectory"; readonly path: URL };
 export interface PreparationPlan {
 	readonly mutations: readonly Mutation[];

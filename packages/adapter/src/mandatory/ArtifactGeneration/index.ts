@@ -23,10 +23,13 @@ import {
 	getStaticString,
 	isSyntaxNode,
 	parseModule,
+	readIdentifierBindings,
+	type SyntaxNode,
 	visitSyntax,
 } from "../../.emittedModules.ts";
 import { generateApiGatewaySpecificationTemplate } from "../../conditional/ApiGatewaySpecificationTemplate";
 import {
+	clientDocuments,
 	manifestRoutes,
 	reconcileRoutes,
 	registeredOnDemandRoutes,
@@ -81,7 +84,8 @@ export function completeBuild<E>(
 		});
 		const hasFunction = entrypoint.ok;
 		const routePlan = yield* Effect.tryPromise({
-			try: () => inspectRoutes(build, entrypoint),
+			try: () =>
+				inspectRoutes(build, entrypoint, policy.recursive404),
 			catch: (cause) =>
 				new FunctionArtifact.Errors.InvalidArtifact({
 					message:
@@ -147,6 +151,7 @@ async function inspectRoutes(
 	entrypoint: Awaited<
 		ReturnType<typeof validateFunctionEntrypoint>
 	>,
+	recursive404: boolean,
 ): Promise<RoutePlan> {
 	const { config } = build;
 	const requireEntrypoint = () => {
@@ -163,17 +168,33 @@ async function inspectRoutes(
 		dot: true,
 		onlyFiles: true,
 	});
-	const clientHtml = (
-		await Promise.all(
-			clientFiles
-				.filter((file) => file.endsWith(".html"))
-				.map((file) =>
-					readFile(join(fileURLToPath(client), file), "utf8"),
-				),
-		)
-	).join("\n");
+	// A fixed number of reads in flight keeps open file descriptors bounded
+	// on sites with many pages.
+	const htmlFiles = clientFiles.filter((file) =>
+		file.endsWith(".html"),
+	);
+	const htmlContents: string[] = [];
+	let nextHtml = 0;
+	await Promise.all(
+		Array.from(
+			{ length: Math.min(16, htmlFiles.length) },
+			async () => {
+				while (nextHtml < htmlFiles.length) {
+					const index = nextHtml++;
+					htmlContents[index] = await readFile(
+						join(fileURLToPath(client), htmlFiles[index]!),
+						"utf8",
+					);
+				}
+			},
+		),
+	);
+	const clientHtml = new Map(
+		htmlFiles.map((file, index) => [file, htmlContents[index]!]),
+	);
 	const evidence = {
 		base: normalizedBase(config.base),
+		site: config.site,
 		clientDirectory: client,
 		clientFiles,
 		clientHtml,
@@ -182,6 +203,10 @@ async function inspectRoutes(
 		emittedAssets: build.emittedAssets,
 		hasFunction: entrypoint.ok,
 		trailingSlash: config.trailingSlash,
+		// Astro writes `/x/` as `x.html` or `x/index.html` by build.format.
+		buildFormat: config.build.format,
+		// Image evidence scans a 404 page at both slash spellings only where the Manifest maps it.
+		recursive404,
 		hasServerIslands: await hasServerIslandEntries(
 			config.build.server,
 		),
@@ -192,13 +217,18 @@ async function inspectRoutes(
 		),
 		imageEndpoint: config.image.endpoint.route,
 	};
-	if (requiredOnDemandRoutes(evidence).length)
+	if (
+		requiredOnDemandRoutes({
+			...evidence,
+			clientDocuments: clientDocuments(evidence),
+		}).length
+	)
 		requireEntrypoint();
 	return reconcileRoutes(evidence);
 }
 
 /** Reads emitted island loader entries without executing application code at build time. */
-async function hasServerIslandEntries(
+export async function hasServerIslandEntries(
 	directory: URL,
 ): Promise<boolean> {
 	const files = await glob(
@@ -234,7 +264,14 @@ async function hasServerIslandEntries(
 				"utf8",
 			),
 		);
-		const bindings = new Set<string>();
+		// A minifier reuses short names, so a reference is matched to the
+		// declaration it is bound to, not to every declaration of that name.
+		const binding = readIdentifierBindings(syntax);
+		const bindings = new Set<SyntaxNode>();
+		const bind = (identifier: SyntaxNode) => {
+			const declared = binding(identifier);
+			if (declared) bindings.add(declared);
+		};
 		visitSyntax(syntax, (node) => {
 			if (
 				node.type === "Property" &&
@@ -247,7 +284,7 @@ async function hasServerIslandEntries(
 				node.value.type === "Identifier" &&
 				typeof node.value.name === "string"
 			)
-				bindings.add(node.value.name);
+				bind(node.value);
 			// Astro's separately emitted island manifest exports the map as default.
 			if (!file.includes("server-island-manifest")) return;
 			if (node.type === "ExportDefaultDeclaration") {
@@ -257,7 +294,7 @@ async function hasServerIslandEntries(
 					node.declaration.type === "Identifier" &&
 					typeof node.declaration.name === "string"
 				)
-					bindings.add(node.declaration.name);
+					bind(node.declaration);
 			}
 			if (
 				node.type === "ExportNamedDeclaration" &&
@@ -275,7 +312,7 @@ async function hasServerIslandEntries(
 						typeof specifier.local.name !== "string"
 					)
 						continue;
-					bindings.add(specifier.local.name);
+					bind(specifier.local);
 				}
 		});
 		visitSyntax(syntax, (node) => {
@@ -283,7 +320,7 @@ async function hasServerIslandEntries(
 				node.type === "VariableDeclarator" &&
 				isSyntaxNode(node.id) &&
 				typeof node.id.name === "string" &&
-				(bindings.has(node.id.name) ||
+				(bindings.has(node.id) ||
 					/^serverIslandMap(?:\$\d+)?$/.test(node.id.name)) &&
 				nonEmptyMap(node.init)
 			)
