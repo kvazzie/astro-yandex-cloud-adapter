@@ -48,6 +48,41 @@ export async function planPackageFiles(
 		files,
 		serverDirectory,
 	);
+	// The trace names files by their canonical paths. Planning from file
+	// contents alone has no server output on disk to canonicalize.
+	const server = await realpath(
+		fileURLToPath(serverDirectory),
+	).catch((error: unknown) => {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT")
+			return fileURLToPath(serverDirectory);
+		throw error;
+	});
+	const outsideServer = (file: string) => {
+		const path = relative(server, file);
+		return (
+			path === ".." ||
+			path.startsWith(`..${sep}`) ||
+			isAbsolute(path)
+		);
+	};
+	// The artifact moves the server output, so a server file that reads one of
+	// its files by the absolute build path finds nothing after deployment.
+	const fixedReads = [...trace.requests]
+		.filter(
+			([target, byParent]) =>
+				!outsideServer(target) &&
+				[...byParent].some(
+					([parent, requests]) =>
+						!outsideServer(parent) &&
+						requests.some((request) => request.fixed),
+				),
+		)
+		.map(([target]) => target)
+		.sort();
+	if (fixedReads.length)
+		throw new Error(
+			`The Function Artifact reads ${fixedReads.join(", ")} by its absolute build path, which the deployed Function Artifact does not have. Derive the path from import.meta.url or __filename instead.`,
+		);
 	if (strategy === "install") {
 		const graph = await resolvePinnedRuntimeDependencies(
 			appRoot,
@@ -92,18 +127,7 @@ export async function planPackageFiles(
 		);
 	// Nor does it carry another traced file outside the server output, such as
 	// data a handler reads at runtime.
-	// The trace names files by their canonical paths.
-	const server = await realpath(fileURLToPath(serverDirectory));
-	const outside = [...trace.files]
-		.filter((file) => {
-			const path = relative(server, file);
-			return (
-				path === ".." ||
-				path.startsWith(`..${sep}`) ||
-				isAbsolute(path)
-			);
-		})
-		.sort();
+	const outside = [...trace.files].filter(outsideServer).sort();
 	if (outside.length)
 		throw new Error(
 			`The Function Artifact loads ${outside.join(", ")} from outside the server output, which the Function Artifact does not deliver. Emit the file into the server output.`,

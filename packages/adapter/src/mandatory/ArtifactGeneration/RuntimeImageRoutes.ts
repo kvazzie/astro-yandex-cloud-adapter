@@ -291,20 +291,20 @@ export async function hasRuntimeImageCalls(
 		});
 		if (!astroAssets || !Array.isArray(syntax.body)) continue;
 		const functions = new Set<string>();
+		const exported = new Set<string>();
 		for (const statement of syntax.body as unknown[]) {
 			const node =
 				isSyntaxNode(statement) &&
-				statement.type === "ExportNamedDeclaration"
+				(statement.type === "ExportNamedDeclaration" ||
+					statement.type === "ExportDefaultDeclaration")
 					? statement.declaration
 					: statement;
 			if (
 				!isSyntaxNode(node) ||
-				node.type !== "FunctionDeclaration" ||
-				!isSyntaxNode(node.id) ||
-				typeof node.id.name !== "string"
+				node.type !== "FunctionDeclaration"
 			)
 				continue;
-			const name = node.id.name;
+			let callsService = false;
 			visitSyntax(node, (child) => {
 				if (
 					child.type === "CallExpression" &&
@@ -314,8 +314,20 @@ export async function hasRuntimeImageCalls(
 					(child.callee.property.name ??
 						getStaticString(child.callee.property)) === "getURL"
 				)
-					functions.add(name);
+					callsService = true;
 			});
+			if (!callsService) continue;
+			// `export default function (x) {}` has no local name to call it by.
+			if (
+				isSyntaxNode(statement) &&
+				statement.type === "ExportDefaultDeclaration"
+			)
+				exported.add("default");
+			if (
+				isSyntaxNode(node.id) &&
+				typeof node.id.name === "string"
+			)
+				functions.add(node.id.name);
 		}
 		for (const [name, declaration] of declarations) {
 			// A function value that calls a wrapper is a wrapper; a call evaluated at
@@ -336,8 +348,17 @@ export async function hasRuntimeImageCalls(
 					functions.add(name);
 			});
 		}
-		const exported = new Set<string>();
 		for (const node of syntax.body as unknown[]) {
+			// `export default image` exports a local wrapper by value.
+			if (
+				isSyntaxNode(node) &&
+				node.type === "ExportDefaultDeclaration" &&
+				isSyntaxNode(node.declaration) &&
+				node.declaration.type === "Identifier" &&
+				typeof node.declaration.name === "string" &&
+				functions.has(node.declaration.name)
+			)
+				exported.add("default");
 			// `export { a as b } from "./x"` names x's `a`; the forwarding pass classifies it.
 			if (
 				!isSyntaxNode(node) ||

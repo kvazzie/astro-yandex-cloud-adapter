@@ -191,9 +191,12 @@ function declareBindingPattern(
 	if (
 		pattern.type === "Identifier" &&
 		typeof pattern.name === "string"
-	)
-		scope.bindings.set(pattern.name, pattern);
-	else if (pattern.type === "RestElement")
+	) {
+		// Only var and function declarations can repeat a name in one scope,
+		// and every repeat names the first declaration's binding.
+		if (!scope.bindings.has(pattern.name))
+			scope.bindings.set(pattern.name, pattern);
+	} else if (pattern.type === "RestElement")
 		declareBindingPattern(scope, pattern.argument);
 	else if (pattern.type === "AssignmentPattern")
 		declareBindingPattern(scope, pattern.left);

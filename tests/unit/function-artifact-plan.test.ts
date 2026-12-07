@@ -1188,6 +1188,51 @@ describe("Function Artifact mutation plans", () => {
 		},
 	);
 
+	it("rejects a server file that reads server output by its absolute build path", async () => {
+		const f = await fixture();
+		const data = new URL("data.json", f.server);
+		await writeFile(data, "{}");
+		await writeFile(
+			new URL("index.js", f.server),
+			`import { readFileSync } from "node:fs"; export const data = readFileSync(${JSON.stringify(fileURLToPath(data))}, "utf8");${f.index}`,
+		);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					settings,
+					{
+						resolve: () => Promise.reject(new Error("unused")),
+					},
+				),
+			),
+		).rejects.toThrow(
+			/data\.json by its absolute build path.*import\.meta\.url or __filename/s,
+		);
+	});
+
+	it("accepts a server file that reads server output relative to the module", async () => {
+		const f = await fixture();
+		await writeFile(new URL("data.json", f.server), "{}");
+		await writeFile(
+			new URL("index.js", f.server),
+			`import { readFileSync } from "node:fs"; export const data = readFileSync(new URL("./data.json", import.meta.url), "utf8");${f.index}`,
+		);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					settings,
+					{
+						resolve: () => Promise.reject(new Error("unused")),
+					},
+				),
+			),
+		).resolves.toBeDefined();
+	});
+
 	it.each([
 		{
 			loader: "a traced native addon",
@@ -6895,6 +6940,47 @@ ${f.index}`,
 			expected: true,
 		},
 		{
+			name: "default-exported image wrapper declaration",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import image from './img.mjs'; export const x = image({});",
+			files: {
+				"img.mjs":
+					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; export default function image(x){return service.getURL(x)}',
+			},
+			expected: true,
+		},
+		{
+			name: "anonymous default-exported image wrapper",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import image from './img.mjs'; export const x = image({});",
+			files: {
+				"img.mjs":
+					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; export default function (x){return service.getURL(x)}',
+			},
+			expected: true,
+		},
+		{
+			name: "local image wrapper exported as default by name",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import image from './img.mjs'; export const x = image({});",
+			files: {
+				"img.mjs":
+					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; function renderImage(x){return service.getURL(x)} export default renderImage;',
+			},
+			expected: true,
+		},
+		{
+			// A repeated var names the same binding as the first declaration.
+			name: "local wrapper redeclared by a nested var",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: 'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; function getImage(c){return service.getURL(c)} var render=(x)=>getImage(x); if (false) { var render; } export const y = render({});',
+			expected: true,
+		},
+		{
 			name: "loader in a separately emitted island manifest",
 			index:
 				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b,serverIslandMap:()=>import('./chunks/_virtual_astro_server-island-manifest-x.js')};",
@@ -8592,6 +8678,53 @@ console.log(JSON.stringify(m.helped));`,
 			await readFile(new URL("entry.mjs", target), "utf8"),
 		).toBe("export {};\n");
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"removes a server output whose name ends in a backslash and keeps its namesake",
+		async () => {
+			const f = await fixture();
+			const outDir = f.build.config.outDir;
+			// On POSIX a backslash is part of the name, not a separator.
+			const server = new URL("function%5C/", outDir);
+			await mkdir(server, { recursive: true });
+			await writeFile(
+				new URL("entry.mjs", server),
+				"export {};\n",
+			);
+			const namesake = new URL("function/", outDir);
+			await mkdir(namesake, { recursive: true });
+			await writeFile(new URL("keep.txt", namesake), "keep");
+			const build = {
+				...f.build,
+				config: {
+					...f.build.config,
+					build: { ...f.build.config.build, server },
+				},
+			};
+			const routePlan = {
+				...f.routePlan,
+				routes: f.routePlan.routes.filter(
+					(route) => route.kind === "prerendered",
+				),
+			};
+			const plan = await Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					build,
+					routePlan,
+					settings,
+				),
+			);
+			await Effect.runPromise(
+				FunctionArtifact.applyPreparation(plan),
+			);
+			await expect(lstat(server)).rejects.toMatchObject({
+				code: "ENOENT",
+			});
+			expect(
+				await readFile(new URL("keep.txt", namesake), "utf8"),
+			).toBe("keep");
+		},
+	);
 
 	it("keeps a server output that a client directory link's target contains", async () => {
 		const f = await fixture();
