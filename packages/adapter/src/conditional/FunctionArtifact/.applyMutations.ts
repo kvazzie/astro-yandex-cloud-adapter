@@ -6,6 +6,7 @@ import {
 	realpath,
 	rename,
 	rm,
+	stat,
 	writeFile,
 } from "node:fs/promises";
 import {
@@ -126,6 +127,11 @@ async function createDirectory(root: URL, directory: URL) {
 				throw cause;
 		}
 		current = await realWithin(root, current);
+		// An existing file at the path is not the directory the plan needs.
+		if (!(await stat(current)).isDirectory())
+			throw new Error(
+				`Cannot create the directory ${current}: a file is already there.`,
+			);
 	}
 }
 
