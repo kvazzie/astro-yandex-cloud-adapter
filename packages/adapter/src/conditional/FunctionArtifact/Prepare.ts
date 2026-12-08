@@ -167,6 +167,9 @@ export async function planPackageFiles(
 				? `${first}/${segments[at + 2] ?? ""}`
 				: first;
 			return (
+				// The install creates the node_modules directory, which nft lists
+				// when the application links it elsewhere.
+				(at >= 0 && first === undefined) ||
 				(name !== undefined && installedNames.has(name)) ||
 				packageDirectories.some(
 					(directory) => !outsideOf(directory, file),

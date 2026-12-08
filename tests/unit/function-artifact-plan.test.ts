@@ -1283,6 +1283,59 @@ describe("Function Artifact mutation plans", () => {
 		},
 	);
 
+	it("accepts an install artifact whose node_modules is a link the install replaces", async () => {
+		const f = await fixture();
+		// A moved application can link node_modules to the original one; nft
+		// lists the link it passes through.
+		const original = await mkdtemp(
+			join(tmpdir(), "astro-linked-modules-"),
+		);
+		directories.push(original);
+		const store = join(original, "node_modules");
+		await mkdir(join(store, "helper"), { recursive: true });
+		const pkg = { name: "helper", version: "1.0.0" };
+		await writeFile(
+			join(store, "helper", "package.json"),
+			JSON.stringify(pkg),
+		);
+		await writeFile(
+			join(store, "helper", "index.js"),
+			"export default 1;",
+		);
+		await symlink(
+			store,
+			fileURLToPath(new URL("node_modules", f.root)),
+			"dir",
+		);
+		await writeFile(
+			new URL("package-lock.json", f.root),
+			JSON.stringify({
+				lockfileVersion: 3,
+				packages: {
+					"node_modules/helper": {
+						...pkg,
+						resolved: "https://registry.example/helper.tgz",
+						integrity: "sha512-helper",
+					},
+				},
+			}),
+		);
+		await writeFile(
+			new URL("index.js", f.server),
+			"import 'helper';" + f.index,
+		);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					{ ...settings, dependencyStrategy: "install" },
+					{ resolve: () => Promise.resolve({}) },
+				),
+			),
+		).resolves.toBeDefined();
+	});
+
 	it("rejects an install artifact that reads an application file outside the server output", async () => {
 		const f = await fixture();
 		await writeFile(
