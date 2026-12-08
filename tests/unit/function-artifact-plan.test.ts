@@ -169,12 +169,13 @@ async function seedFixtureTarballCache(
 
 /** Runs the npm CLI without a shell; Windows exposes npm only as npm.cmd. */
 function npmCli(args: string[], given: ExecFileOptions = {}) {
-	// Fixture packs and installs must write files whatever the user's npmrc says.
+	// Fixture packs and installs must write local files whatever the user's npmrc says.
 	const options = {
 		...given,
 		env: {
 			...(given.env ?? process.env),
 			npm_config_dry_run: "false",
+			npm_config_global: "false",
 		},
 	};
 	if (process.platform !== "win32")
@@ -6965,6 +6966,126 @@ ${f.index}`,
 		);
 	});
 
+	it("removes the temporary document when the manifest cannot replace its destination", async () => {
+		const directory = await mkdtemp(
+			join(tmpdir(), "astro-manifest-dir-"),
+		);
+		directories.push(directory);
+		const outDir = pathToFileURL(join(directory, "dist") + "/");
+		await mkdir(new URL("client/", outDir), { recursive: true });
+		// A non-empty directory cannot be replaced by a file.
+		await mkdir(new URL("yandex-cloud.json/", outDir));
+		await writeFile(
+			new URL("yandex-cloud.json/keep", outDir),
+			"",
+		);
+		await expect(
+			writeDeploymentManifest(
+				outDir,
+				{
+					base: "/",
+					build: { client: new URL("client/", outDir) },
+				} as never,
+				{
+					deploymentTarget: Options.Targets.ObjectStorageTarget,
+					routePlan: {
+						routes: [],
+						base: "/",
+						trailingSlash: "ignore",
+					},
+					functions: [],
+					apiGateway: false,
+					recursive404: false,
+				},
+			),
+		).rejects.toThrow();
+		expect(
+			(await readdir(outDir)).filter((name) =>
+				name.endsWith(".tmp"),
+			),
+		).toEqual([]);
+	});
+
+	it("does not report a planned directory where a file already stands", async () => {
+		const directory = await mkdtemp(
+			join(tmpdir(), "astro-mkdir-file-"),
+		);
+		directories.push(directory);
+		const root = pathToFileURL(directory + "/");
+		await writeFile(new URL("assets", root), "file");
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.applyPreparation({
+					mutations: [
+						{
+							kind: "mkdir",
+							root,
+							path: new URL("assets/", root),
+						},
+					],
+					plannedOutput: {
+						routePlan: {
+							routes: [],
+							base: "/",
+							trailingSlash: "ignore",
+						},
+						functions: [],
+					},
+				} as never),
+			),
+		).rejects.toThrow(/a file is already there/);
+	});
+
+	it("rejects removing a server output that a parent link places outside the build output", async () => {
+		const f = await fixture();
+		const outDir = f.build.config.outDir;
+		const elsewhere = await mkdtemp(
+			join(tmpdir(), "astro-elsewhere-"),
+		);
+		directories.push(elsewhere);
+		await mkdir(join(elsewhere, "server"));
+		await writeFile(
+			join(elsewhere, "server", "keep.txt"),
+			"keep",
+		);
+		await symlink(
+			elsewhere,
+			fileURLToPath(new URL("staging", outDir)),
+			"dir",
+		);
+		const build = {
+			...f.build,
+			config: {
+				...f.build.config,
+				build: {
+					...f.build.config.build,
+					server: new URL("staging/server/", outDir),
+				},
+			},
+		};
+		const routePlan = {
+			...f.routePlan,
+			routes: f.routePlan.routes.filter(
+				(route) => route.kind === "prerendered",
+			),
+		};
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					build,
+					routePlan,
+					settings,
+				),
+			),
+		).rejects.toThrow(/resolves outside the build output/);
+		expect(
+			await readFile(
+				join(elsewhere, "server", "keep.txt"),
+				"utf8",
+			),
+		).toBe("keep");
+	});
+
 	it("replaces a linked deployment manifest instead of writing through it", async () => {
 		const directory = await mkdtemp(
 			join(tmpdir(), "astro-manifest-link-"),
@@ -7355,6 +7476,17 @@ ${f.index}`,
 			files: {
 				"img.mjs":
 					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; export const format = (image) => image(1); const image = (x) => service.getURL(x);',
+			},
+			expected: false,
+		},
+		{
+			name: "getURL read through a computed variable key",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import { render } from './img.mjs'; export const x = render({});",
+			files: {
+				"img.mjs":
+					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; const getURL = "other"; export const render = (x) => service[getURL](x);',
 			},
 			expected: false,
 		},
