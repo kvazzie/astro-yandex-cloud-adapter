@@ -6,6 +6,7 @@ import {
 	stat,
 } from "node:fs/promises";
 import {
+	basename,
 	dirname,
 	isAbsolute,
 	join,
@@ -129,6 +130,22 @@ export function planPreparation(
 				)
 					throw new Errors.InvalidArtifact({
 						message: `The server output ${server} overlaps the client output ${client}, so it cannot be removed when the build has no Function Artifact. Use separate build.server and build.client directories.`,
+					});
+				// Removal follows links in the server path's parents but not its last
+				// component, so that location must lie below the real build output.
+				const outDir = fileURLToPath(build.config.outDir);
+				const serverPath = server.replace(/[\\/]+$/, "");
+				const removal = join(
+					await real(dirname(serverPath)),
+					basename(serverPath),
+				);
+				const realOutDir = await real(outDir);
+				if (
+					!within(removal, realOutDir) ||
+					relative(realOutDir, removal) === ""
+				)
+					throw new Errors.InvalidArtifact({
+						message: `The server output ${server} resolves outside the build output ${outDir}, so it cannot be removed when the build has no Function Artifact.`,
 					});
 				return {
 					mutations: [

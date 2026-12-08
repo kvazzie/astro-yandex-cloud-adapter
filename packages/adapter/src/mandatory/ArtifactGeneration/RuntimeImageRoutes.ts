@@ -362,8 +362,7 @@ export async function hasRuntimeImageCalls(
 					isSyntaxNode(child.callee) &&
 					child.callee.type === "MemberExpression" &&
 					isSyntaxNode(child.callee.property) &&
-					(child.callee.property.name ??
-						getStaticString(child.callee.property)) === "getURL"
+					getterName(child.callee) === "getURL"
 				)
 					callsService = true;
 			});
@@ -417,9 +416,7 @@ export async function hasRuntimeImageCalls(
 							// `const image = (x) => service.getURL(x)` calls the service itself.
 							(child.callee.type === "MemberExpression" &&
 								isSyntaxNode(child.callee.property) &&
-								(child.callee.property.name ??
-									getStaticString(child.callee.property)) ===
-									"getURL"))
+								getterName(child.callee) === "getURL"))
 					)
 						wraps = true;
 				});
@@ -874,4 +871,14 @@ function topLevelBindings(program: SyntaxNode): Set<SyntaxNode> {
 				if (isSyntaxNode(declarator)) declare(declarator.id);
 	}
 	return declarations;
+}
+
+/** A member call's static property name; `x[getURL]` reads a variable, not `getURL`. */
+function getterName(callee: SyntaxNode): string | undefined {
+	if (!isSyntaxNode(callee.property)) return undefined;
+	return callee.computed
+		? getStaticString(callee.property)
+		: typeof callee.property.name === "string"
+			? callee.property.name
+			: undefined;
 }
