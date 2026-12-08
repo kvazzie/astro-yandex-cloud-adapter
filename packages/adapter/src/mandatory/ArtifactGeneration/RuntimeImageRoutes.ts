@@ -1,5 +1,5 @@
-import { readFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { readFile, stat } from "node:fs/promises";
+import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import type { IntegrationResolvedRoute } from "astro";
@@ -107,8 +107,64 @@ export async function hasRuntimeImageCalls(
 	const dispatchLoaders = new Set<SyntaxNode>();
 	const pending: string[] = [];
 	const runtimeLoaderModules: string[] = [];
+	// Astro loads the island manifest through `serverIslandMappings`, so a
+	// manualChunks group that renames the file is still the manifest.
+	const islandManifests = new Set(
+		[...modules.keys()].filter((url) =>
+			url.includes("server-island-manifest"),
+		),
+	);
+	for (const [url, { syntax }] of modules)
+		visitSyntax(syntax, (node) => {
+			const key =
+				node.type === "Property" ? propertyKey(node) : undefined;
+			if (
+				(key !== "serverIslandMappings" &&
+					key !== "serverIslandMap") ||
+				!isSyntaxNode(node.value)
+			)
+				return;
+			visitSyntax(node.value, (child) => {
+				const reference =
+					child.type === "ImportExpression"
+						? getStaticString(child.source)
+						: undefined;
+				if (reference?.startsWith("."))
+					islandManifests.add(moduleFile(reference, url));
+			});
+		});
 	for (const [url, { declarations, syntax }] of modules) {
-		const dispatchNames = new Map<string, "page" | "island">();
+		// One map can be referenced as both kinds; island entries are kept apart
+		// from page selection.
+		const dispatchNames = new Map<
+			string,
+			Set<"page" | "island">
+		>();
+		const functionDeclarations = new Map<string, SyntaxNode>();
+		for (const statement of Array.isArray(syntax.body)
+			? (syntax.body as unknown[])
+			: []) {
+			const node =
+				isSyntaxNode(statement) &&
+				statement.type === "ExportNamedDeclaration"
+					? statement.declaration
+					: statement;
+			if (
+				isSyntaxNode(node) &&
+				node.type === "FunctionDeclaration" &&
+				isSyntaxNode(node.id) &&
+				typeof node.id.name === "string"
+			)
+				functionDeclarations.set(node.id.name, node);
+		}
+		const markDispatch = (
+			name: string,
+			kind: "page" | "island",
+		) =>
+			dispatchNames.set(
+				name,
+				new Set([...(dispatchNames.get(name) ?? []), kind]),
+			);
 		const inlineMaps: {
 			kind: "page" | "island";
 			init: SyntaxNode;
@@ -129,7 +185,7 @@ export async function hasRuntimeImageCalls(
 		visitSyntax(syntax, (node, ancestors) => {
 			// Astro 7.1.6's separately emitted island manifest exports its map as
 			// `serverIslandMap`; a default export is accepted too.
-			if (url.includes("server-island-manifest")) {
+			if (islandManifests.has(url)) {
 				const local =
 					node.type === "ExportDefaultDeclaration"
 						? node.declaration
@@ -148,7 +204,7 @@ export async function hasRuntimeImageCalls(
 					typeof local.name === "string" &&
 					namesDeclaration(local, local.name)
 				)
-					dispatchNames.set(local.name, "island");
+					markDispatch(local.name, "island");
 				// A minifier can inline the map into the default export.
 				else if (
 					isSyntaxNode(local) &&
@@ -215,7 +271,7 @@ export async function hasRuntimeImageCalls(
 				(key === "pageMap" || key === "serverIslandMap") &&
 				namesDeclaration(node.value, node.value.name)
 			)
-				dispatchNames.set(
+				markDispatch(
 					node.value.name,
 					key === "pageMap" ? "page" : "island",
 				);
@@ -224,14 +280,15 @@ export async function hasRuntimeImageCalls(
 			...inlineMaps,
 		];
 		for (const [name, declaration] of declarations) {
-			const kind =
+			const kinds =
 				dispatchNames.get(name) ??
 				(/^pageMap(?:\$\d+)?$/.test(name)
-					? "page"
+					? new Set(["page" as const])
 					: /^serverIslandMap(?:\$\d+)?$/.test(name)
-						? "island"
-						: undefined);
-			if (kind) maps.push({ kind, init: declaration.init });
+						? new Set(["island" as const])
+						: new Set<"page" | "island">());
+			for (const kind of kinds)
+				maps.push({ kind, init: declaration.init });
 		}
 		for (const { kind, init } of maps) {
 			if (
@@ -258,10 +315,12 @@ export async function hasRuntimeImageCalls(
 				const [component, loader] = entry.elements as unknown[];
 				if (!isSyntaxNode(component) || !isSyntaxNode(loader))
 					continue;
+				// A loader can be a function value or a function declaration.
 				const selected =
 					loader.type === "Identifier" &&
 					typeof loader.name === "string"
-						? declarations.get(loader.name)?.init
+						? (declarations.get(loader.name)?.init ??
+							functionDeclarations.get(loader.name))
 						: loader;
 				if (!isSyntaxNode(selected)) continue;
 				visitSyntax(selected, (node) => {
@@ -334,6 +393,97 @@ export async function hasRuntimeImageCalls(
 				astroAssets = true;
 		});
 		if (!astroAssets || !Array.isArray(syntax.body)) continue;
+		// Only Astro's image service answers getURL here: getImage binds it as
+		// `const service = await getConfiguredImageService()`, whose getter reads
+		// globalThis.astroAsset.imageService. Bindings survive minified names.
+		const serviceBinding = readIdentifierBindings(syntax);
+		const declarators = new Map<SyntaxNode, SyntaxNode>();
+		visitSyntax(syntax, (node) => {
+			if (
+				node.type === "VariableDeclarator" &&
+				isSyntaxNode(node.id)
+			)
+				declarators.set(node.id, node);
+		});
+		const readsImageService = (node: SyntaxNode) => {
+			let reads = false;
+			visitSyntax(node, (child) => {
+				if (
+					child.type === "MemberExpression" &&
+					getterName(child) === "imageService" &&
+					isSyntaxNode(child.object) &&
+					child.object.type === "MemberExpression" &&
+					getterName(child.object) === "astroAsset"
+				)
+					reads = true;
+			});
+			return reads;
+		};
+		const serviceGetters = new Set<SyntaxNode>();
+		for (const statement of syntax.body as unknown[]) {
+			const node =
+				isSyntaxNode(statement) &&
+				statement.type === "ExportNamedDeclaration"
+					? statement.declaration
+					: statement;
+			if (!isSyntaxNode(node)) continue;
+			if (
+				node.type === "FunctionDeclaration" &&
+				isSyntaxNode(node.id) &&
+				readsImageService(node)
+			)
+				serviceGetters.add(node.id);
+			if (
+				node.type === "VariableDeclaration" &&
+				Array.isArray(node.declarations)
+			)
+				for (const declarator of node.declarations as unknown[])
+					if (
+						isSyntaxNode(declarator) &&
+						isSyntaxNode(declarator.id) &&
+						isSyntaxNode(declarator.init) &&
+						(declarator.init.type ===
+							"ArrowFunctionExpression" ||
+							declarator.init.type === "FunctionExpression") &&
+						readsImageService(declarator.init)
+					)
+						serviceGetters.add(declarator.id);
+		}
+		const fromServiceGetter = (value: unknown): boolean => {
+			const call =
+				isSyntaxNode(value) && value.type === "AwaitExpression"
+					? value.argument
+					: value;
+			if (
+				!isSyntaxNode(call) ||
+				call.type !== "CallExpression" ||
+				!isSyntaxNode(call.callee) ||
+				call.callee.type !== "Identifier"
+			)
+				return false;
+			const getter = serviceBinding(call.callee);
+			return getter !== undefined && serviceGetters.has(getter);
+		};
+		const callsImageService = (callee: SyntaxNode): boolean => {
+			if (
+				callee.type !== "MemberExpression" ||
+				getterName(callee) !== "getURL" ||
+				!isSyntaxNode(callee.object)
+			)
+				return false;
+			const receiver = callee.object;
+			if (receiver.type !== "Identifier")
+				return fromServiceGetter(receiver);
+			const declared = serviceBinding(receiver);
+			const declarator =
+				declared === undefined
+					? undefined
+					: declarators.get(declared);
+			return (
+				declarator !== undefined &&
+				fromServiceGetter(declarator.init)
+			);
+		};
 		const functions = new Set<string>();
 		const exported = new Set<string>();
 		for (const statement of syntax.body as unknown[]) {
@@ -360,9 +510,7 @@ export async function hasRuntimeImageCalls(
 				if (
 					child.type === "CallExpression" &&
 					isSyntaxNode(child.callee) &&
-					child.callee.type === "MemberExpression" &&
-					isSyntaxNode(child.callee.property) &&
-					getterName(child.callee) === "getURL"
+					callsImageService(child.callee)
 				)
 					callsService = true;
 			});
@@ -414,9 +562,7 @@ export async function hasRuntimeImageCalls(
 						isSyntaxNode(child.callee) &&
 						(callsWrapper(child.callee) ||
 							// `const image = (x) => service.getURL(x)` calls the service itself.
-							(child.callee.type === "MemberExpression" &&
-								isSyntaxNode(child.callee.property) &&
-								getterName(child.callee) === "getURL"))
+							callsImageService(child.callee))
 					)
 						wraps = true;
 				});
@@ -518,6 +664,87 @@ export async function hasRuntimeImageCalls(
 		}
 		explicitExports.set(url, names);
 	}
+	// ESM leaves a name that two `export *` sources provide from different
+	// bindings out of the namespace, so it supplies no wrapper.
+	const ambiguous = Symbol("ambiguous export");
+	const resolveExport = (
+		url: string,
+		name: string,
+		seen = new Set<string>(),
+	): string | typeof ambiguous | undefined => {
+		const key = `${url}\0${name}`;
+		if (seen.has(key)) return undefined;
+		seen.add(key);
+		const body = modules.get(url)?.syntax.body;
+		if (!Array.isArray(body)) return undefined;
+		const fromSource = (node: SyntaxNode, imported: string) => {
+			const reference = getStaticString(node.source);
+			if (reference === undefined) return undefined;
+			return reference.startsWith(".")
+				? resolveExport(
+						moduleFile(reference, url),
+						imported,
+						seen,
+					)
+				: `${reference}#${imported}`;
+		};
+		const stars: SyntaxNode[] = [];
+		for (const node of body as unknown[]) {
+			if (!isSyntaxNode(node)) continue;
+			if (
+				node.type === "ExportDefaultDeclaration" &&
+				name === "default"
+			)
+				return `${url}#default`;
+			if (node.type === "ExportAllDeclaration") {
+				if (!node.exported) stars.push(node);
+				else if (nameOf(node.exported) === name)
+					return `${url}#*${name}`;
+				continue;
+			}
+			if (node.type !== "ExportNamedDeclaration") continue;
+			if (isSyntaxNode(node.declaration)) {
+				const declared = new Set<string>();
+				if (Array.isArray(node.declaration.declarations))
+					for (const declarator of node.declaration
+						.declarations as unknown[])
+						if (isSyntaxNode(declarator))
+							declarePatternNames(declarator.id, declared);
+				declarePatternNames(node.declaration.id, declared);
+				if (declared.has(name)) return `${url}#${name}`;
+			}
+			for (const specifier of Array.isArray(node.specifiers)
+				? (node.specifiers as unknown[])
+				: []) {
+				if (
+					!isSyntaxNode(specifier) ||
+					nameOf(specifier.exported) !== name
+				)
+					continue;
+				const local = nameOf(specifier.local) ?? name;
+				return node.source
+					? fromSource(node, local)
+					: `${url}#${local}`;
+			}
+		}
+		if (name === "default") return undefined;
+		// A package's star exports are unknown, except astro:assets' getImage.
+		const origins = new Set(
+			stars
+				.map((node) => {
+					const reference = getStaticString(node.source);
+					return reference?.startsWith(".")
+						? fromSource(node, name)
+						: reference === "astro:assets" && name === "getImage"
+							? `${reference}#${name}`
+							: undefined;
+				})
+				.filter((origin) => origin !== undefined),
+		);
+		if (origins.has(ambiguous) || origins.size > 1)
+			return ambiguous;
+		return [...origins][0];
+	};
 	for (let changed = true; changed;) {
 		changed = false;
 		for (const [url, { syntax }] of modules) {
@@ -568,7 +795,8 @@ export async function hasRuntimeImageCalls(
 					for (const name of sourceExports(node) ?? [])
 						if (
 							name !== "default" &&
-							!explicitExports.get(url)?.has(name)
+							!explicitExports.get(url)?.has(name) &&
+							resolveExport(url, name) !== ambiguous
 						)
 							forwarded.add(name);
 				if (
@@ -601,9 +829,11 @@ export async function hasRuntimeImageCalls(
 		const url = pending.pop()!;
 		if (visited.has(url)) continue;
 		visited.add(url);
-		const module = modules.get(url);
 		const failure = failures.get(url);
 		if (failure) throw failure;
+		const module =
+			modules.get(url) ??
+			(await extensionlessModule(url, packageTypes));
 		if (!module) continue;
 		let imageCall = false;
 		// Calls are matched by declaration, so a shadowing local does not count.
@@ -754,7 +984,46 @@ function moduleFile(reference: string, parent: string): string {
 	const url = new URL(reference, parent);
 	url.search = "";
 	url.hash = "";
-	return url.href;
+	// Node loads `./%70age.mjs` from page.mjs, so escapes are compared decoded.
+	try {
+		return pathToFileURL(fileURLToPath(url)).href;
+	} catch {
+		// An escaped separator such as %2F names no file.
+		return url.href;
+	}
+}
+
+/**
+ * Parses an extensionless module that a fixed import reaches; Node loads it
+ * in its package's format. A file that is not there or not a regular file is
+ * not a module.
+ */
+async function extensionlessModule(
+	url: string,
+	packageTypes: Map<string, Promise<unknown>>,
+): Promise<
+	| { syntax: SyntaxNode; declarations: Map<string, SyntaxNode> }
+	| undefined
+> {
+	const path = fileURLToPath(url);
+	if (extname(path) !== "") return undefined;
+	const info = await stat(path).catch(() => undefined);
+	if (!info?.isFile()) return undefined;
+	const source = await readFile(path, "utf8");
+	try {
+		return {
+			syntax: parseEmittedModule(
+				source,
+				await packageType(dirname(path), packageTypes),
+			),
+			declarations: new Map(),
+		};
+	} catch (cause) {
+		throw new Error(
+			`Could not parse emitted module ${path} for runtime image discovery: ${cause instanceof Error ? cause.message : String(cause)}`,
+			{ cause },
+		);
+	}
 }
 
 /** Parses a file in the format Node.js would load it with. */
