@@ -1,4 +1,5 @@
-import { readFile } from "node:fs/promises";
+import { constants } from "node:buffer";
+import { readFile, stat } from "node:fs/promises";
 import {
 	basename,
 	extname,
@@ -47,10 +48,16 @@ export async function readFunctionOutput(
 		const from = pathToFileURL(
 			join(fileURLToPath(directory), path),
 		);
+		// An extensionless file may be a module, but one longer than a string can
+		// hold is not one Node can load, so it stays an asset.
+		const readable =
+			extname(path) !== "" ||
+			(await stat(from)).size <= constants.MAX_STRING_LENGTH;
 		files.push(
-			/\.m?js$/.test(path) ||
+			(/\.m?js$/.test(path) ||
 				extname(path) === "" ||
-				basename(path) === "package.json"
+				basename(path) === "package.json") &&
+				readable
 				? { path, from, contents: await readFile(from, "utf8") }
 				: { path, from },
 		);

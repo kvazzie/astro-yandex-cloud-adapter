@@ -1,5 +1,5 @@
-import { readFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { readFile, stat } from "node:fs/promises";
+import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import type { IntegrationResolvedRoute } from "astro";
@@ -829,9 +829,11 @@ export async function hasRuntimeImageCalls(
 		const url = pending.pop()!;
 		if (visited.has(url)) continue;
 		visited.add(url);
-		const module = modules.get(url);
 		const failure = failures.get(url);
 		if (failure) throw failure;
+		const module =
+			modules.get(url) ??
+			(await extensionlessModule(url, packageTypes));
 		if (!module) continue;
 		let imageCall = false;
 		// Calls are matched by declaration, so a shadowing local does not count.
@@ -982,7 +984,46 @@ function moduleFile(reference: string, parent: string): string {
 	const url = new URL(reference, parent);
 	url.search = "";
 	url.hash = "";
-	return url.href;
+	// Node loads `./%70age.mjs` from page.mjs, so escapes are compared decoded.
+	try {
+		return pathToFileURL(fileURLToPath(url)).href;
+	} catch {
+		// An escaped separator such as %2F names no file.
+		return url.href;
+	}
+}
+
+/**
+ * Parses an extensionless module that a fixed import reaches; Node loads it
+ * in its package's format. A file that is not there or not a regular file is
+ * not a module.
+ */
+async function extensionlessModule(
+	url: string,
+	packageTypes: Map<string, Promise<unknown>>,
+): Promise<
+	| { syntax: SyntaxNode; declarations: Map<string, SyntaxNode> }
+	| undefined
+> {
+	const path = fileURLToPath(url);
+	if (extname(path) !== "") return undefined;
+	const info = await stat(path).catch(() => undefined);
+	if (!info?.isFile()) return undefined;
+	const source = await readFile(path, "utf8");
+	try {
+		return {
+			syntax: parseEmittedModule(
+				source,
+				await packageType(dirname(path), packageTypes),
+			),
+			declarations: new Map(),
+		};
+	} catch (cause) {
+		throw new Error(
+			`Could not parse emitted module ${path} for runtime image discovery: ${cause instanceof Error ? cause.message : String(cause)}`,
+			{ cause },
+		);
+	}
 }
 
 /** Parses a file in the format Node.js would load it with. */

@@ -20,8 +20,10 @@ import {
 	rename,
 	rm,
 	symlink,
+	truncate,
 	writeFile,
 } from "node:fs/promises";
+import { constants } from "node:buffer";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { gzipSync } from "node:zlib";
@@ -1255,6 +1257,53 @@ describe("Function Artifact mutation plans", () => {
 			),
 		).rejects.toThrow(
 			/package\.json from outside the server output/,
+		);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"keeps an extensionless file longer than a string as an asset",
+		async () => {
+			const f = await fixture();
+			// A sparse file: its size exceeds what a string holds without using the disk.
+			const large = fileURLToPath(new URL("blob", f.server));
+			await writeFile(large, "");
+			await truncate(large, constants.MAX_STRING_LENGTH + 1);
+			await expect(
+				Effect.runPromise(
+					FunctionArtifact.planPreparation(
+						f.build,
+						f.routePlan,
+						settings,
+						{
+							resolve: () => Promise.reject(new Error("unused")),
+						},
+					),
+				),
+			).resolves.toBeDefined();
+		},
+	);
+
+	it("rejects an install artifact that reads an application file outside the server output", async () => {
+		const f = await fixture();
+		await writeFile(
+			new URL("data.json", new URL("../", f.server)),
+			"{}",
+		);
+		await writeFile(
+			new URL("index.js", f.server),
+			`import { readFileSync } from "node:fs"; export const data = readFileSync(new URL("../data.json", import.meta.url), "utf8");${f.index}`,
+		);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					{ ...settings, dependencyStrategy: "install" },
+					{ resolve: () => Promise.reject(new Error("unused")) },
+				),
+			),
+		).rejects.toThrow(
+			/data\.json from outside the server output/,
 		);
 	});
 
@@ -7593,6 +7642,28 @@ ${f.index}`,
 				"chunks/islands-x.js":
 					"var e=new Map([['Card',()=>import('../card.js')]]);export {e as serverIslandMap};",
 				"card.js":
+					"import * as images from './assets.mjs'; export const image = images.renderImage({});",
+			},
+			expected: true,
+		},
+		{
+			name: "extensionless module reached by a fixed import",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import { image } from './render'; export const x = image;",
+			files: {
+				render:
+					"import * as images from './assets.mjs'; export const image = images.renderImage({});",
+			},
+			expected: true,
+		},
+		{
+			name: "percent-encoded import of a chunk",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import { image } from './%70age.mjs'; export const x = image;",
+			files: {
+				"page.mjs":
 					"import * as images from './assets.mjs'; export const image = images.renderImage({});",
 			},
 			expected: true,
