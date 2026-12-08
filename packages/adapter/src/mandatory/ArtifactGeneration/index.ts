@@ -5,6 +5,7 @@ import {
 	mkdir,
 	readFile,
 	rename,
+	rm,
 	writeFile,
 } from "node:fs/promises";
 
@@ -458,7 +459,13 @@ async function replaceOutputFile(
 		outDir,
 	);
 	await writeFile(temporary, contents, { flag: "wx" });
-	await rename(temporary, new URL(name, outDir));
+	try {
+		await rename(temporary, new URL(name, outDir));
+	} catch (cause) {
+		// The failed attempt's document is not left behind; the rename error stands.
+		await rm(temporary, { force: true }).catch(() => undefined);
+		throw cause;
+	}
 }
 
 function normalizedBase(base: string): string {
