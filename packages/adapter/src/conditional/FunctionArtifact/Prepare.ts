@@ -87,6 +87,46 @@ export async function planPackageFiles(
 		throw new Error(
 			`The Function Artifact reads ${fixedReads.join(", ")} by its absolute build path, which the deployed Function Artifact does not have. Derive the path from import.meta.url or __filename instead.`,
 		);
+	// Neither strategy carries another traced file outside the server output,
+	// such as data a handler reads at runtime, unless it belongs to a runtime
+	// package that install mode delivers.
+	// Files outside the application, such as /usr/bin/ldd that a bundled libc
+	// probe reads, belong to the runtime environment rather than the artifact.
+	const application = await realpath(
+		fileURLToPath(appRoot),
+	).catch(() => fileURLToPath(appRoot));
+	const rejectUndelivered = (
+		delivered: (file: string) => boolean,
+	) => {
+		const outside = [...trace.files]
+			.filter(
+				(file) =>
+					outsideServer(file) &&
+					!delivered(file) &&
+					// A module-relative read still needs the file after relocation,
+					// wherever it lies.
+					(!outsideOf(application, file) ||
+						[...(trace.requests.get(file)?.values() ?? [])].some(
+							(requests) =>
+								requests.some(
+									(request) => "relative" in request,
+								),
+						)) &&
+					// nft traces the package scope of server files for their module
+					// type; the artifact writes its own package.json in its place. A
+					// server file that reads the manifest itself still needs it.
+					!(
+						basename(file) === "package.json" &&
+						!outsideServerOf(dirname(file)) &&
+						!trace.requests.has(file)
+					),
+			)
+			.sort();
+		if (outside.length)
+			throw new Error(
+				`The Function Artifact loads ${outside.join(", ")} from outside the server output, which the Function Artifact does not deliver. Emit the file into the server output.`,
+			);
+	};
 	if (strategy === "install") {
 		const graph = await resolvePinnedRuntimeDependencies(
 			appRoot,
@@ -97,6 +137,45 @@ export async function planPackageFiles(
 		);
 		const { dependencies: pinned, files: archives } =
 			await planLocalArchives(graph, trace);
+		// Archive planning reports files that leave a local package first.
+		// Install mode delivers the files of the runtime packages it installs: a
+		// registry package by its name below node_modules, and a local package
+		// by its directory. The trace names files by their canonical paths.
+		const installedNames = new Set(
+			graph.flatMap(({ name, registryName }) =>
+				registryName === undefined
+					? [name]
+					: [name, registryName],
+			),
+		);
+		const packageDirectories = await Promise.all(
+			graph
+				.flatMap(({ installedDirectory, localDirectory }) => [
+					installedDirectory,
+					localDirectory,
+				])
+				.filter((directory) => directory !== undefined)
+				.map((directory) =>
+					realpath(directory).catch(() => directory),
+				),
+		);
+		rejectUndelivered((file) => {
+			const segments = file.split(sep);
+			const at = segments.lastIndexOf("node_modules");
+			const first = at < 0 ? undefined : segments[at + 1];
+			const name = first?.startsWith("@")
+				? `${first}/${segments[at + 2] ?? ""}`
+				: first;
+			return (
+				// The install creates the node_modules directory, which nft lists
+				// when the application links it elsewhere.
+				(at >= 0 && first === undefined) ||
+				(name !== undefined && installedNames.has(name)) ||
+				packageDirectories.some(
+					(directory) => !outsideOf(directory, file),
+				)
+			);
+		});
 		return [
 			...archives,
 			{
@@ -129,38 +208,7 @@ export async function planPackageFiles(
 		throw new Error(
 			`The Function Artifact loads the native runtime module ${nativeFiles.join(", ")}, which cannot use the "bundle" dependency strategy. It requires dependencyStrategy: "install" with the module delivered by a runtime package.`,
 		);
-	// Nor does it carry another traced file outside the server output, such as
-	// data a handler reads at runtime.
-	// Files outside the application, such as /usr/bin/ldd that a bundled libc
-	// probe reads, belong to the runtime environment rather than the artifact.
-	const application = await realpath(
-		fileURLToPath(appRoot),
-	).catch(() => fileURLToPath(appRoot));
-	const outside = [...trace.files]
-		.filter(
-			(file) =>
-				outsideServer(file) &&
-				// A module-relative read still needs the file after relocation,
-				// wherever it lies.
-				(!outsideOf(application, file) ||
-					[...(trace.requests.get(file)?.values() ?? [])].some(
-						(requests) =>
-							requests.some((request) => "relative" in request),
-					)) &&
-				// nft traces the package scope of server files for their module
-				// type; the artifact writes its own package.json in its place. A
-				// server file that reads the manifest itself still needs it.
-				!(
-					basename(file) === "package.json" &&
-					!outsideServerOf(dirname(file)) &&
-					!trace.requests.has(file)
-				),
-		)
-		.sort();
-	if (outside.length)
-		throw new Error(
-			`The Function Artifact loads ${outside.join(", ")} from outside the server output, which the Function Artifact does not deliver. Emit the file into the server output.`,
-		);
+	rejectUndelivered(() => false);
 	const packageJson: PackageJson = {
 		private: true,
 		type: "module",

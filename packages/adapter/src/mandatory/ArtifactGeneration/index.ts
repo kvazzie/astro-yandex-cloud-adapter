@@ -1,5 +1,5 @@
 import { join, relative, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 import {
 	mkdir,
@@ -238,13 +238,55 @@ async function inspectRoutes(
 export async function hasServerIslandEntries(
 	directory: URL,
 ): Promise<boolean> {
-	const files = await glob(
-		["index.js", "**/*server-island-manifest*.js"],
-		{
+	const manifests = new Set(
+		await glob(["**/*server-island-manifest*.js"], {
 			cwd: fileURLToPath(directory),
 			onlyFiles: true,
-		},
+		}),
 	);
+	// Astro loads the island manifest through `serverIslandMappings` in the
+	// entrypoint, so a manualChunks group that renames it is still found.
+	const entry = join(fileURLToPath(directory), "index.js");
+	const entrySource = await readFile(entry, "utf8").catch(
+		() => undefined,
+	);
+	if (entrySource !== undefined)
+		visitSyntax(parseModule(entrySource), (node) => {
+			if (
+				node.type !== "Property" ||
+				!isSyntaxNode(node.key) ||
+				!["serverIslandMappings", "serverIslandMap"].includes(
+					(node.computed
+						? getStaticString(node.key)
+						: typeof node.key.name === "string"
+							? node.key.name
+							: getStaticString(node.key)) ?? "",
+				) ||
+				!isSyntaxNode(node.value)
+			)
+				return;
+			visitSyntax(node.value, (child) => {
+				const reference =
+					child.type === "ImportExpression"
+						? getStaticString(child.source)
+						: undefined;
+				if (reference?.startsWith("."))
+					manifests.add(
+						relative(
+							fileURLToPath(directory),
+							fileURLToPath(
+								new URL(reference, pathToFileURL(entry)),
+							),
+						)
+							.split(sep)
+							.join("/"),
+					);
+			});
+		});
+	const files = [
+		...(entrySource === undefined ? [] : ["index.js"]),
+		...manifests,
+	];
 	const nonEmptyMap = (value: unknown): boolean => {
 		if (
 			!isSyntaxNode(value) ||
@@ -298,7 +340,7 @@ export async function hasServerIslandEntries(
 			}
 			// Astro 7.1.6's separately emitted island manifest exports the map as
 			// `serverIslandMap`; a default export is accepted too.
-			if (!file.includes("server-island-manifest")) return;
+			if (!manifests.has(file)) return;
 			if (node.type === "ExportDefaultDeclaration") {
 				if (nonEmptyMap(node.declaration)) found = true;
 				if (
