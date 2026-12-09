@@ -217,7 +217,7 @@ describe("adapter options and routes", () => {
 						: kind === "local-unrelated"
 							? "function getImage$2(){return {}}; getImage$2();"
 							: "";
-				const assets = `const config={endpoint:{route:'/_image'},service:{entrypoint:'astro/assets/services/sharp'}};function image(options){return service.getURL(options,config)};const ${localName}=options=>image(options);export {${localName} as getImage};${calls}`;
+				const assets = `const config={endpoint:{route:'/_image'},service:{entrypoint:'astro/assets/services/sharp'}};async function getConfiguredImageService(){return globalThis.astroAsset.imageService};const service=await getConfiguredImageService();function image(options){return service.getURL(options,config)};const ${localName}=options=>image(options);export {${localName} as getImage};${calls}`;
 				await writeFile(new URL("assets.js", server), assets);
 				await writeFile(
 					new URL("page.js", server),
