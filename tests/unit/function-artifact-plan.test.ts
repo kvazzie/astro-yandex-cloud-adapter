@@ -1384,6 +1384,34 @@ describe("Function Artifact mutation plans", () => {
 		},
 	);
 
+	it("initializes a lexical handler's wrapper before later statements run", async () => {
+		const directory = await mkdtemp(
+			join(tmpdir(), "astro-handler-probe-"),
+		);
+		directories.push(directory);
+		// probe() reads the exported handler through the cycle once it is initialized.
+		await writeFile(
+			join(directory, "entry.mjs"),
+			wrapFunctionPolicy(
+				`import { probe } from "./reader.mjs"; export const handler = () => "ready"; probe();`,
+				{} as never,
+			),
+		);
+		await writeFile(
+			join(directory, "reader.mjs"),
+			'import { handler } from "./entry.mjs"; export function probe() { globalThis.probed = handler(); }',
+		);
+		const { stdout } = await promisify(execFile)(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				`await import(${JSON.stringify(pathToFileURL(join(directory, "entry.mjs")).href)}); console.log(globalThis.probed);`,
+			],
+		);
+		expect(stdout.trim()).toBe("ready");
+	});
+
 	it("rejects an install artifact that reaches an installed package's file by a path", async () => {
 		const f = await fixture();
 		const pkg = { name: "example", version: "1.0.0" };
@@ -1454,15 +1482,19 @@ describe("Function Artifact mutation plans", () => {
 					(route) => route.kind === "prerendered",
 				),
 			};
-			await expect(
-				Effect.runPromise(
-					FunctionArtifact.planPreparation(
-						build,
-						routePlan,
-						settings,
-					),
+			const plan = await Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					build,
+					routePlan,
+					settings,
 				),
-			).resolves.toBeDefined();
+			);
+			await Effect.runPromise(
+				FunctionArtifact.applyPreparation(plan),
+			);
+			await expect(lstat(server)).rejects.toMatchObject({
+				code: "ENOENT",
+			});
 		},
 	);
 
@@ -7856,6 +7888,26 @@ ${f.index}`,
 					"import * as images from './assets.mjs'; export const image = images.renderImage({});",
 			},
 			expected: true,
+		},
+		{
+			name: "star exports of one binding through a re-exported import",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import * as ns from './barrel.mjs'; export const x = ns.renderImage({});",
+			files: {
+				"barrel.mjs":
+					"export * from './assets.mjs'; export * from './alias.mjs';",
+				"alias.mjs":
+					"import { renderImage as r } from './assets.mjs'; export { r as renderImage };",
+			},
+			expected: true,
+		},
+		{
+			name: "caught import of an undecodable optional module",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "export const optional = await import('./optional%2Fmodule').catch(() => undefined);",
+			expected: false,
 		},
 		{
 			name: "default-exported image wrapper declaration",
