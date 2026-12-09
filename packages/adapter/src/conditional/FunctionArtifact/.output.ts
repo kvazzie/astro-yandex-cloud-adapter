@@ -158,6 +158,8 @@ export function wrapFunctionPolicy(
 	// A function declaration or import is readable before the module runs; a
 	// variable or class handler is not, and its wrapper must not be either.
 	let initializedLate = false;
+	// Where the original handler's declaring statement ends.
+	let initializedAt: number | undefined;
 	// Identifiers may use escapes, so compare decoded names as well as source text.
 	const identifiers = new Set<string>();
 	visitSyntax(program, (node) => {
@@ -206,6 +208,7 @@ export function wrapFunctionPolicy(
 			handlerName = "handler";
 			initializedLate =
 				declaration.type !== "FunctionDeclaration";
+			initializedAt = node.end;
 			edits.push({
 				start: node.start,
 				end: declaration.start,
@@ -267,6 +270,10 @@ export function wrapFunctionPolicy(
 					program,
 					handlerName ?? "",
 				);
+				initializedAt = declaringStatementEnd(
+					program,
+					handlerName ?? "",
+				);
 			}
 		}
 	});
@@ -277,15 +284,22 @@ export function wrapFunctionPolicy(
 	const serialized = JSON.stringify(policy);
 	// A hoisted declaration is initialized at link time, so cyclic importers can
 	// read the export early, as they can the original function. A variable
-	// handler's wrapper is assigned once the original has run, so the export
-	// stays undefined until then, as the original's was.
+	// handler's wrapper is assigned right after the statement that initializes
+	// the original, so code that runs later already sees it, and the export is
+	// undefined only while the original is not yet initialized either.
 	const call =
 		`(...${argumentsName}) { return ` +
 		`${handlerName}(${argumentsName}[0], ${argumentsName}[1], ${argumentsName}[2], {...${serialized}, artifactDirectory: new ${urlName}(${JSON.stringify(artifactDirectory)}, import.meta.url)}); }`;
+	if (initializedLate)
+		edits.push({
+			start: initializedAt ?? source.length,
+			end: initializedAt ?? source.length,
+			value: `\n${wrapperName} = function ${call};`,
+		});
 	const wrapper =
 		`\n${wrapperMarker}\nimport { URL as ${urlName} } from "node:url";\n` +
 		(initializedLate
-			? `var ${wrapperName} = function ${call};\n`
+			? `var ${wrapperName};\n`
 			: `function ${wrapperName}${call}\n`);
 	return (
 		applyEdits(source, edits) +
@@ -342,4 +356,35 @@ function hoistedBinding(
 			return true;
 	}
 	return false;
+}
+
+/** The end of the module-level statement that declares `name`, if one does. */
+function declaringStatementEnd(
+	program: SyntaxNode,
+	name: string,
+): number | undefined {
+	for (const statement of Array.isArray(program.body)
+		? (program.body as unknown[])
+		: []) {
+		if (!isSyntaxNode(statement)) continue;
+		const node =
+			statement.type === "ExportNamedDeclaration"
+				? statement.declaration
+				: statement;
+		if (!isSyntaxNode(node)) continue;
+		const declared =
+			node.type === "ClassDeclaration"
+				? [isSyntaxNode(node.id) ? node.id.name : undefined]
+				: node.type === "VariableDeclaration" &&
+					  Array.isArray(node.declarations)
+					? (node.declarations as unknown[]).flatMap(
+							(declarator) =>
+								isSyntaxNode(declarator)
+									? patternBindings(declarator.id)
+									: [],
+						)
+					: [];
+		if (declared.includes(name)) return statement.end;
+	}
+	return undefined;
 }
