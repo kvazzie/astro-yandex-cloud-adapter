@@ -43,7 +43,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import * as FunctionArtifact from "../../packages/adapter/src/conditional/FunctionArtifact";
 import * as Options from "../../packages/adapter/src/Options";
-import type { RoutePlan } from "../../packages/adapter/src/mandatory/ArtifactGeneration/RouteRequirements";
+import {
+	isNotFoundRoute,
+	type RoutePlan,
+} from "../../packages/adapter/src/mandatory/ArtifactGeneration/RouteRequirements";
 import { hasRuntimeImageCalls } from "../../packages/adapter/src/mandatory/ArtifactGeneration/RuntimeImageRoutes";
 import {
 	completeBuild,
@@ -63,6 +66,7 @@ import {
 import { applicationRegistry } from "../../packages/adapter/src/conditional/FunctionArtifact/.plan.ts";
 import { parseRuntimeRequirement } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Source.ts";
 import { traceRuntimeDependencies } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Trace.ts";
+import { bundledSharpImageEndpoint } from "../../packages/adapter/src/conditional/FunctionArtifact/BuildConfiguration.ts";
 import { wrapFunctionPolicy } from "../../packages/adapter/src/conditional/FunctionArtifact/.output.ts";
 import { nearestNotFoundScope } from "../../packages/adapter/src/conditional/Scope404";
 import {
@@ -9854,6 +9858,104 @@ console.log(JSON.stringify(m.helped));`,
 		);
 		expect([...trace.packages]).toEqual(["ext"]);
 	});
+
+	it.each([
+		{
+			case: "bundled Sharp serving the image endpoint",
+			strategy: "bundle" as const,
+			entrypoint: "astro/assets/services/sharp",
+			pattern: "/docs/_image",
+			expected: "/docs/_image",
+		},
+		{
+			case: "installed Sharp",
+			strategy: "install" as const,
+			entrypoint: "astro/assets/services/sharp",
+			pattern: "/_image",
+			expected: undefined,
+		},
+		{
+			case: "another image service",
+			strategy: "bundle" as const,
+			entrypoint: "astro/assets/services/noop",
+			pattern: "/_image",
+			expected: undefined,
+		},
+		{
+			case: "the Actions endpoint alone",
+			strategy: "bundle" as const,
+			entrypoint: "astro/assets/services/sharp",
+			pattern: "/_actions/[...path]",
+			expected: undefined,
+		},
+	])(
+		"finds the image endpoint a bundle serves with Sharp: $case",
+		({ strategy, entrypoint, pattern, expected }) => {
+			expect(
+				bundledSharpImageEndpoint(
+					strategy,
+					{
+						image: { service: { entrypoint, config: {} } },
+					} as never,
+					{
+						base: "/",
+						trailingSlash: "ignore",
+						routes: [
+							{
+								kind: "on-demand",
+								routeKind: "endpoint",
+								pattern,
+								priority: 0,
+								patternRegex: "^$",
+								origin: "internal",
+								artifactId: "function:shared" as never,
+							},
+						],
+					},
+				),
+			).toBe(expected);
+		},
+	);
+
+	it("finds no Sharp image endpoint for a configuration without an image service", () => {
+		expect(
+			bundledSharpImageEndpoint(
+				"bundle",
+				{ image: {} },
+				{
+					base: "/",
+					trailingSlash: "ignore",
+					routes: [
+						{
+							kind: "on-demand",
+							routeKind: "endpoint",
+							pattern: "/_image",
+							priority: 0,
+							patternRegex: "^$",
+							origin: "internal",
+							artifactId: "function:shared" as never,
+						},
+					],
+				},
+			),
+		).toBeUndefined();
+	});
+
+	it.each([
+		{ base: "/", pattern: "/404", expected: true },
+		{ base: "/", pattern: "/blog/404/", expected: true },
+		{ base: "/docs", pattern: "/docs/404", expected: true },
+		{ base: "/404", pattern: "/404/404", expected: true },
+		// The index page of a base ending in `/404` is not a 404 page.
+		{ base: "/404", pattern: "/404", expected: false },
+		{ base: "/404", pattern: "/404/", expected: false },
+		{ base: "/docs", pattern: "/docs/about", expected: false },
+	])(
+		"classifies $pattern below the base $base as a 404 route: $expected",
+		({ base, pattern, expected }) => {
+			expect(isNotFoundRoute(base, pattern)).toBe(expected);
+		},
+	);
 
 	it("removes a linked server output as the link and keeps its target", async () => {
 		const f = await fixture();
