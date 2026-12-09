@@ -28,6 +28,7 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { gzipSync } from "node:zlib";
 import {
+	basename,
 	delimiter,
 	dirname,
 	join,
@@ -61,6 +62,7 @@ import {
 import { applicationRegistry } from "../../packages/adapter/src/conditional/FunctionArtifact/.plan.ts";
 import { parseRuntimeRequirement } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Source.ts";
 import { traceRuntimeDependencies } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Trace.ts";
+import { wrapFunctionPolicy } from "../../packages/adapter/src/conditional/FunctionArtifact/.output.ts";
 import { nearestNotFoundScope } from "../../packages/adapter/src/conditional/Scope404";
 import {
 	isSyntaxNode,
@@ -1335,6 +1337,134 @@ describe("Function Artifact mutation plans", () => {
 			),
 		).resolves.toBeDefined();
 	});
+
+	it.each([
+		{
+			declaration: "export var handler = () => 'ready';",
+			early: "undefined",
+		},
+		{
+			declaration:
+				"export function handler() { return 'ready'; }",
+			early: "function",
+		},
+		{
+			declaration:
+				"var h = () => 'ready'; export { h as handler };",
+			early: "undefined",
+		},
+	])(
+		"keeps the handler's initialization timing for a cyclic importer: $declaration",
+		async ({ declaration, early }) => {
+			const directory = await mkdtemp(
+				join(tmpdir(), "astro-handler-cycle-"),
+			);
+			directories.push(directory);
+			await writeFile(
+				join(directory, "entry.mjs"),
+				wrapFunctionPolicy(
+					`import "./reader.mjs"; ${declaration}`,
+					{} as never,
+				),
+			);
+			// The importer runs before entry.mjs's body, as in an import cycle.
+			await writeFile(
+				join(directory, "reader.mjs"),
+				'import { handler } from "./entry.mjs"; globalThis.early = typeof handler;',
+			);
+			const { stdout } = await promisify(execFile)(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					`const { handler } = await import(${JSON.stringify(pathToFileURL(join(directory, "entry.mjs")).href)}); console.log(globalThis.early, typeof handler);`,
+				],
+			);
+			expect(stdout.trim()).toBe(`${early} function`);
+		},
+	);
+
+	it("rejects an install artifact that reaches an installed package's file by a path", async () => {
+		const f = await fixture();
+		const pkg = { name: "example", version: "1.0.0" };
+		await mkdir(new URL("node_modules/example/", f.root), {
+			recursive: true,
+		});
+		await writeFile(
+			new URL("node_modules/example/package.json", f.root),
+			JSON.stringify(pkg),
+		);
+		await writeFile(
+			new URL("node_modules/example/index.js", f.root),
+			"export default 1;",
+		);
+		await writeFile(
+			new URL("node_modules/example/data.mjs", f.root),
+			"export default 2;",
+		);
+		await writeFile(
+			new URL("package-lock.json", f.root),
+			JSON.stringify({
+				lockfileVersion: 3,
+				packages: {
+					"node_modules/example": {
+						...pkg,
+						resolved: "https://registry.example/example.tgz",
+						integrity: "sha512-example",
+					},
+				},
+			}),
+		);
+		// After a clean install, ../../node_modules leaves the artifact.
+		await writeFile(
+			new URL("index.js", f.server),
+			`import "example"; import "../../node_modules/example/data.mjs";${f.index}`,
+		);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					{ ...settings, dependencyStrategy: "install" },
+					{ resolve: () => Promise.resolve({}) },
+				),
+			),
+		).rejects.toThrow(
+			/data\.mjs from outside the server output/,
+		);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"removes a static-only server output whose POSIX name is backslashes",
+		async () => {
+			const f = await fixture();
+			const outDir = f.build.config.outDir;
+			const server = new URL("%5C%5C/", outDir);
+			await mkdir(server);
+			const build = {
+				...f.build,
+				config: {
+					...f.build.config,
+					build: { ...f.build.config.build, server },
+				},
+			};
+			const routePlan = {
+				...f.routePlan,
+				routes: f.routePlan.routes.filter(
+					(route) => route.kind === "prerendered",
+				),
+			};
+			await expect(
+				Effect.runPromise(
+					FunctionArtifact.planPreparation(
+						build,
+						routePlan,
+						settings,
+					),
+				),
+			).resolves.toBeDefined();
+		},
+	);
 
 	it("rejects an install artifact that reads an application file outside the server output", async () => {
 		const f = await fixture();
@@ -6745,6 +6875,12 @@ ${f.index}`,
 		},
 		// `%2F` is not a segment boundary, so it is not decoded.
 		{ pathname: "/a%2Fb/missing", scope: "/a", expected: "/" },
+		// `%61` is an escaped unreserved `a`.
+		{
+			pathname: "/%61pi/missing",
+			scope: "/api",
+			expected: "/api",
+		},
 	])(
 		"selects the 404 scope $expected for $pathname",
 		({ pathname, scope, expected }) => {
@@ -8741,10 +8877,23 @@ ${f.index}`,
 						error ?? /overlaps the client output/,
 					);
 				else
+					// Planning removes the location it checked: the real parent and the
+					// server output's own name.
 					expect((await planning).mutations).toEqual([
 						{
 							kind: "removeDirectory",
-							path: build.config.build.server,
+							path: pathToFileURL(
+								join(
+									await realpath(
+										dirname(
+											fileURLToPath(build.config.build.server),
+										),
+									),
+									basename(
+										fileURLToPath(build.config.build.server),
+									),
+								),
+							),
 						},
 					]);
 			} finally {
