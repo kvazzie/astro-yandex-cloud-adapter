@@ -1,5 +1,6 @@
 import type { Dirent } from "node:fs";
 import {
+	lstat,
 	readdir,
 	readlink,
 	realpath,
@@ -69,6 +70,22 @@ export function planPreparation(
 			if (!functions.length) {
 				const server = fileURLToPath(build.config.build.server);
 				const client = fileURLToPath(build.config.build.client);
+				// Without a server output there is nothing to remove. A dangling
+				// link is still an entry, so it is checked and removed as one.
+				const entry = await lstat(resolve(server)).catch(
+					(cause: unknown) => {
+						if (
+							(cause as NodeJS.ErrnoException).code === "ENOENT"
+						)
+							return undefined;
+						throw cause;
+					},
+				);
+				if (entry === undefined)
+					return {
+						mutations: [],
+						plannedOutput: { routePlan, functions },
+					};
 				const within = (child: string, parent: string) => {
 					const path = relative(parent, child);
 					return (

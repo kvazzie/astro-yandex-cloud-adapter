@@ -1412,6 +1412,96 @@ describe("Function Artifact mutation plans", () => {
 		expect(stdout.trim()).toBe("ready");
 	});
 
+	it("rejects an installed package that loads server output by a relative path", async () => {
+		const f = await fixture();
+		const pkg = { name: "example", version: "1.0.0" };
+		await mkdir(new URL("node_modules/example/", f.root), {
+			recursive: true,
+		});
+		await writeFile(
+			new URL("node_modules/example/package.json", f.root),
+			JSON.stringify({
+				...pkg,
+				type: "module",
+				main: "index.mjs",
+			}),
+		);
+		// From node_modules/example, ../../dist/function reaches the build's server output.
+		await writeFile(
+			new URL("node_modules/example/index.mjs", f.root),
+			'import "../../dist/function/data.mjs";',
+		);
+		await writeFile(
+			new URL("data.mjs", f.server),
+			"export default 1;",
+		);
+		await writeFile(
+			new URL("package-lock.json", f.root),
+			JSON.stringify({
+				lockfileVersion: 3,
+				packages: {
+					"node_modules/example": {
+						...pkg,
+						resolved: "https://registry.example/example.tgz",
+						integrity: "sha512-example",
+					},
+				},
+			}),
+		);
+		await writeFile(
+			new URL("index.js", f.server),
+			`import "example";${f.index}`,
+		);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					{ ...settings, dependencyStrategy: "install" },
+					{ resolve: () => Promise.resolve({}) },
+				),
+			),
+		).rejects.toThrow(
+			/data\.mjs by a relative path into the server output/,
+		);
+	});
+
+	it("plans nothing to remove when a static-only build has no server output", async () => {
+		const f = await fixture();
+		const outDir = f.build.config.outDir;
+		// A client link to a shared folder that would hold the absent server output.
+		await mkdir(new URL("shared/", outDir));
+		await symlink(
+			"../shared",
+			fileURLToPath(new URL("client/assets", outDir)),
+			"dir",
+		);
+		const build = {
+			...f.build,
+			config: {
+				...f.build.config,
+				build: {
+					...f.build.config.build,
+					server: new URL("shared/function/", outDir),
+				},
+			},
+		};
+		const routePlan = {
+			...f.routePlan,
+			routes: f.routePlan.routes.filter(
+				(route) => route.kind === "prerendered",
+			),
+		};
+		const plan = await Effect.runPromise(
+			FunctionArtifact.planPreparation(
+				build,
+				routePlan,
+				settings,
+			),
+		);
+		expect(plan.mutations).toEqual([]);
+	});
+
 	it("rejects an install artifact that reaches an installed package's file by a path", async () => {
 		const f = await fixture();
 		const pkg = { name: "example", version: "1.0.0" };
@@ -7910,6 +8000,16 @@ ${f.index}`,
 			expected: false,
 		},
 		{
+			name: "image wrapper defined in an extensionless module",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import { renderImage } from './img'; export const x = renderImage({});",
+			files: {
+				img: 'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; async function getConfiguredImageService(){return globalThis.astroAsset.imageService} const service = await getConfiguredImageService(); export function renderImage(x){return service.getURL(x)}',
+			},
+			expected: true,
+		},
+		{
 			name: "default-exported image wrapper declaration",
 			index:
 				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
@@ -8897,6 +8997,14 @@ ${f.index}`,
 					"dir",
 				);
 			}
+			// The overlap check guards an existing server output; without one there
+			// is nothing to remove.
+			const serverOutput = new URL(
+				server,
+				f.build.config.outDir,
+			);
+			if (!(await lstat(serverOutput).catch(() => undefined)))
+				await mkdir(serverOutput, { recursive: true });
 			const build = {
 				...f.build,
 				config: {
