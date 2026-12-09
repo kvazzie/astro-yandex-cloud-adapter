@@ -722,9 +722,32 @@ export async function hasRuntimeImageCalls(
 				)
 					continue;
 				const local = nameOf(specifier.local) ?? name;
-				return node.source
-					? fromSource(node, local)
-					: `${url}#${local}`;
+				if (node.source) return fromSource(node, local);
+				// A re-exported import names the binding of the module it came from.
+				for (const statement of body as unknown[]) {
+					if (
+						!isSyntaxNode(statement) ||
+						statement.type !== "ImportDeclaration" ||
+						!Array.isArray(statement.specifiers)
+					)
+						continue;
+					for (const imported of statement.specifiers as unknown[]) {
+						if (
+							!isSyntaxNode(imported) ||
+							nameOf(imported.local) !== local
+						)
+							continue;
+						if (imported.type === "ImportNamespaceSpecifier")
+							return `${url}#*${local}`;
+						return fromSource(
+							statement,
+							imported.type === "ImportDefaultSpecifier"
+								? "default"
+								: (nameOf(imported.imported) ?? local),
+						);
+					}
+				}
+				return `${url}#${local}`;
 			}
 		}
 		if (name === "default") return undefined;
@@ -1005,7 +1028,14 @@ async function extensionlessModule(
 	| { syntax: SyntaxNode; declarations: Map<string, SyntaxNode> }
 	| undefined
 > {
-	const path = fileURLToPath(url);
+	let path: string;
+	try {
+		path = fileURLToPath(url);
+	} catch {
+		// An escaped separator such as %2F names no file; a page can still catch
+		// the failed import.
+		return undefined;
+	}
 	if (extname(path) !== "") return undefined;
 	const info = await stat(path).catch(() => undefined);
 	if (!info?.isFile()) return undefined;
