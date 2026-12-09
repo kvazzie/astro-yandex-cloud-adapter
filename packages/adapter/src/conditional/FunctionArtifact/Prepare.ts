@@ -189,6 +189,24 @@ export async function planPackageFiles(
 				)
 			);
 		});
+		// The install moves an installed package under the artifact, so its path
+		// into the server output no longer reaches the file there.
+		const strandedLoads = [...trace.requests]
+			.filter(
+				([target, byParent]) =>
+					!outsideServer(target) &&
+					[...byParent].some(
+						([parent, requests]) =>
+							parent.split(sep).includes("node_modules") &&
+							requests.some((request) => "relative" in request),
+					),
+			)
+			.map(([target]) => target)
+			.sort();
+		if (strandedLoads.length)
+			throw new Error(
+				`A runtime package loads ${strandedLoads.join(", ")} by a relative path into the server output, which no longer reaches it once the package is installed in the Function Artifact. Load the file by a path inside the package.`,
+			);
 		return [
 			...archives,
 			{

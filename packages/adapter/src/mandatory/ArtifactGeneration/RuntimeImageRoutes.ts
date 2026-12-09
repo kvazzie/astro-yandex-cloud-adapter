@@ -70,37 +70,39 @@ export async function hasRuntimeImageCalls(
 			failures.set(url, failure);
 			continue;
 		}
-		const declarations = new Map<string, SyntaxNode>();
-		if (Array.isArray(syntax.body)) {
-			for (const statement of syntax.body as unknown[]) {
-				if (!isSyntaxNode(statement)) continue;
-				const declaration =
-					statement.type === "ExportNamedDeclaration"
-						? statement.declaration
-						: statement;
-				if (
-					!isSyntaxNode(declaration) ||
-					declaration.type !== "VariableDeclaration" ||
-					!Array.isArray(declaration.declarations)
-				)
-					continue;
-				for (const node of declaration.declarations as unknown[]) {
-					if (
-						isSyntaxNode(node) &&
-						node.type === "VariableDeclarator" &&
-						isSyntaxNode(node.id) &&
-						typeof node.id.name === "string"
-					) {
-						// `var a; var a = x` declares one binding; the initializer
-						// carries its value, and a later bare `var a` does not reset it.
-						const earlier = declarations.get(node.id.name);
-						if (!earlier || (!earlier.init && node.init))
-							declarations.set(node.id.name, node);
-					}
-				}
-			}
+		modules.set(url, {
+			syntax,
+			declarations: moduleDeclarations(syntax),
+		});
+	}
+
+	// An import can reach an extensionless module, which the glob above does not
+	// list; loading those first lets wrapper and export analysis include them.
+	for (const queue = [...modules.keys()]; queue.length;) {
+		const from = queue.pop()!;
+		const module = modules.get(from);
+		if (!module) continue;
+		for (const reference of localModuleReferences(
+			module.syntax,
+		)) {
+			const url = moduleFile(reference, from);
+			if (modules.has(url) || failures.has(url)) continue;
+			const reached = await extensionlessModule(
+				url,
+				packageTypes,
+			).catch((cause: unknown) => {
+				failures.set(
+					url,
+					cause instanceof Error
+						? cause
+						: new Error(String(cause)),
+				);
+				return undefined;
+			});
+			if (!reached) continue;
+			modules.set(url, reached);
+			queue.push(url);
 		}
-		modules.set(url, { syntax, declarations });
 	}
 
 	// Dispatch edges are followed only for selected routes, not when their module is scanned.
@@ -1041,13 +1043,11 @@ async function extensionlessModule(
 	if (!info?.isFile()) return undefined;
 	const source = await readFile(path, "utf8");
 	try {
-		return {
-			syntax: parseEmittedModule(
-				source,
-				await packageType(dirname(path), packageTypes),
-			),
-			declarations: new Map(),
-		};
+		const syntax = parseEmittedModule(
+			source,
+			await packageType(dirname(path), packageTypes),
+		);
+		return { syntax, declarations: moduleDeclarations(syntax) };
 	} catch (cause) {
 		throw new Error(
 			`Could not parse emitted module ${path} for runtime image discovery: ${cause instanceof Error ? cause.message : String(cause)}`,
@@ -1180,4 +1180,41 @@ function getterName(callee: SyntaxNode): string | undefined {
 		: typeof callee.property.name === "string"
 			? callee.property.name
 			: undefined;
+}
+
+/** Indexes a module's top-level variable declarators by name. */
+function moduleDeclarations(
+	syntax: SyntaxNode,
+): Map<string, SyntaxNode> {
+	const declarations = new Map<string, SyntaxNode>();
+	if (Array.isArray(syntax.body)) {
+		for (const statement of syntax.body as unknown[]) {
+			if (!isSyntaxNode(statement)) continue;
+			const declaration =
+				statement.type === "ExportNamedDeclaration"
+					? statement.declaration
+					: statement;
+			if (
+				!isSyntaxNode(declaration) ||
+				declaration.type !== "VariableDeclaration" ||
+				!Array.isArray(declaration.declarations)
+			)
+				continue;
+			for (const node of declaration.declarations as unknown[]) {
+				if (
+					isSyntaxNode(node) &&
+					node.type === "VariableDeclarator" &&
+					isSyntaxNode(node.id) &&
+					typeof node.id.name === "string"
+				) {
+					// `var a; var a = x` declares one binding; the initializer
+					// carries its value, and a later bare `var a` does not reset it.
+					const earlier = declarations.get(node.id.name);
+					if (!earlier || (!earlier.init && node.init))
+						declarations.set(node.id.name, node);
+				}
+			}
+		}
+	}
+	return declarations;
 }
