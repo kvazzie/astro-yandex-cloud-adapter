@@ -154,7 +154,8 @@ export function planPreparation(
 					mutations: [
 						{
 							kind: "removeDirectory" as const,
-							// The checked location, so a parent link changed later is not followed.
+							// The location checked during planning; preparation does not guard
+							// against links that change between planning and applying.
 							path: pathToFileURL(removal),
 						},
 					],
