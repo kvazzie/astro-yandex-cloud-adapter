@@ -46,6 +46,7 @@ import * as Options from "../../packages/adapter/src/Options";
 import type { RoutePlan } from "../../packages/adapter/src/mandatory/ArtifactGeneration/RouteRequirements";
 import { hasRuntimeImageCalls } from "../../packages/adapter/src/mandatory/ArtifactGeneration/RuntimeImageRoutes";
 import {
+	completeBuild,
 	hasServerIslandEntries,
 	writeDeploymentManifest,
 } from "../../packages/adapter/src/mandatory/ArtifactGeneration/index.ts";
@@ -70,6 +71,10 @@ import {
 	readIdentifierBindings,
 	visitSyntax,
 } from "../../packages/adapter/src/.emittedModules.ts";
+
+/** An emitted Astro asset chunk's configuration and image service, as getImage binds it. */
+const imageConfig =
+	'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; async function getConfiguredImageService(){return globalThis.astroAsset.imageService} const service = await getConfiguredImageService();';
 
 const directories: string[] = [];
 const fixtureRegistries: ReturnType<typeof createServer>[] = [];
@@ -1464,6 +1469,126 @@ describe("Function Artifact mutation plans", () => {
 		).rejects.toThrow(
 			/data\.mjs by a relative path into the server output/,
 		);
+	});
+
+	it("rejects a regular file configured as a static-only build's server output", async () => {
+		const f = await fixture();
+		const outDir = f.build.config.outDir;
+		await writeFile(new URL("keep.txt", outDir), "keep");
+		const build = {
+			...f.build,
+			config: {
+				...f.build.config,
+				build: {
+					...f.build.config.build,
+					server: new URL("keep.txt", outDir),
+				},
+			},
+		};
+		const routePlan = {
+			...f.routePlan,
+			routes: f.routePlan.routes.filter(
+				(route) => route.kind === "prerendered",
+			),
+		};
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					build,
+					routePlan,
+					settings,
+				),
+			),
+		).rejects.toThrow(/is not a directory/);
+		expect(
+			await readFile(new URL("keep.txt", outDir), "utf8"),
+		).toBe("keep");
+	});
+
+	it("keeps relative loads between server modules in a server output below node_modules", async () => {
+		const workspace = await mkdtemp(
+			join(tmpdir(), "astro-workspace-"),
+		);
+		directories.push(workspace);
+		await mkdir(join(workspace, "node_modules"));
+		const f = await fixture(join(workspace, "node_modules"));
+		await writeFile(
+			new URL("data.mjs", f.server),
+			"export default 1;",
+		);
+		await writeFile(
+			new URL("index.js", f.server),
+			`import "./data.mjs";${f.index}`,
+		);
+		await expect(
+			Effect.runPromise(
+				FunctionArtifact.planPreparation(
+					f.build,
+					f.routePlan,
+					{ ...settings, dependencyStrategy: "install" },
+					{ resolve: () => Promise.resolve({}) },
+				),
+			),
+		).resolves.toBeDefined();
+	});
+
+	it("completes a prerendered build whose leftover server output holds only an island manifest", async () => {
+		const directory = await mkdtemp(
+			join(tmpdir(), "astro-leftover-islands-"),
+		);
+		directories.push(directory);
+		const root = pathToFileURL(directory + "/");
+		const outDir = new URL("dist/", root);
+		const server = new URL("server/", outDir);
+		const client = new URL("client/", outDir);
+		await mkdir(new URL("chunks/", server), { recursive: true });
+		await mkdir(client, { recursive: true });
+		// An earlier build left the island manifest; this build emitted no entrypoint.
+		await writeFile(
+			new URL(
+				"chunks/_virtual_astro_server-island-manifest-x.js",
+				server,
+			),
+			"var e=new Map([['Card',()=>import('../card.js')]]);export {e as serverIslandMap};",
+		);
+		const islandRoute = {
+			type: "page",
+			origin: "internal",
+			params: ["name"],
+			segments: [],
+			pattern: "/_server-islands/[name]",
+			patternRegex: /^\/_server-islands\/([^/]+?)\/?$/,
+			entrypoint: "astro/runtime/server-islands",
+			isPrerendered: false,
+			fallbackRoutes: [],
+			generate: () => "/_server-islands/name",
+		};
+		const manifest = await Effect.runPromise(
+			completeBuild(
+				{
+					config: {
+						root,
+						outDir,
+						base: "/",
+						trailingSlash: "ignore",
+						build: { server, client, format: "directory" },
+						image: { endpoint: { route: "/_image" } },
+					},
+					resolvedRoutes: [islandRoute],
+					routeComponents: new Map(),
+					pages: [],
+					emittedAssets: new Map(),
+				} as never,
+				{
+					target: Options.Targets.ObjectStorageTarget,
+					apiGateway: false,
+					recursive404: false,
+					prepareArtifacts: (_build, routePlan) =>
+						Effect.succeed({ routePlan, functions: [] }),
+				},
+			),
+		);
+		expect(manifest.routes.onDemand).toEqual([]);
 	});
 
 	it("plans nothing to remove when a static-only build has no server output", async () => {
@@ -6963,7 +7088,7 @@ ${f.index}`,
 				new URL("assets.mjs", f.server),
 				unrelated
 					? 'export function renderImage(){return "unrelated";}'
-					: 'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; async function getConfiguredImageService(){return globalThis.astroAsset.imageService} const service = await getConfiguredImageService(); function getImage(config){return service.getURL(config)} export {getImage as renderImage};',
+					: `${imageConfig} function getImage(config){return service.getURL(config)} export {getImage as renderImage};`,
 			);
 			expect(
 				await hasRuntimeImageCalls(
@@ -7219,7 +7344,7 @@ ${f.index}`,
 			);
 			await writeFile(
 				new URL("assets.mjs", f.server),
-				'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; async function getConfiguredImageService(){return globalThis.astroAsset.imageService} const service = await getConfiguredImageService(); function getImage(config){return service.getURL(config)} export {getImage as renderImage}; export {getImage as lookup} from "./cms.mjs";',
+				`${imageConfig} function getImage(config){return service.getURL(config)} export {getImage as renderImage}; export {getImage as lookup} from "./cms.mjs";`,
 			);
 			expect(
 				await hasRuntimeImageCalls(
@@ -7271,7 +7396,7 @@ ${f.index}`,
 			);
 			await writeFile(
 				new URL("assets.mjs", f.server),
-				'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; async function getConfiguredImageService(){return globalThis.astroAsset.imageService} const service = await getConfiguredImageService(); function getImage(config){return service.getURL(config)} export {getImage as renderImage};',
+				`${imageConfig} function getImage(config){return service.getURL(config)} export {getImage as renderImage};`,
 			);
 			await expect(
 				hasRuntimeImageCalls(
@@ -7747,8 +7872,7 @@ ${f.index}`,
 				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
 			page: "import { renderImage } from './img.mjs'; export const x = renderImage({});",
 			files: {
-				"img.mjs":
-					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; async function getConfiguredImageService(){return globalThis.astroAsset.imageService} const service = await getConfiguredImageService(); export const renderImage = (x) => service.getURL(x);',
+				"img.mjs": `${imageConfig} export const renderImage = (x) => service.getURL(x);`,
 			},
 			expected: true,
 		},
@@ -7758,8 +7882,7 @@ ${f.index}`,
 				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
 			page: "import { render } from './img.mjs'; export const x = render({});",
 			files: {
-				"img.mjs":
-					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; async function getConfiguredImageService(){return globalThis.astroAsset.imageService} const service = await getConfiguredImageService(); export const render = (x) => image(x); const image = (x) => service.getURL(x);',
+				"img.mjs": `${imageConfig} export const render = (x) => image(x); const image = (x) => service.getURL(x);`,
 			},
 			expected: true,
 		},
@@ -7829,8 +7952,7 @@ ${f.index}`,
 				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
 			page: "import image from './img.mjs'; export const x = image({});",
 			files: {
-				"img.mjs":
-					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; async function getConfiguredImageService(){return globalThis.astroAsset.imageService} const service = await getConfiguredImageService(); export default (x) => service.getURL(x);',
+				"img.mjs": `${imageConfig} export default (x) => service.getURL(x);`,
 			},
 			expected: true,
 		},
@@ -7840,8 +7962,7 @@ ${f.index}`,
 				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
 			page: "import { format } from './img.mjs'; export const x = format(String);",
 			files: {
-				"img.mjs":
-					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; async function getConfiguredImageService(){return globalThis.astroAsset.imageService} const service = await getConfiguredImageService(); export const format = (image) => image(1); const image = (x) => service.getURL(x);',
+				"img.mjs": `${imageConfig} export const format = (image) => image(1); const image = (x) => service.getURL(x);`,
 			},
 			expected: false,
 		},
@@ -7851,8 +7972,7 @@ ${f.index}`,
 				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
 			page: "import { render } from './img.mjs'; export const x = render({});",
 			files: {
-				"img.mjs":
-					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; async function getConfiguredImageService(){return globalThis.astroAsset.imageService} const service = await getConfiguredImageService(); const getURL = "other"; export const render = (x) => service[getURL](x);',
+				"img.mjs": `${imageConfig} const getURL = "other"; export const render = (x) => service[getURL](x);`,
 			},
 			expected: false,
 		},
@@ -8005,7 +8125,23 @@ ${f.index}`,
 				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
 			page: "import { renderImage } from './img'; export const x = renderImage({});",
 			files: {
-				img: 'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; async function getConfiguredImageService(){return globalThis.astroAsset.imageService} const service = await getConfiguredImageService(); export function renderImage(x){return service.getURL(x)}',
+				img: `${imageConfig} export function renderImage(x){return service.getURL(x)}`,
+			},
+			expected: true,
+		},
+		{
+			name: "star exports of a named default function and its own name",
+			index:
+				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
+			page: "import * as ns from './barrel.mjs'; export const x = ns.renderImage({});",
+			files: {
+				"img.mjs": `${imageConfig} export default function render(x){return service.getURL(x)} export { render };`,
+				"a.mjs":
+					"export { default as renderImage } from './img.mjs';",
+				"b.mjs":
+					"export { render as renderImage } from './img.mjs';",
+				"barrel.mjs":
+					"export * from './a.mjs'; export * from './b.mjs';",
 			},
 			expected: true,
 		},
@@ -8015,8 +8151,7 @@ ${f.index}`,
 				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
 			page: "import image from './img.mjs'; export const x = image({});",
 			files: {
-				"img.mjs":
-					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; async function getConfiguredImageService(){return globalThis.astroAsset.imageService} const service = await getConfiguredImageService(); export default function image(x){return service.getURL(x)}',
+				"img.mjs": `${imageConfig} export default function image(x){return service.getURL(x)}`,
 			},
 			expected: true,
 		},
@@ -8026,8 +8161,7 @@ ${f.index}`,
 				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
 			page: "import image from './img.mjs'; export const x = image({});",
 			files: {
-				"img.mjs":
-					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; async function getConfiguredImageService(){return globalThis.astroAsset.imageService} const service = await getConfiguredImageService(); export default function (x){return service.getURL(x)}',
+				"img.mjs": `${imageConfig} export default function (x){return service.getURL(x)}`,
 			},
 			expected: true,
 		},
@@ -8037,8 +8171,7 @@ ${f.index}`,
 				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
 			page: "import image from './img.mjs'; export const x = image({});",
 			files: {
-				"img.mjs":
-					'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; async function getConfiguredImageService(){return globalThis.astroAsset.imageService} const service = await getConfiguredImageService(); function renderImage(x){return service.getURL(x)} export default renderImage;',
+				"img.mjs": `${imageConfig} function renderImage(x){return service.getURL(x)} export default renderImage;`,
 			},
 			expected: true,
 		},
@@ -8047,7 +8180,7 @@ ${f.index}`,
 			name: "local wrapper redeclared by a nested var",
 			index:
 				"const a=()=>import('./foo.js');const b=new Map([['page:foo',a]]);export const m={pageMap:b};",
-			page: 'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; async function getConfiguredImageService(){return globalThis.astroAsset.imageService} const service = await getConfiguredImageService(); function getImage(c){return service.getURL(c)} var render=(x)=>getImage(x); if (false) { var render; } export const y = render({});',
+			page: `${imageConfig} function getImage(c){return service.getURL(c)} var render=(x)=>getImage(x); if (false) { var render; } export const y = render({});`,
 			expected: true,
 		},
 		{
@@ -8099,7 +8232,7 @@ ${f.index}`,
 			);
 			await writeFile(
 				new URL("assets.mjs", f.server),
-				'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; async function getConfiguredImageService(){return globalThis.astroAsset.imageService} const service = await getConfiguredImageService(); function getImage(config){return service.getURL(config)} export {getImage as renderImage};',
+				`${imageConfig} function getImage(config){return service.getURL(config)} export {getImage as renderImage};`,
 			);
 			expect(
 				await hasRuntimeImageCalls(
@@ -8325,7 +8458,7 @@ ${f.index}`,
 				await writeFile(new URL("inner.mjs", f.server), inner);
 			await writeFile(
 				new URL("assets.mjs", f.server),
-				'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; async function getConfiguredImageService(){return globalThis.astroAsset.imageService} const service = await getConfiguredImageService(); function getImage(config){return service.getURL(config)} export {getImage as renderImage};',
+				`${imageConfig} function getImage(config){return service.getURL(config)} export {getImage as renderImage};`,
 			);
 			expect(
 				await hasRuntimeImageCalls(
@@ -8346,8 +8479,6 @@ ${f.index}`,
 		},
 	);
 
-	const imageConfig =
-		'export const config={endpoint:{route:"/_image"}, service:{entrypoint:"astro/service"}}; async function getConfiguredImageService(){return globalThis.astroAsset.imageService} const service = await getConfiguredImageService();';
 	it.each([
 		{
 			name: "export function",
