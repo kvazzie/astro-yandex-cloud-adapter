@@ -214,14 +214,18 @@ async function inspectRoutes(
 		buildFormat: config.build.format,
 		// Image evidence scans a 404 page at both slash spellings only where the Manifest maps it.
 		recursive404,
-		hasServerIslands: await hasServerIslandEntries(
-			config.build.server,
-		),
-		hasRuntimeImages: await hasRuntimeImageCalls(
-			config.build.server,
-			build.resolvedRoutes,
-			build.routeComponents,
-		),
+		// Without a valid entrypoint, server files are leftovers of an earlier
+		// build and are not evidence; client HTML and routes still are.
+		hasServerIslands:
+			entrypoint.ok &&
+			(await hasServerIslandEntries(config.build.server)),
+		hasRuntimeImages:
+			entrypoint.ok &&
+			(await hasRuntimeImageCalls(
+				config.build.server,
+				build.resolvedRoutes,
+				build.routeComponents,
+			)),
 		imageEndpoint: config.image.endpoint.route,
 	};
 	if (
