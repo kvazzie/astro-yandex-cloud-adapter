@@ -197,6 +197,9 @@ export async function planPackageFiles(
 					!outsideServer(target) &&
 					[...byParent].some(
 						([parent, requests]) =>
+							// Server modules keep their relative locations, wherever
+							// the server output itself lies.
+							outsideServer(parent) &&
 							parent.split(sep).includes("node_modules") &&
 							requests.some((request) => "relative" in request),
 					),
