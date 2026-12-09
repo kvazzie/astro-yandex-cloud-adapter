@@ -1,4 +1,5 @@
-import { readFile } from "node:fs/promises";
+import { constants } from "node:buffer";
+import { readFile, stat } from "node:fs/promises";
 import {
 	basename,
 	extname,
@@ -20,6 +21,7 @@ import {
 	isSyntaxNode,
 	parseModule,
 	visitSyntax,
+	type SyntaxNode,
 } from "../../.emittedModules.ts";
 
 /** Keeps the complete native App; per-route pruning was retired in ADR 0013. */
@@ -47,10 +49,16 @@ export async function readFunctionOutput(
 		const from = pathToFileURL(
 			join(fileURLToPath(directory), path),
 		);
+		// An extensionless file may be a module, but one longer than a string can
+		// hold is not one Node can load, so it stays an asset.
+		const readable =
+			extname(path) !== "" ||
+			(await stat(from)).size <= constants.MAX_STRING_LENGTH;
 		files.push(
-			/\.m?js$/.test(path) ||
+			(/\.m?js$/.test(path) ||
 				extname(path) === "" ||
-				basename(path) === "package.json"
+				basename(path) === "package.json") &&
+				readable
 				? { path, from, contents: await readFile(from, "utf8") }
 				: { path, from },
 		);
@@ -147,6 +155,9 @@ export function wrapFunctionPolicy(
 			"The emitted handler export is missing or already wrapped.",
 		);
 	let handlerName: string | undefined;
+	// A function declaration or import is readable before the module runs; a
+	// variable or class handler is not, and its wrapper must not be either.
+	let initializedLate = false;
 	// Identifiers may use escapes, so compare decoded names as well as source text.
 	const identifiers = new Set<string>();
 	visitSyntax(program, (node) => {
@@ -193,6 +204,8 @@ export function wrapFunctionPolicy(
 						names.push(...patternBindings(declarator.id));
 			if (!names.includes("handler")) return;
 			handlerName = "handler";
+			initializedLate =
+				declaration.type !== "FunctionDeclaration";
 			edits.push({
 				start: node.start,
 				end: declaration.start,
@@ -250,6 +263,10 @@ export function wrapFunctionPolicy(
 					end: specifier.end,
 					value: `${wrapperName} as handler`,
 				});
+				initializedLate = !hoistedBinding(
+					program,
+					handlerName ?? "",
+				);
 			}
 		}
 	});
@@ -258,10 +275,18 @@ export function wrapFunctionPolicy(
 			"The emitted handler export is missing or already wrapped.",
 		);
 	const serialized = JSON.stringify(policy);
-	// A hoisted declaration is initialized at link time, so cyclic importers can read the export early.
+	// A hoisted declaration is initialized at link time, so cyclic importers can
+	// read the export early, as they can the original function. A variable
+	// handler's wrapper is assigned once the original has run, so the export
+	// stays undefined until then, as the original's was.
+	const call =
+		`(...${argumentsName}) { return ` +
+		`${handlerName}(${argumentsName}[0], ${argumentsName}[1], ${argumentsName}[2], {...${serialized}, artifactDirectory: new ${urlName}(${JSON.stringify(artifactDirectory)}, import.meta.url)}); }`;
 	const wrapper =
-		`\n${wrapperMarker}\nimport { URL as ${urlName} } from "node:url";\nfunction ${wrapperName}(...${argumentsName}) { return ` +
-		`${handlerName}(${argumentsName}[0], ${argumentsName}[1], ${argumentsName}[2], {...${serialized}, artifactDirectory: new ${urlName}(${JSON.stringify(artifactDirectory)}, import.meta.url)}); }\n`;
+		`\n${wrapperMarker}\nimport { URL as ${urlName} } from "node:url";\n` +
+		(initializedLate
+			? `var ${wrapperName} = function ${call};\n`
+			: `function ${wrapperName}${call}\n`);
 	return (
 		applyEdits(source, edits) +
 		wrapper +
@@ -281,4 +306,40 @@ function applyEdits(
 			source.slice(edit.end);
 	}
 	return source;
+}
+
+/** Whether a module-level name is a function declaration or an import, both readable before the module runs. */
+function hoistedBinding(
+	program: SyntaxNode,
+	name: string,
+): boolean {
+	for (const statement of Array.isArray(program.body)
+		? (program.body as unknown[])
+		: []) {
+		if (!isSyntaxNode(statement)) continue;
+		const node =
+			statement.type === "ExportNamedDeclaration" ||
+			statement.type === "ExportDefaultDeclaration"
+				? statement.declaration
+				: statement;
+		if (
+			isSyntaxNode(node) &&
+			node.type === "FunctionDeclaration" &&
+			isSyntaxNode(node.id) &&
+			node.id.name === name
+		)
+			return true;
+		if (
+			statement.type === "ImportDeclaration" &&
+			Array.isArray(statement.specifiers) &&
+			(statement.specifiers as unknown[]).some(
+				(specifier) =>
+					isSyntaxNode(specifier) &&
+					isSyntaxNode(specifier.local) &&
+					specifier.local.name === name,
+			)
+		)
+			return true;
+	}
+	return false;
 }

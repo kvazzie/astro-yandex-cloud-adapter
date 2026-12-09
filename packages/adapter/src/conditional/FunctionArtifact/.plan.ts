@@ -13,6 +13,7 @@ import {
 	parse,
 	posix,
 	relative,
+	resolve,
 	sep,
 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -134,7 +135,9 @@ export function planPreparation(
 				// Removal follows links in the server path's parents but not its last
 				// component, so that location must lie below the real build output.
 				const outDir = fileURLToPath(build.config.outDir);
-				const serverPath = server.replace(/[\\/]+$/, "");
+				// resolve() drops only trailing platform separators; a POSIX name
+				// may end in a backslash.
+				const serverPath = resolve(server);
 				const removal = join(
 					await real(dirname(serverPath)),
 					basename(serverPath),
@@ -151,7 +154,8 @@ export function planPreparation(
 					mutations: [
 						{
 							kind: "removeDirectory" as const,
-							path: build.config.build.server,
+							// The checked location, so a parent link changed later is not followed.
+							path: pathToFileURL(removal),
 						},
 					],
 					plannedOutput: {
