@@ -693,11 +693,19 @@ export async function hasRuntimeImageCalls(
 		const stars: SyntaxNode[] = [];
 		for (const node of body as unknown[]) {
 			if (!isSyntaxNode(node)) continue;
+			// A named default function or class shares its binding with any other
+			// export of that name; an anonymous one or an expression has its own.
 			if (
 				node.type === "ExportDefaultDeclaration" &&
 				name === "default"
 			)
-				return `${url}#default`;
+				return isSyntaxNode(node.declaration) &&
+					(node.declaration.type === "FunctionDeclaration" ||
+						node.declaration.type === "ClassDeclaration") &&
+					isSyntaxNode(node.declaration.id) &&
+					typeof node.declaration.id.name === "string"
+					? `${url}#${node.declaration.id.name}`
+					: `${url}#default`;
 			if (node.type === "ExportAllDeclaration") {
 				if (!node.exported) stars.push(node);
 				else if (nameOf(node.exported) === name)

@@ -86,6 +86,11 @@ export function planPreparation(
 						mutations: [],
 						plannedOutput: { routePlan, functions },
 					};
+				// Only a directory, or a link to one or a dangling link, is server output.
+				if (!entry.isDirectory() && !entry.isSymbolicLink())
+					throw new Errors.InvalidArtifact({
+						message: `The server output ${server} is not a directory, so it is not removed when the build has no Function Artifact. Point build.server at a directory.`,
+					});
 				const within = (child: string, parent: string) => {
 					const path = relative(parent, child);
 					return (
