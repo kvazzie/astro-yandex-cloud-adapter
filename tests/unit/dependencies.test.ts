@@ -6,9 +6,6 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { resolvePinnedRuntimeDependencies } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency";
-// The active resolver, until #113 switches builds to the staged one.
-import { resolvePinnedRuntimeDependencies as resolveActiveRuntimeDependencies } from "../../packages/adapter/src/function/dependencies.js";
-import { formatFunctionPackageJson as formatActiveFunctionPackageJson } from "../../packages/adapter/src/install-lockfile.js";
 import {
 	formatFunctionPackageJson,
 	formatNpmLockfile,
@@ -190,11 +187,6 @@ describe("install dependency resolution", () => {
 			resolver: "staged",
 			resolve: resolvePinnedRuntimeDependencies,
 			format: formatFunctionPackageJson,
-		},
-		{
-			resolver: "active",
-			resolve: resolveActiveRuntimeDependencies,
-			format: formatActiveFunctionPackageJson,
 		},
 	])(
 		"keeps a dependency required when an optional edge discovers it first ($resolver resolver)",

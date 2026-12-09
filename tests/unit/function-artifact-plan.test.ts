@@ -47,12 +47,12 @@ import {
 	isNotFoundRoute,
 	type RoutePlan,
 } from "../../packages/adapter/src/mandatory/ArtifactGeneration/RouteRequirements";
-import { hasRuntimeImageCalls } from "../../packages/adapter/src/mandatory/ArtifactGeneration/RuntimeImageRoutes";
+import { hasRuntimeImageCalls } from "../../packages/adapter/src/mandatory/ArtifactGeneration/RuntimeImageRoutes.ts";
 import {
 	completeBuild,
 	hasServerIslandEntries,
 	writeDeploymentManifest,
-} from "../../packages/adapter/src/mandatory/ArtifactGeneration/index.ts";
+} from "../../packages/adapter/src/mandatory/ArtifactGeneration";
 import { reportArtifactSizes } from "../../packages/adapter/src/mandatory/ArtifactGeneration/.sizeReport.ts";
 import {
 	planPackageFiles,

@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 
-import * as publicFormatter from "../../packages/adapter/src/install-lockfile.js";
 import * as stagedFormatter from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Metadata.ts";
 import type { ResolvedRuntimeDependency } from "../../packages/adapter/src/conditional/FunctionArtifact/Dependency/Metadata.ts";
 
@@ -16,8 +15,7 @@ const nanoid: ResolvedRuntimeDependency = {
 	engines: { node: "^10 || ^12 || ^13.7 || ^14 || >=15.0.1" },
 };
 
-// Public Function Artifact preparation still writes with install-lockfile;
-// the staged planner writes with its own formatter until #113 switches over.
+// Function Artifact planning writes install metadata with these formatters.
 type Formatter = {
 	formatFunctionPackageJson: (
 		dependencies: ResolvedRuntimeDependency[],
@@ -27,8 +25,7 @@ type Formatter = {
 	) => string;
 };
 const formatters: [string, Formatter][] = [
-	["public preparation", publicFormatter],
-	["staged planning", stagedFormatter],
+	["Function Artifact planning", stagedFormatter],
 ];
 
 describe.each(formatters)(
