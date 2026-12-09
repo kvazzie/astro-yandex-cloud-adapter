@@ -3,10 +3,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 import {
 	mkdir,
+	open,
 	readFile,
 	rename,
 	rm,
-	writeFile,
 } from "node:fs/promises";
 
 import { readPackageInfo } from "@astro-yandex-cloud/package-info";
@@ -500,11 +500,17 @@ async function replaceOutputFile(
 		`.${name}.${randomUUID()}.tmp`,
 		outDir,
 	);
-	await writeFile(temporary, contents, { flag: "wx" });
+	// Created exclusively, so a cleanup after a failed write or rename removes
+	// only this attempt's file; the original error stands.
+	const handle = await open(temporary, "wx");
 	try {
+		try {
+			await handle.writeFile(contents);
+		} finally {
+			await handle.close();
+		}
 		await rename(temporary, new URL(name, outDir));
 	} catch (cause) {
-		// The failed attempt's document is not left behind; the rename error stands.
 		await rm(temporary, { force: true }).catch(() => undefined);
 		throw cause;
 	}

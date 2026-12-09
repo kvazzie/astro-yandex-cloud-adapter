@@ -5,12 +5,10 @@ import type { FunctionArtifactPolicy } from "../FunctionArtifact/.types.ts";
 export function nearestNotFoundScope<
 	T extends { scope: string },
 >(pathname: string, scopes: readonly T[]): T | undefined {
-	// `%c3%a9` and `%C3%A9` spell the same path; decoding would also turn `%2F`
-	// into a segment boundary, so only the escapes' case is normalized.
-	const path = upperEscapes(pathname);
+	const path = normalizedEscapes(pathname);
 	return scopes
 		.filter(({ scope }) => {
-			const prefix = upperEscapes(scope);
+			const prefix = normalizedEscapes(scope);
 			return (
 				prefix === "/" ||
 				path === prefix ||
@@ -45,8 +43,21 @@ export async function staticNotFoundResponse(
 	});
 }
 
-function upperEscapes(path: string): string {
-	return path.replace(/%[0-9a-f]{2}/gi, (escape) =>
-		escape.toUpperCase(),
+/**
+ * Spells equivalent paths alike (RFC 3986): an escaped unreserved character
+ * such as `%61` is decoded, and other escapes are uppercased. Decoding them all
+ * would turn `%2F` into a segment boundary.
+ */
+function normalizedEscapes(path: string): string {
+	return path.replace(
+		/%([0-9a-f]{2})/gi,
+		(escape, hex: string) => {
+			const character = String.fromCharCode(
+				Number.parseInt(hex, 16),
+			);
+			return /^[A-Za-z0-9._~-]$/.test(character)
+				? character
+				: escape.toUpperCase();
+		},
 	);
 }
