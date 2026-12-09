@@ -166,11 +166,24 @@ export async function planPackageFiles(
 			const name = first?.startsWith("@")
 				? `${first}/${segments[at + 2] ?? ""}`
 				: first;
+			// A package's file that a module outside the package reaches by a path,
+			// not by the package name, keeps pointing where the build had it; the
+			// install places the package under the artifact instead.
+			const packageRoot = segments
+				.slice(0, at + (first?.startsWith("@") ? 3 : 2))
+				.join(sep);
+			const byPath = [...(trace.requests.get(file) ?? [])].some(
+				([parent, requests]) =>
+					outsideOf(packageRoot, parent) &&
+					requests.some((request) => "path" in request),
+			);
 			return (
 				// The install creates the node_modules directory, which nft lists
 				// when the application links it elsewhere.
 				(at >= 0 && first === undefined) ||
-				(name !== undefined && installedNames.has(name)) ||
+				(name !== undefined &&
+					installedNames.has(name) &&
+					!byPath) ||
 				packageDirectories.some(
 					(directory) => !outsideOf(directory, file),
 				)
